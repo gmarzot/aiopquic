@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Opt-in AF_XDP send for servers: `QuicConfiguration.use_af_xdp`, `TransportContext.start(use_af_xdp=)` or `AIOPQUIC_AF_XDP=1` uses picoquic's AF_XDP copy-mode TX on Linux (CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF), with sendmsg for what it can't send; `TransportContext.tx_method` reports each worker's method and why, logged at start. Off by default.
 - `path_quality()` reports the packet size in use (`send_mtu`), the last MTU probe size lost, whether a probe is in flight, and a count of size changes seen between snapshots (`send_mtu_changes`, last at `send_mtu_changed_us`); `QuicConfiguration.pmtud` accepts `"required"`, which probes ahead of data after the handshake. Defaults are unchanged.
 - Fix: a WebTransport session released after h3zero freed its CONNECT stream no longer leaves a peer stream that had delivered only its header pointing at the freed session; a later reset or data on that stream read freed memory. The stream is now ended with WT_SESSION_GONE, as when CONNECT is still there.
 - `send_stream_data()` raises `StreamRingFull`, a `BufferError` from `aiopquic.exceptions`, when the stream's own ring is full. `send_stream_data_drained()` then awaits that stream's drain event alone, or on any other `BufferError` the TX event ring's, without a task per wait, and a stream wake that frees less than the write needs re-arms without retrying the send.

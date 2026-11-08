@@ -1598,6 +1598,7 @@ class QuicEngine:
             keep_alive_interval_ms=int((cfg.keep_alive_interval or 0)
                                         * 1000),
             socket_buffer_size=(cfg.socket_buffer_size or 0),
+            use_af_xdp=cfg.use_af_xdp if self._server else None,
             qlog_dir=cfg.qlog_dir,
             max_connections=getattr(cfg, 'max_connections', 256),
             cipher_suite=cfg.cipher_suite or 0,

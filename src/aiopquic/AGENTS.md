@@ -89,6 +89,20 @@ every client.
 `newreno` (alias `reno`), `cubic`, `dcubic`, `fast`, `bbr` (v3), `bbr1`, `prague`, `c4`. An unknown
 name (`"BBR1"` among them) raises `ValueError` from `QuicConfiguration` and at transport start.
 
+**AF_XDP send (opt-in, Linux servers).** `QuicConfiguration.use_af_xdp=True`, or
+`AIOPQUIC_AF_XDP=1` while it is None (clients ignore the variable), asks each server worker's
+network thread for picoquic's AF_XDP copy-mode TX; receive stays on the UDP socket. It needs
+CAP_NET_ADMIN, CAP_NET_RAW and CAP_BPF, locked memory for a 4 MiB buffer per worker
+(RLIMIT_MEMLOCK or CAP_IPC_LOCK), and attaches a pass-through XDP program to the interface of the
+IPv4 default route; a crash leaves that program attached (`ip link set dev IF xdpgeneric off`).
+Each worker binds its own NIC queue (0, 1, ...); one that gets none, or hits the locked-memory
+limit, sends by sendmsg with the reason "AF_XDP bind failed: Device or resource busy".
+`TransportContext.tx_method` is `(method, reason)`, set when `start()` returns; every worker's:
+`[t.tx_method for t in server.transports]`, one INFO line each at start. A datagram AF_XDP can't
+take (loopback, another interface, unresolved neighbour, full TX ring) goes by sendmsg, uncounted.
+Its frames skip qdiscs, netfilter and NAT and carry no ECN or DF bit. `af_xdp_kick_failures`
+counts failed TX wakeups.
+
 **Datagrams** are on by default. `send_datagram_frame(data)` returns `len(data)`, or 0 when the
 record ring is full: wait on `get_datagram_tx_drain_event()` and resend the same payload. An empty
 payload raises `ValueError`.
