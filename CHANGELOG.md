@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `fanout()` posts one TX event per call for the streams it re-arms, instead of one per stream, so a `DestSet` may hold more streams than the TX event ring has entries. New counter `mark_batch_processed`.
 - Fanout: `DestSet` indexes carry a slot generation, so `remove()` with a stale index returns False and leaves the newer entry; `fanout()` refuses a stream another writer FIN'd with `FANOUT_GONE`; a MARK_ACTIVE that fails after its bytes are committed is owed and re-posted, never reported as a refusal.
 - `parse_object_subgroup_vi64` raises `LengthFieldError` (an `OverflowError`, in `aiopquic.exceptions` and `aiopquic.streamchain`) naming the field, value, bound and chain offset when a block, KVP value or payload length exceeds what a stream can carry (2^62-1), instead of failing its `Py_ssize_t` conversion; a KVP value past its block raises it in both codecs.
 - `TransportContext.fanout(dests, data, end_stream)` writes one object to every stream in a `DestSet` (raw QUIC and WebTransport, one transport) in one call: all or nothing per destination, `(index, FANOUT_*)` refusals, a rotated start and at most one worker wake. `fanout_datagram()` does the same for datagrams. `DestSet.add(conn, stream_id)` / `add_datagram(conn)` take a `QuicConnection` or `WebTransportSession`, whose read-only `transport` is the `TransportContext` a set is bound to; `aiopquic.fanout` exports `DestSet` and the `FANOUT_*` codes.

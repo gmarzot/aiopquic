@@ -216,6 +216,9 @@ typedef enum {
      * wt_session pointer in entry.cnx. */
     SPSC_EVT_TX_SET_STREAM_CHAIN = 156,
     SPSC_EVT_TX_WT_SET_STREAM_CHAIN = 157,
+    /* MARK_ACTIVE for each stream of an aiopquic_mark_batch_t in
+     * entry.stream_ctx (one fanout() call); the worker frees it. */
+    SPSC_EVT_TX_MARK_ACTIVE_BATCH = 158,
 
     /* WebTransport (H3) — picoquic thread → asyncio thread. The
      * `cnx` field carries the picoquic_cnx_t*; `stream_id` is the

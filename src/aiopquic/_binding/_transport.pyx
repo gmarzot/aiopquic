@@ -356,6 +356,7 @@ cdef extern from "c/callback.h":
         char* wt_supported_protocols
         void* dual_wt_params
         uint64_t worker_mark_active_processed
+        uint64_t worker_mark_batch_processed
         uint64_t worker_prepare_to_send_calls
         uint64_t worker_prepare_to_send_pulled_bytes
         uint64_t worker_rx_event_drops
@@ -1290,6 +1291,19 @@ def _bind_preflight(addrs, int port, bint shared=False):
 # Fanout: one write to many destinations of one TransportContext.
 # ---------------------------------------------------------------------------
 
+cdef extern from "c/callback.h":
+    ctypedef struct aiopquic_mark_batch_t:
+        uint32_t n
+        uint32_t cap
+    aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap)
+    void aiopquic_mark_batch_add(aiopquic_mark_batch_t* b, void* cnx,
+                                 aiopquic_stream_ctx_t* sc,
+                                 uint64_t stream_id, int wt)
+    uint32_t aiopquic_mark_batch_prune(aiopquic_mark_batch_t* b)
+    void aiopquic_mark_batch_free(aiopquic_mark_batch_t* b)
+    int aiopquic_tx_push_mark_batch(aiopquic_ctx_t* ctx,
+                                    aiopquic_mark_batch_t* b)
+
 cdef enum:
     # Destination kinds, as the _fanout_dest() accessors report them.
     _FO_QUIC_STREAM = 0
@@ -1581,10 +1595,11 @@ cdef class TransportContext:
     # Datagram senders whose MARK the full TX event ring refused; each
     # re-posts it on the next ring drain.
     cdef set _dgram_mark_owers
-    # (cnx, stream_id, sc, kind) of fanout() MARK_ACTIVEs committed bytes
-    # still owe; each holds a reference on its sc.
+    # fanout() mark batches whose push failed (aiopquic_mark_batch_t*);
+    # posted on the next call or ring drain.
     cdef list _fanout_owed
-    cdef uint32_t _fanout_fail_marks   # test hook: fail the next N marks
+    cdef aiopquic_mark_batch_t* _fanout_spare   # an empty batch to reuse
+    cdef uint32_t _fanout_fail_marks   # test hook: fail the next N pushes
     # Test-friendly low-level pull primitive: per-(cnx, sid) sc_ptr
     # tracker for tx_send_stream(). Production code uses
     # QuicConnection.send_stream_data which manages its own per-cnx
@@ -1633,6 +1648,7 @@ cdef class TransportContext:
         self._tx_event_ring_drain_event = None
         self._dgram_mark_owers = set()
         self._fanout_owed = []
+        self._fanout_spare = NULL
         self._fanout_fail_marks = 0
         self._test_stream_ctxs = {}
         self._cnx_snapshots = {}
@@ -1781,6 +1797,7 @@ cdef class TransportContext:
             'prepare_to_send_pulled_bytes': self._ctx.worker_prepare_to_send_pulled_bytes,
             'prepare_to_send_empty': self._ctx.cnt_prepare_to_send_empty,
             'mark_active_processed': self._ctx.worker_mark_active_processed,
+            'mark_batch_processed': self._ctx.worker_mark_batch_processed,
             'set_priority_applied': self._ctx.worker_set_priority_applied,
             'set_priority_rejected': self._ctx.worker_set_priority_rejected,
             'set_priority_last_err': self._ctx.worker_set_priority_last_err,
@@ -3145,67 +3162,41 @@ cdef class TransportContext:
                     return False
         return True
 
-    cdef inline int _fanout_push_mark(self, void* cnx, uint64_t stream_id,
-                                      aiopquic_stream_ctx_t* sc, uint8_t kind,
-                                      spsc_entry_t* entry) noexcept:
-        cdef int rc
+    cdef inline int _fanout_push_batch(self, aiopquic_mark_batch_t* b) noexcept:
         if self._fanout_fail_marks:
             self._fanout_fail_marks -= 1
             return -1
-        entry.event_type = SPSC_EVT_TX_MARK_ACTIVE
-        entry.stream_id = stream_id
-        entry.cnx = cnx
-        if kind == _FO_WT_STREAM:
-            # h3zero owns the WT stream's app context.
-            entry.stream_ctx = NULL
-            rc = spsc_ring_push(self._ctx.tx_event_ring, entry, NULL, 0)
-        else:
-            entry.stream_ctx = <void*>sc
-            rc = aiopquic_tx_push_sc(self._ctx, entry, NULL, 0)
-        if rc == 0:
-            self._ctx.cnt_tx_event_ring_pushes += 1
-        return rc
+        if aiopquic_tx_push_mark_batch(self._ctx, b) != 0:
+            return -1
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        return 0
 
-    cdef inline void _fanout_mark_active(self, fanout_dest_t* e,
-                                         aiopquic_stream_ctx_t* sc,
-                                         spsc_entry_t* entry,
-                                         uint32_t* ev_free,
-                                         bint* marked):
-        """After a commit: MARK_ACTIVE on the stream's 0->1 arm edge. A
-        push that fails leaves the mark owed, never the write refused."""
-        if not aiopquic_stream_ctx_tx_arm(sc):
-            self._ctx.cnt_tx_mark_active_skipped += 1
-            return
-        if self._fanout_push_mark(e.cnx, e.stream_id, sc, e.kind, entry) != 0:
-            # The stream stays armed, so no other writer posts the mark.
-            aiopquic_stream_ctx_ref(sc)
-            self._fanout_owed.append((<uintptr_t>e.cnx, e.stream_id,
-                                      <uintptr_t>sc, e.kind))
-            return
-        if ev_free[0]:
-            ev_free[0] -= 1
-        marked[0] = True
+    cdef aiopquic_mark_batch_t* _fanout_batch(self, uint32_t cap) noexcept:
+        """An empty mark batch with room for cap streams, or NULL."""
+        cdef aiopquic_mark_batch_t* b = self._fanout_spare
+        if b is not NULL:
+            self._fanout_spare = NULL
+            if b.cap >= cap:
+                return b
+            aiopquic_mark_batch_free(b)
+        return aiopquic_mark_batch_new(cap)
 
     cdef bint _fanout_repost(self):
-        """Post owed MARK_ACTIVEs; drop those of streams now gone. True
-        when one posted. A mark that still fails stays owed, with the TX
+        """Post owed batches, less the marks of streams now gone. True
+        when one posted. A batch that still fails stays owed, with the TX
         event ring's drain signal armed."""
-        cdef spsc_entry_t entry
-        cdef aiopquic_stream_ctx_t* sc
+        cdef aiopquic_mark_batch_t* b
         cdef bint marked = False
         owed = self._fanout_owed
         self._fanout_owed = []
-        memset(&entry, 0, sizeof(entry))
-        for item in owed:
-            cnx, stream_id, sc_ptr, kind = item
-            sc = <aiopquic_stream_ctx_t*><uintptr_t>sc_ptr
-            if not sc.pending_destroy:
-                if self._fanout_push_mark(<void*><uintptr_t>cnx, stream_id,
-                                          sc, kind, &entry) != 0:
-                    self._fanout_owed.append(item)
-                    continue
+        for p in owed:
+            b = <aiopquic_mark_batch_t*><uintptr_t>p
+            if aiopquic_mark_batch_prune(b) == 0:
+                aiopquic_mark_batch_free(b)
+            elif self._fanout_push_batch(b) == 0:
                 marked = True
-            aiopquic_stream_ctx_destroy(sc)
+            else:
+                self._fanout_owed.append(p)
         if self._fanout_owed:
             aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
         return marked
@@ -3216,21 +3207,23 @@ cdef class TransportContext:
                 picoquic_wake_up_network_thread(self._thread_ctx)
 
     cdef void _fanout_release_owed(self):
-        cdef aiopquic_stream_ctx_t* sc
         owed = self._fanout_owed
+        if self._fanout_spare is not NULL:
+            aiopquic_mark_batch_free(self._fanout_spare)
+            self._fanout_spare = NULL
         if not owed:
             return      # None once GC cleared it ahead of __dealloc__
         self._fanout_owed = []
-        for item in owed:
-            sc = <aiopquic_stream_ctx_t*><uintptr_t>item[2]
-            aiopquic_stream_ctx_destroy(sc)
+        for p in owed:
+            aiopquic_mark_batch_free(<aiopquic_mark_batch_t*><uintptr_t>p)
 
     def fanout(self, DestSet dests not None, bytes data, bint end_stream=False):
         """Write data (and FIN with end_stream) to every stream in dests.
 
         Each destination takes all of data or none of it, as with
         tx_send_atomic. The first destination visited rotates per call.
-        At most one worker wake per call.
+        One TX event carries the call's stream activations, and the call
+        wakes the worker at most once.
 
         Returns None when every live destination took the write, else a
         list of (index, code) for those that did not, code one of
@@ -3246,8 +3239,9 @@ cdef class TransportContext:
         cdef uint32_t i, k, start
         cdef uint32_t ev_free = 0
         cdef uint64_t written = 0
-        cdef spsc_entry_t entry
+        cdef aiopquic_mark_batch_t* batch = NULL
         cdef int rc, code
+        cdef bint room
         cdef bint marked = False
         cdef list refused = None
 
@@ -3265,7 +3259,8 @@ cdef class TransportContext:
             data_len = <uint32_t>len(data)
         start = dests._rot % n
         dests._rot = start + 1
-        memset(&entry, 0, sizeof(entry))
+        # Nothing is pushed until the loop ends, so one check covers it.
+        room = self._fanout_event_room(&ev_free)
 
         for k in range(n):
             i = start + k
@@ -3278,20 +3273,28 @@ cdef class TransportContext:
             code = 0
             if _fanout_stream_gone(sc):
                 code = _FO_GONE
-            elif not self._fanout_event_room(&ev_free):
+            elif not room:
                 code = _FO_EVENT_RING_FULL
             else:
-                rc = aiopquic_stream_ctx_send_data(
-                    sc, data_ptr, data_len, e.ring_cap, end_stream)
-                if rc == -2:
-                    code = _FO_TOO_LARGE
-                elif rc == 0:
-                    code = _FO_RING_FULL
-                elif rc < 0:
+                # Before the commit: a committed write must get its mark.
+                if batch is NULL:
+                    batch = self._fanout_batch(dests._live)
+                if batch is NULL:
                     code = _FO_NO_MEMORY
                 else:
-                    self._fanout_mark_active(e, sc, &entry, &ev_free,
-                                             &marked)
+                    rc = aiopquic_stream_ctx_send_data(
+                        sc, data_ptr, data_len, e.ring_cap, end_stream)
+                    if rc == -2:
+                        code = _FO_TOO_LARGE
+                    elif rc == 0:
+                        code = _FO_RING_FULL
+                    elif rc < 0:
+                        code = _FO_NO_MEMORY
+                    elif aiopquic_stream_ctx_tx_arm(sc):
+                        aiopquic_mark_batch_add(batch, e.cnx, sc, e.stream_id,
+                                                e.kind == _FO_WT_STREAM)
+                    else:
+                        self._ctx.cnt_tx_mark_active_skipped += 1
             if code:
                 if refused is None:
                     refused = []
@@ -3299,8 +3302,15 @@ cdef class TransportContext:
             else:
                 written += 1
 
-        if self._fanout_owed and self._fanout_repost():
-            marked = True
+        if batch is not NULL:
+            if batch.n == 0:
+                self._fanout_spare = batch
+            elif self._fanout_push_batch(batch) == 0:
+                marked = True
+            else:
+                # The streams stay armed, so no other writer posts a mark.
+                self._fanout_owed.append(<uintptr_t>batch)
+                aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
         if written and data_len:
             aiopquic_tx_data_bytes_pushed_add(written * data_len)
         self._fanout_writes += written
@@ -5089,16 +5099,19 @@ def _hold_tx_wake(TransportContext t):
 
 
 def _fanout_fail_marks(TransportContext t, uint32_t n):
-    """Fail the next n fanout() MARK_ACTIVE pushes as a full TX event
-    ring would; returns the count left from before (test only)."""
+    """Fail the next n fanout() mark-batch pushes as a full TX event ring
+    would; returns the count left from before (test only)."""
     cdef uint32_t left = t._fanout_fail_marks
     t._fanout_fail_marks = n
     return left
 
 
 def _fanout_owed(TransportContext t):
-    """fanout() MARK_ACTIVEs owed (test only)."""
-    return len(t._fanout_owed)
+    """Stream marks in owed fanout() batches (test only)."""
+    cdef uint64_t n = 0
+    for p in t._fanout_owed:
+        n += (<aiopquic_mark_batch_t*><uintptr_t>p).n
+    return n
 
 
 def _stream_ctx_refs(uintptr_t sc_ptr):
