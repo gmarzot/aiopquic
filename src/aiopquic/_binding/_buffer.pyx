@@ -17,7 +17,7 @@ fixed for read-mode (Buffer(data=)) and grows on demand for write-mode
 
 from cpython.bytes cimport PyBytes_FromStringAndSize
 from libc.stdint cimport uint8_t, uint64_t
-from libc.stdlib cimport malloc, realloc, free
+from cpython.mem cimport PyMem_Free, PyMem_Malloc, PyMem_Realloc
 from libc.string cimport memcpy
 
 
@@ -52,7 +52,7 @@ cdef class Buffer:
         if data is not None:
             b = bytes(data)
             n = len(b)
-            self._buf = <uint8_t*>malloc(n if n > 0 else 1)
+            self._buf = <uint8_t*>PyMem_Malloc(n if n > 0 else 1)
             if self._buf is NULL:
                 raise MemoryError()
             self._own_buf = True
@@ -64,7 +64,7 @@ cdef class Buffer:
             n = capacity if capacity is not None else 1024
             if n <= 0:
                 n = 1024
-            self._buf = <uint8_t*>malloc(n)
+            self._buf = <uint8_t*>PyMem_Malloc(n)
             if self._buf is NULL:
                 raise MemoryError()
             self._own_buf = True
@@ -73,7 +73,7 @@ cdef class Buffer:
 
     def __dealloc__(self):
         if self._own_buf and self._buf is not NULL:
-            free(self._buf)
+            PyMem_Free(self._buf)
             self._buf = NULL
 
     # --- read-only state ----------------------------------------------
@@ -125,7 +125,7 @@ cdef class Buffer:
         new_cap = self._capacity * 2
         if new_cap < need:
             new_cap = need
-        new_buf = <uint8_t*>realloc(self._buf, new_cap)
+        new_buf = <uint8_t*>PyMem_Realloc(self._buf, new_cap)
         if new_buf is NULL:
             raise MemoryError()
         self._buf = new_buf
