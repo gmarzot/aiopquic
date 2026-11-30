@@ -803,6 +803,22 @@ class WebTransportSession:
             raise ConnectionError("set_datagram_priority: session closed")
         return self._state.push_datagram_priority(priority)
 
+    def set_congestion_control_algorithm(self, name: str,
+                                         options: str | None = None) -> int:
+        """Switch the congestion control of the connection this session
+        runs on (experimental); same rules as
+        QuicConnection.set_congestion_control_algorithm().
+
+        Returns 0 posted, 1 TX event ring full (nothing applied; retry).
+
+        Raises:
+            ValueError: unknown algorithm name or bad options.
+            ConnectionError: session closed.
+        """
+        if self._state is None or self._session_closed.is_set():
+            raise ConnectionError("set_congestion_control_algorithm: session closed")
+        return self._state.push_congestion_control_algorithm(name, options)
+
     def max_datagram_payload(self) -> int:
         """Largest payload send_datagram_frame accepts: the connection's
         ceiling (as QuicConnection.max_datagram_payload()) less the

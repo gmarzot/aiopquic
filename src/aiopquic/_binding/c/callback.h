@@ -2427,6 +2427,48 @@ static inline void aiopquic_apply_stream_priority(aiopquic_ctx_t* ctx,
     }
 }
 
+/* Switches a connection's congestion control, then seeds each path's new
+ * algorithm with its previous window through seed_cwin, as session resume
+ * does; the algorithm validates the seed with its own resume logic. */
+static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
+                                        const spsc_entry_t* entry) {
+    picoquic_congestion_algorithm_t const* alg =
+        (picoquic_congestion_algorithm_t const*)(uintptr_t)entry->error_code;
+    char const* options = (char const*)(uintptr_t)entry->stream_id;
+    uint64_t stack_cwin[8];
+    uint64_t* old_cwin = stack_cwin;
+    int nb_paths = cnx->nb_paths;
+    if (alg == NULL) {
+        return;
+    }
+    if (nb_paths > 8) {
+        old_cwin = (uint64_t*)malloc(sizeof(uint64_t) * (size_t)nb_paths);
+    }
+    if (old_cwin != NULL) {
+        for (int i = 0; i < nb_paths; i++) {
+            old_cwin[i] = cnx->path[i]->cwin;
+        }
+    }
+    picoquic_set_congestion_algorithm_ex(cnx, alg, options);
+    if (old_cwin == NULL) {
+        return;
+    }
+    uint64_t now = picoquic_get_quic_time(cnx->quic);
+    for (int i = 0; i < nb_paths && i < cnx->nb_paths; i++) {
+        if (old_cwin[i] > cnx->path[i]->cwin) {
+            picoquic_per_ack_state_t ack_state = { 0 };
+            ack_state.pc = picoquic_packet_context_application;
+            ack_state.nb_bytes_acknowledged = old_cwin[i];
+            cnx->congestion_alg->alg_notify(
+                cnx, cnx->path[i], picoquic_congestion_notification_seed_cwin,
+                &ack_state, now);
+        }
+    }
+    if (old_cwin != stack_cwin) {
+        free(old_cwin);
+    }
+}
+
 static inline void aiopquic_apply_stream_chain(aiopquic_ctx_t* ctx,
                                                picoquic_cnx_t* cnx,
                                                uint64_t stream_id,
@@ -2626,6 +2668,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                     entry->event_type == SPSC_EVT_TX_WT_SET_STREAM_PRIORITY ||
                     entry->event_type == SPSC_EVT_TX_WT_SET_STREAM_CHAIN ||
                     entry->event_type == SPSC_EVT_TX_WT_SET_DATAGRAM_PRIORITY ||
+                    entry->event_type == SPSC_EVT_TX_WT_SET_CC_ALGORITHM ||
                     entry->event_type == SPSC_EVT_TX_WT_FIN) {
                     (void)aiopquic_wt_handle_tx(quic, ctx, entry);
                     ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
@@ -2743,6 +2786,11 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                     case SPSC_EVT_TX_SET_DATAGRAM_PRIORITY:
                         picoquic_set_datagram_priority(cnx, (uint8_t)entry->error_code);
                         ctx->worker_set_dgram_priority_applied++;
+                        ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
+                        aiopquic_maybe_fire_tx_event_ring_drained(ctx);
+                        break;
+                    case SPSC_EVT_TX_SET_CC_ALGORITHM:
+                        aiopquic_apply_cc_algorithm(cnx, entry);
                         ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
                         aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                         break;

@@ -1354,6 +1354,26 @@ class QuicConnection:
             raise ConnectionError("set_datagram_priority: cnx not open")
         return self._transport.set_datagram_priority(self._cnx_ptr, priority)
 
+    def set_congestion_control_algorithm(self, name: str,
+                                         options: str | None = None) -> int:
+        """Switch this connection's congestion control to `name` (experimental).
+
+        Connection-wide: every path switches. RTT and bandwidth estimates
+        carry over; the new algorithm starts seeded with each path's
+        previous window and checks it with its own resume logic.
+
+        Returns 0 when posted, 1 when the TX event ring is full (nothing
+        applied; wait on tx_event_ring_drain_event and retry).
+
+        Raises:
+            ValueError: unknown algorithm name or bad options.
+            ConnectionError: no transport, or the cnx is not open.
+        """
+        if self._cnx_ptr == 0 or self._transport is None:
+            raise ConnectionError("set_congestion_control_algorithm: cnx not open")
+        return self._transport.set_congestion_control_algorithm(
+            self._cnx_ptr, name, options)
+
     def set_default_datagram_priority(self, priority: int) -> None:
         """Datagram priority that new connections start at.
 
