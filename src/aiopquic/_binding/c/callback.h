@@ -512,6 +512,10 @@ typedef struct {
     uint64_t        worker_set_priority_rejected;
     uint64_t        worker_set_priority_last_err;
     uint64_t        worker_set_dgram_priority_applied;
+    /* CC switches applied; path 0's window after the last, stored
+     * before the count. */
+    uint64_t        worker_cc_applied;
+    uint64_t        worker_cc_applied_cwin;
     /* TX events discarded because their cnx was freed between push
      * and pop. Covers every event type behind the stale-cnx guard. */
     uint64_t        cnt_tx_event_dropped_dead_cnx;
@@ -2506,7 +2510,8 @@ static inline void aiopquic_apply_stream_priority(aiopquic_ctx_t* ctx,
 /* Switches a connection's congestion control, then seeds each path's new
  * algorithm with its previous window through seed_cwin, as session resume
  * does; the algorithm validates the seed with its own resume logic. */
-static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
+static void aiopquic_apply_cc_algorithm(aiopquic_ctx_t* ctx,
+                                        picoquic_cnx_t* cnx,
                                         const spsc_entry_t* entry) {
     picoquic_congestion_algorithm_t const* alg =
         (picoquic_congestion_algorithm_t const*)(uintptr_t)entry->error_code;
@@ -2526,11 +2531,8 @@ static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
         }
     }
     picoquic_set_congestion_algorithm_ex(cnx, alg, options);
-    if (old_cwin == NULL) {
-        return;
-    }
     uint64_t now = picoquic_get_quic_time(cnx->quic);
-    for (int i = 0; i < nb_paths && i < cnx->nb_paths; i++) {
+    for (int i = 0; old_cwin != NULL && i < nb_paths && i < cnx->nb_paths; i++) {
         if (old_cwin[i] > cnx->path[i]->cwin) {
             picoquic_per_ack_state_t ack_state = { 0 };
             ack_state.pc = picoquic_packet_context_application;
@@ -2543,6 +2545,9 @@ static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
     if (old_cwin != stack_cwin) {
         free(old_cwin);
     }
+    ctx->worker_cc_applied_cwin = cnx->nb_paths > 0 ? cnx->path[0]->cwin : 0;
+    __atomic_store_n(&ctx->worker_cc_applied, ctx->worker_cc_applied + 1,
+                     __ATOMIC_RELEASE);
 }
 
 static inline void aiopquic_apply_stream_chain(aiopquic_ctx_t* ctx,
@@ -2914,7 +2919,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                         aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                         break;
                     case SPSC_EVT_TX_SET_CC_ALGORITHM:
-                        aiopquic_apply_cc_algorithm(cnx, entry);
+                        aiopquic_apply_cc_algorithm(ctx, cnx, entry);
                         ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
                         aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                         break;
