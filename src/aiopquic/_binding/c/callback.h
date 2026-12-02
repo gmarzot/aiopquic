@@ -513,9 +513,13 @@ typedef struct {
     uint64_t        worker_set_priority_last_err;
     uint64_t        worker_set_dgram_priority_applied;
     /* CC switches applied; path 0's window after the last, stored
-     * before the count. */
+     * before the count, and its lowest while watched. */
     uint64_t        worker_cc_applied;
     uint64_t        worker_cc_applied_cwin;
+    uint64_t        worker_cc_applied_min_cwin;
+    /* The cnx watched after the last switch (NULL once done), and until. */
+    void*           cc_watch_cnx;
+    uint64_t        cc_watch_until;
     /* TX events discarded because their cnx was freed between push
      * and pop. Covers every event type behind the stale-cnx guard. */
     uint64_t        cnt_tx_event_dropped_dead_cnx;
@@ -2507,6 +2511,11 @@ static inline void aiopquic_apply_stream_priority(aiopquic_ctx_t* ctx,
     }
 }
 
+/* After a switch, path 0's window is watched for this many RTTs, and at
+ * least this long. */
+#define AIOPQUIC_CC_WATCH_RTTS 16
+#define AIOPQUIC_CC_WATCH_MIN_US 20000
+
 /* Switches a connection's congestion control, then seeds each path's new
  * algorithm with its previous window through seed_cwin, as session resume
  * does; the algorithm validates the seed with its own resume logic. */
@@ -2545,9 +2554,34 @@ static void aiopquic_apply_cc_algorithm(aiopquic_ctx_t* ctx,
     if (old_cwin != stack_cwin) {
         free(old_cwin);
     }
-    ctx->worker_cc_applied_cwin = cnx->nb_paths > 0 ? cnx->path[0]->cwin : 0;
+    uint64_t cwin = 0;
+    uint64_t watch = AIOPQUIC_CC_WATCH_MIN_US;
+    if (cnx->nb_paths > 0) {
+        cwin = cnx->path[0]->cwin;
+        if (watch < AIOPQUIC_CC_WATCH_RTTS * cnx->path[0]->smoothed_rtt) {
+            watch = AIOPQUIC_CC_WATCH_RTTS * cnx->path[0]->smoothed_rtt;
+        }
+    }
+    ctx->worker_cc_applied_cwin = cwin;
+    ctx->worker_cc_applied_min_cwin = cwin;
+    ctx->cc_watch_until = now + watch;
+    __atomic_store_n(&ctx->cc_watch_cnx, cnx, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx->worker_cc_applied, ctx->worker_cc_applied + 1,
                      __ATOMIC_RELEASE);
+}
+
+/* Lowest path-0 window of the cnx watched after a switch, until the
+ * watch ends or the cnx goes. */
+static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx, picoquic_quic_t* quic) {
+    picoquic_cnx_t* cnx = (picoquic_cnx_t*)ctx->cc_watch_cnx;
+    if (picoquic_current_time() >= ctx->cc_watch_until
+            || !aiopquic_cnx_live(ctx, quic, cnx) || cnx->nb_paths == 0) {
+        __atomic_store_n(&ctx->cc_watch_cnx, NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (cnx->path[0]->cwin < ctx->worker_cc_applied_min_cwin) {
+        ctx->worker_cc_applied_min_cwin = cnx->path[0]->cwin;
+    }
 }
 
 static inline void aiopquic_apply_stream_chain(aiopquic_ctx_t* ctx,
@@ -2632,6 +2666,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                              void* callback_argv) {
     aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)callback_ctx;
     ctx->cnt_loop_cb++;
+    if (ctx->cc_watch_cnx != NULL && quic != NULL) {
+        aiopquic_cc_watch(ctx, quic);
+    }
     /* Running: producers may skip the wake until time_check re-arms. */
     if (__atomic_load_n(&ctx->tx_worker_idle, __ATOMIC_RELAXED) != 0) {
         if (ctx->tx_worker_armed_at == 0) {

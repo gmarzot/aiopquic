@@ -404,6 +404,8 @@ cdef extern from "c/callback.h":
         uint64_t worker_set_dgram_priority_applied
         uint64_t worker_cc_applied
         uint64_t worker_cc_applied_cwin
+        uint64_t worker_cc_applied_min_cwin
+        void* cc_watch_cnx
         uint64_t cnt_tx_event_dropped_dead_cnx
         uint64_t cnt_tx_wrong_direction_dropped
         uint64_t cnt_tx_reattach_after_close
@@ -1826,6 +1828,8 @@ cdef class TransportContext:
             'set_dgram_priority_applied': self._ctx.worker_set_dgram_priority_applied,
             'cc_applied': self._ctx.worker_cc_applied,
             'cc_applied_cwin': self._ctx.worker_cc_applied_cwin,
+            'cc_applied_min_cwin': self._ctx.worker_cc_applied_min_cwin,
+            'cc_watching': 1 if self._ctx.cc_watch_cnx is not NULL else 0,
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
             'cnx_live_walks': self._ctx.cnt_cnx_live_walks,
             'live_cnxs_hooked': self._ctx.live_cnxs_hooked,
