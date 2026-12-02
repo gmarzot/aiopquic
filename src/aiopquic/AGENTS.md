@@ -118,6 +118,9 @@ Each destination takes all of a write or none; the return is None or `[(index, c
 reset, stopped, or closed) or `FANOUT_NO_MEMORY`. A refused destination must be served another way
 or removed; the set never drops one itself. `conn.transport` is the TransportContext (shard) a
 connection or session runs on: key per-shard sets by it, `DestSet(conn.transport)`.
+This API (`aiopquic.fanout`, `DestSet.add/add_datagram/remove`, `fanout()`, `fanout_datagram()`, the
+`FANOUT_*` codes and the semantics above) is stable for 0.8.x: one TransportContext per `DestSet`,
+used from the asyncio thread only. A None return means admitted, not delivered.
 
 ## Layout
 
