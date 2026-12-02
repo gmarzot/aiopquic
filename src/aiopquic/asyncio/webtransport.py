@@ -99,7 +99,11 @@ class _NoWait:
     def set_result(self, sid) -> None:
         self._done = True
         if self.on_created is not None:
-            self.on_created(sid)
+            # A raising callback must not abort the caller (e.g. session close).
+            try:
+                self.on_created(sid)
+            except Exception:
+                logger.exception("WT on_created callback failed")
 
     def set_exception(self, _exc) -> None:
         self.set_result(0)
@@ -324,7 +328,9 @@ class WebTransportSession:
 
         Parks first while the session's TX-queued budget is exceeded
         (_await_tx_data_capacity) — the stream-creation boundary is
-        the one point short-stream churn cannot bypass."""
+        the one point short-stream churn cannot bypass — and while
+        abandoned streams are retired. timeout starts after this
+        admission: neither wait counts against it."""
         if self.session_closed:
             raise WebTransportError("WT session closed")
         if not self.session_ready:
@@ -361,6 +367,8 @@ class WebTransportSession:
                     finally:
                         self._ring_parked_creates -= 1
                 else:
+                    if self._loop.time() >= deadline:
+                        raise TimeoutError
                     await asyncio.sleep(0)
             if self.session_closed:
                 raise WebTransportError("WT session closed")
@@ -936,8 +944,10 @@ class WebTransportSession:
         """Async-generator: yield WebTransportStreamDataReceived (and
         any final WebTransportStreamReset) for stream_id, then return
         on FIN or reset. Once it has yielded the FIN or reset, the
-        stream's inbox is released and a later call returns at once; a
-        reader closed before that leaves the inbox for a later call."""
+        stream's inbox is released and a later call returns at once,
+        until the native stream is destroyed; after that, a later call
+        waits for events that never come. A reader closed before the
+        FIN or reset leaves the inbox for a later call."""
         if stream_id in self._inbox_done:
             return
         q = self._stream_inbox.get(stream_id)
