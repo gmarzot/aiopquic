@@ -356,6 +356,7 @@ typedef struct {
      * Cython properties to verify per-event accounting. Plain ints,
      * read with relaxed semantics (only one writer). */
     uint64_t        worker_mark_active_processed;
+    uint64_t        worker_mark_batch_processed;
     uint64_t        worker_prepare_to_send_calls;
     uint64_t        worker_prepare_to_send_pulled_bytes;
     /* RX-side: events lost for want of memory. A full rx_event_ring
@@ -1105,6 +1106,77 @@ static inline int aiopquic_tx_push_sc(aiopquic_ctx_t* ctx,
     return rc;
 }
 
+/* One stream of a mark batch; sc is referenced while queued. wt: h3zero
+ * owns the stream's app context. */
+typedef struct {
+    void*                  cnx;
+    aiopquic_stream_ctx_t* sc;
+    uint64_t               stream_id;
+    uint32_t               wt;
+    uint32_t               reserved;
+} aiopquic_mark_t;
+
+/* Payload of SPSC_EVT_TX_MARK_ACTIVE_BATCH. */
+typedef struct {
+    uint32_t        n;
+    uint32_t        cap;
+    aiopquic_mark_t marks[];
+} aiopquic_mark_batch_t;
+
+static inline aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap) {
+    aiopquic_mark_batch_t* b = (aiopquic_mark_batch_t*)malloc(
+        sizeof(aiopquic_mark_batch_t) + (size_t)cap * sizeof(aiopquic_mark_t));
+    if (b != NULL) {
+        b->n = 0;
+        b->cap = cap;
+    }
+    return b;
+}
+
+/* Caller keeps b->n < b->cap. */
+static inline void aiopquic_mark_batch_add(aiopquic_mark_batch_t* b, void* cnx,
+                                           aiopquic_stream_ctx_t* sc,
+                                           uint64_t stream_id, int wt) {
+    aiopquic_mark_t* m = &b->marks[b->n++];
+    m->cnx = cnx;
+    m->sc = sc;
+    m->stream_id = stream_id;
+    m->wt = (uint32_t)(wt != 0);
+    m->reserved = 0;
+    aiopquic_stream_ctx_ref(sc);
+}
+
+/* Drops the marks of streams since gone; returns the marks left. */
+static inline uint32_t aiopquic_mark_batch_prune(aiopquic_mark_batch_t* b) {
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < b->n; i++) {
+        if (b->marks[i].sc->pending_destroy) {
+            aiopquic_stream_ctx_destroy(b->marks[i].sc);
+        } else {
+            b->marks[k++] = b->marks[i];
+        }
+    }
+    b->n = k;
+    return k;
+}
+
+static inline void aiopquic_mark_batch_free(aiopquic_mark_batch_t* b) {
+    for (uint32_t i = 0; i < b->n; i++) {
+        aiopquic_stream_ctx_destroy(b->marks[i].sc);
+    }
+    free(b);
+}
+
+/* Asyncio thread: queue b; the ring owns it once this returns 0. */
+static inline int aiopquic_tx_push_mark_batch(aiopquic_ctx_t* ctx,
+                                              aiopquic_mark_batch_t* b) {
+    spsc_entry_t entry = {0};
+    entry.event_type = SPSC_EVT_TX_MARK_ACTIVE_BATCH;
+    entry.stream_ctx = b;
+    entry.aux = b->n;
+    return spsc_ring_push(ctx->tx_event_ring, &entry, NULL, 0);
+}
+
 /* Asyncio thread, the worker stopped: drop the sc references of TX
  * entries it never consumed. A swept entry is cleared, so a second sweep
  * is a no-op. */
@@ -1116,6 +1188,10 @@ static inline void aiopquic_tx_sc_release_undrained(aiopquic_ctx_t* ctx) {
         spsc_entry_t* e = &r->entries[i & r->mask];
         aiopquic_tx_event_release(e);
         if (aiopquic_tx_event_owns_sc(e->event_type)) {
+            e->stream_ctx = NULL;
+        } else if (e->event_type == SPSC_EVT_TX_MARK_ACTIVE_BATCH
+                   && e->stream_ctx != NULL) {
+            aiopquic_mark_batch_free((aiopquic_mark_batch_t*)e->stream_ctx);
             e->stream_ctx = NULL;
         }
     }
@@ -2502,6 +2578,49 @@ static inline const aiopquic_stream_chain_arg_t* aiopquic_tx_chain_arg(
         ? (const aiopquic_stream_chain_arg_t*)entry->data_buf : NULL;
 }
 
+/* MARK_ACTIVE on a live cnx: chain readiness for a chained csc, else
+ * activate. sc is NULL for a WT stream. */
+static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+                                        uint64_t stream_id,
+                                        aiopquic_stream_ctx_t* sc,
+                                        aiopquic_stream_ctx_t* csc) {
+    if (csc != NULL && csc->chain != NULL) {
+        aiopquic_chain_ready(ctx, csc, 0);
+    } else if (sc != NULL) {
+        if (aiopquic_cnx_closing(cnx)) {
+            ctx->cnt_tx_reattach_after_close++;
+        } else {
+            picoquic_mark_active_stream(cnx, stream_id, 1, sc);
+        }
+    } else {
+        picoquic_mark_active_stream_v2(cnx, stream_id, 1);
+    }
+}
+
+/* Each mark checks its own cnx, as the stale-cnx guard does per event. */
+static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
+                                      aiopquic_mark_batch_t* b) {
+    for (uint32_t i = 0; i < b->n; i++) {
+        aiopquic_mark_t* m = &b->marks[i];
+        picoquic_cnx_t* cnx = (picoquic_cnx_t*)m->cnx;
+        if (!cnx || !aiopquic_cnx_live(ctx, quic, cnx)) {
+            ctx->cnt_tx_event_dropped_dead_cnx++;
+        } else if (m->wt) {
+            aiopquic_mark_stream_active(
+                ctx, cnx, m->stream_id, NULL,
+                ctx->chain_count > 0
+                    ? aiopquic_wt_sc_of_stream(cnx, m->stream_id) : NULL);
+            ctx->worker_mark_active_processed++;
+        } else {
+            aiopquic_mark_stream_active(ctx, cnx, m->stream_id, m->sc, m->sc);
+            ctx->worker_mark_active_processed++;
+        }
+        aiopquic_stream_ctx_destroy(m->sc);
+    }
+    free(b);
+    ctx->worker_mark_batch_processed++;
+}
+
 static int aiopquic_loop_cb(picoquic_quic_t* quic,
                              picoquic_packet_loop_cb_enum cb_mode,
                              void* callback_ctx,
@@ -2638,6 +2757,19 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                     continue;
                 }
 
+                /* Ahead of the stale-cnx guard: entry.cnx is unset. */
+                if (entry->event_type == SPSC_EVT_TX_MARK_ACTIVE_BATCH) {
+                    aiopquic_mark_batch_t* b =
+                        (aiopquic_mark_batch_t*)entry->stream_ctx;
+                    entry->stream_ctx = NULL;
+                    if (b != NULL) {
+                        aiopquic_mark_batch_apply(ctx, quic, b);
+                    }
+                    ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
+                    aiopquic_maybe_fire_tx_event_ring_drained(ctx);
+                    continue;
+                }
+
                 /* Ahead of the stale-cnx guard: the ring is released
                  * whether or not its cnx lives; cnx is only a table key. */
                 if (entry->event_type == SPSC_EVT_TX_DGRAM_RING_RELEASE) {
@@ -2717,20 +2849,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                                                         entry->stream_ctx == NULL,
                                                         chain);
                         }
-                        if (csc != NULL && csc->chain != NULL) {
-                            aiopquic_chain_ready(ctx, csc, 0);
-                        } else if (entry->stream_ctx != NULL) {
-                            if (aiopquic_cnx_closing(cnx)) {
-                                ctx->cnt_tx_reattach_after_close++;
-                            } else {
-                                picoquic_mark_active_stream(
-                                    cnx, entry->stream_id, 1,
-                                    entry->stream_ctx);
-                            }
-                        } else {
-                            picoquic_mark_active_stream_v2(cnx, entry->stream_id,
-                                                            1);
-                        }
+                        aiopquic_mark_stream_active(
+                            ctx, cnx, entry->stream_id,
+                            (aiopquic_stream_ctx_t*)entry->stream_ctx, csc);
                         aiopquic_tx_event_release(entry);
                         ctx->worker_mark_active_processed++;
                         ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);

@@ -115,9 +115,11 @@ unknown or ended stream; a conn of another transport or the wrong set kind raise
 index names one add: `remove(index)` returns False, and changes nothing, once its slot was reused.
 Each destination takes all of a write or none; the return is None or `[(index, code)]` with
 `FANOUT_EVENT_RING_FULL`, `FANOUT_RING_FULL`, `FANOUT_TOO_LARGE`, `FANOUT_GONE` (FIN'd by any writer,
-reset, stopped, or closed) or `FANOUT_NO_MEMORY`. A refused destination must be served another way
-or removed; the set never drops one itself. `conn.transport` is the TransportContext (shard) a
-connection or session runs on: key per-shard sets by it, `DestSet(conn.transport)`.
+reset, stopped, or closed) or `FANOUT_NO_MEMORY`. One TX event per call carries the streams it
+re-arms, so a set may hold more streams than the TX event ring has entries. A refused destination
+must be served another way or removed; the set never drops one itself. `conn.transport` is the
+TransportContext (shard) a connection or session runs on: key per-shard sets by it,
+`DestSet(conn.transport)`.
 This API (`aiopquic.fanout`, `DestSet.add/add_datagram/remove`, `fanout()`, `fanout_datagram()`, the
 `FANOUT_*` codes and the semantics above) is stable for 0.8.x: one TransportContext per `DestSet`,
 used from the asyncio thread only. A None return means admitted, not delivered.

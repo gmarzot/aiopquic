@@ -408,8 +408,8 @@ async def test_owed_marks_post_on_next_call():
             assert await _until(lambda: p.rx.data(sid) == b"H"), p.kind
         await asyncio.sleep(0.05)
         n = len(peers)
-        # Every first mark fails, and so does the retry that ends the call.
-        _fanout_fail_marks(t, 2 * n)
+        # The call's one mark batch fails to post.
+        _fanout_fail_marks(t, 1)
         data = b"owed" * 500
         assert t.fanout(ds, data) is None
         assert _fanout_fail_marks(t, 0) == 0
@@ -424,6 +424,61 @@ async def test_owed_marks_post_on_next_call():
         for p, sid in zip(peers, sids):
             assert await _until(lambda: sid in p.rx.fins), p.kind
             assert p.rx.data(sid) == b"H" + data, p.kind
+
+
+@pytest.mark.asyncio
+async def test_one_event_marks_more_parked_streams_than_the_ring_holds():
+    srv = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+    srv.event_ring_capacity = 16
+    async with _rig(server_cfg=srv) as (t, peers):
+        assert t.tx_event_ring_capacity == 16
+        ds = DestSet(t)
+        dests = []
+        for p in peers:
+            for _ in range(6):
+                sid = await p.open_stream()
+                assert ds.add(p.srv, sid) is not None, p.kind
+                dests.append((p, sid))
+        assert len(ds) > t.tx_event_ring_capacity
+        payloads = _payloads(8, seed=3)
+        c0, refusals0 = t.counters, t.fanout_refusals
+        for i, data in enumerate(payloads):
+            await asyncio.sleep(0.05)       # the streams drain and park
+            assert t.fanout(ds, data, i == len(payloads) - 1) is None
+        want = b"H" + b"".join(payloads)
+        for p, sid in dests:
+            assert await _until(lambda: sid in p.rx.fins), (
+                p.kind, len(p.rx.data(sid)), len(want))
+            assert p.rx.data(sid) == want, p.kind
+        c1 = t.counters
+        assert t.fanout_refusals == refusals0
+        assert 1 <= (c1["mark_batch_processed"]
+                     - c0["mark_batch_processed"]) <= len(payloads)
+        assert (c1["mark_active_processed"]
+                - c0["mark_active_processed"]) >= len(ds)
+
+
+@pytest.mark.asyncio
+async def test_batch_drops_the_mark_of_a_dead_connection():
+    async with _rig(n_quic=1, n_wt=1) as (t, peers):
+        ds, sids, idxs = await _fanout_dests(t, peers)
+        for p, sid in zip(peers, sids):
+            assert await _until(lambda: p.rx.data(sid) == b"H"), p.kind
+        await asyncio.sleep(0.05)
+        # A connection pointer the worker never knew, as one deleted.
+        sc = stream_ctx_create()
+        ghost = ds._add(_dest(t, sc, sid=0, cnx=1))
+        dropped0 = t.counters["tx_event_dropped_dead_cnx"]
+        data = b"d" * 500
+        assert t.fanout(ds, data, True) is None
+        for p, sid in zip(peers, sids):
+            assert await _until(lambda: sid in p.rx.fins), p.kind
+            assert p.rx.data(sid) == b"H" + data, p.kind
+        assert await _until(
+            lambda: t.counters["tx_event_dropped_dead_cnx"] > dropped0)
+        assert _stream_ctx_refs(sc) == 2      # ours and the set's
+        assert ds.remove(ghost) is True
+        stream_ctx_destroy(sc)
 
 
 # --- without a network: a transport that never starts ---------------------
@@ -509,19 +564,22 @@ def test_too_large_and_event_ring_full_commit_nothing():
             for i, sc in enumerate(scs)]
     assert t.fanout(ds, b"x" * 5000) == [(ix, FANOUT_TOO_LARGE)
                                          for ix in idxs]
-    # No worker drains the event ring: each first write needs a MARK.
-    refused = t.fanout(ds, b"y" * 100)
-    assert refused and all(code == FANOUT_EVENT_RING_FULL
-                           for _, code in refused)
-    took = [i for i in range(12) if idxs[i] not in dict(refused)]
-    assert 1 <= len(took) <= 8, refused
-    for i, sc in enumerate(scs):
-        assert t.tx_data_ring_used(sc) == (100 if i in took else 0)
+    # No worker drains the event ring: one event marks all 12 streams.
+    ring0 = t.tx_event_ring_count
+    assert t.fanout(ds, b"y" * 100) is None
+    assert t.tx_event_ring_count == ring0 + 1
+    others = []
+    while t.tx_event_ring_count < t.tx_event_ring_capacity:
+        sc = stream_ctx_create()
+        others.append(DestSet(t))
+        others[-1]._add(_dest(t, sc, sid=4 * (12 + len(others))))
+        stream_ctx_destroy(sc)
+        assert t.fanout(others[-1], b"o") is None
     # A full event ring refuses every destination, as tx_send_atomic does.
     assert sorted(t.fanout(ds, b"z" * 10)) == sorted(
         (ix, FANOUT_EVENT_RING_FULL) for ix in idxs)
-    for i, sc in enumerate(scs):
-        assert t.tx_data_ring_used(sc) == (100 if i in took else 0)
+    for sc in scs:
+        assert t.tx_data_ring_used(sc) == 100
 
 
 def test_stale_index_after_reuse():
@@ -575,7 +633,7 @@ def test_owed_mark_is_not_a_refusal():
         ds = DestSet(t)
         ix = ds._add(_dest(t, sc))
         ring0 = t.tx_event_ring_count
-        _fanout_fail_marks(t, 2)
+        _fanout_fail_marks(t, 1)
         assert t.fanout(ds, b"x" * 100) is None
         assert t.tx_data_ring_used(sc) == 100
         assert _fanout_owed(t) == 1 and t.tx_event_ring_count == ring0
@@ -588,7 +646,7 @@ def test_owed_mark_is_not_a_refusal():
         ds.remove(ix)
         sc2 = stream_ctx_create()
         ix2 = ds._add(_dest(t, sc2, sid=4))
-        _fanout_fail_marks(t, 2)
+        _fanout_fail_marks(t, 1)
         assert t.fanout(ds, b"z") is None
         assert _fanout_owed(t) == 1 and _stream_ctx_refs(sc2) == 3
         stream_ctx_mark_gone(sc2)
@@ -599,3 +657,53 @@ def test_owed_mark_is_not_a_refusal():
         stream_ctx_destroy(sc2)
     finally:
         stream_ctx_destroy(sc)
+
+
+def test_one_event_marks_streams_past_the_ring_size():
+    gc.collect()
+    base = _alive()
+    t = TransportContext()
+    n = t.tx_event_ring_capacity + 952
+    scs = [stream_ctx_create() for _ in range(n)]
+    ds = DestSet(t)
+    for i, sc in enumerate(scs):
+        ds._add(_dest(t, sc, sid=4 * i))
+        stream_ctx_destroy(sc)
+    ring0 = t.tx_event_ring_count
+    pushes0 = t.counters["tx_event_ring_pushes"]
+    assert t.fanout(ds, b"m" * 100) is None
+    assert t.tx_event_ring_count == ring0 + 1
+    assert t.counters["tx_event_ring_pushes"] == pushes0 + 1
+    # Still armed: the next call needs no event.
+    assert t.fanout(ds, b"n" * 100) is None
+    assert t.tx_event_ring_count == ring0 + 1
+    assert all(t.tx_data_ring_used(sc) == 200 for sc in scs)
+    assert all(_stream_ctx_refs(sc) == 2 for sc in scs)
+    del ds
+    gc.collect()
+    assert _alive() == base + n           # the queued batch's references
+    del t
+    gc.collect()
+    assert _alive() == base
+
+
+def test_shutdown_drops_queued_and_owed_batches():
+    gc.collect()
+    base = _alive()
+    t = TransportContext()
+    scs = [stream_ctx_create() for _ in range(6)]
+    queued, owed = DestSet(t), DestSet(t)
+    for i, sc in enumerate(scs):
+        (queued if i < 3 else owed)._add(_dest(t, sc, sid=4 * i))
+        stream_ctx_destroy(sc)
+    assert t.fanout(queued, b"q") is None
+    _fanout_fail_marks(t, 1)
+    assert t.fanout(owed, b"o") is None
+    assert _fanout_owed(t) == 3
+    assert all(_stream_ctx_refs(sc) == 2 for sc in scs)
+    del queued, owed
+    gc.collect()
+    assert _alive() == base + 6
+    del t
+    gc.collect()
+    assert _alive() == base

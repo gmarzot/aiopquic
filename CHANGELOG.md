@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `fanout()` posts one TX event per call for the streams it re-arms, instead of one per stream, so a `DestSet` may hold more streams than the TX event ring has entries. New counter `mark_batch_processed`.
 - Fanout: the `aiopquic.fanout` API (`DestSet`, `fanout()`, `fanout_datagram()`, the `FANOUT_*` codes and their semantics) is stable for 0.8.x.
 - Experimental: `set_congestion_control_algorithm(name, options=None)` on `QuicConnection` and `WebTransportSession` switches one connection's congestion control mid-connection; the new algorithm starts seeded with each path's previous window. Carries a picoquic c4 fix: a seeded window no longer leaves c4's delay threshold at 0, which divided by zero on the next delay sample.
 - Fanout: `DestSet` indexes carry a slot generation, so `remove()` with a stale index returns False and leaves the newer entry; `fanout()` refuses a stream another writer FIN'd with `FANOUT_GONE`; a MARK_ACTIVE that fails after its bytes are committed is owed and re-posted, never reported as a refusal.
