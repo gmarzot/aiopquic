@@ -2676,6 +2676,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 ? aiopquic_tx_worker_idle_arm(ctx)
                 : spsc_ring_peek(ctx->tx_event_ring) != NULL;
             if (!queued) {
+                /* An arm with no TX entry behind it: its producer may
+                 * have skipped the wake, so fire before waiting. */
+                aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                 break;
             }
             /* Drained entries can make a send due now. */
