@@ -92,6 +92,8 @@ after the call. `set_stream_chain(sid, chain, order)` (`QuicConnection`, `WebTra
 time by (order, stream id): only the chain's lowest stream with data is active, and the next takes
 over when it drains, ends or resets, so the chain shares its priority level as one stream. A chain is
 its id on one connection; chain 0 takes a stream out. Same return as `set_stream_priority`.
+`set_congestion_control_algorithm(name, options=None)` (`QuicConnection`, `WebTransportSession`, per
+connection) switches congestion control, seeding the new algorithm with each path's previous window.
 
 **Addresses.** `peer_address()` / `local_address()` on `QuicConnection` and
 `WebTransportSession` return `(host, port)` (IPv4-mapped IPv6 as IPv4), or None before the

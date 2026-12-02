@@ -24,7 +24,7 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t, int64_t, uintptr_t
 from libc.stdlib cimport free, malloc, realloc
-from libc.string cimport memcpy, memset
+from libc.string cimport memcpy, memset, strcmp
 
 from aiopquic._binding.spsc_ring cimport (
     spsc_ring_t, spsc_ring_create, spsc_ring_destroy,
@@ -63,6 +63,8 @@ from aiopquic._binding.spsc_ring cimport (
     SPSC_EVT_TX_SET_MAX_CONNECTIONS,
     SPSC_EVT_TX_SET_STREAM_CHAIN,
     SPSC_EVT_TX_WT_SET_STREAM_CHAIN,
+    SPSC_EVT_TX_SET_CC_ALGORITHM,
+    SPSC_EVT_TX_WT_SET_CC_ALGORITHM,
     aiopquic_stream_chain_arg_t,
     SPSC_EVT_DATAGRAM_TX_DRAINED,
     SPSC_EVT_TX_CNX_REFRESH,
@@ -1574,6 +1576,9 @@ cdef class TransportContext:
     cdef bytes _ticket_key
     cdef bytes _web_folder
     cdef bytes _cc_options
+    # Per-connection option strings, freed after picoquic in __dealloc__.
+    cdef char** _cnx_cc_opts
+    cdef size_t _cnx_cc_opts_n
     cdef picohttp_server_path_item_t _wt_path_item
     cdef picohttp_server_parameters_t _wt_params
     # Forensic counters for the atomic send_stream_data path.
@@ -1657,15 +1662,23 @@ cdef class TransportContext:
         self._batch_refs = NULL
         self._batch_refs_n = 0
         self._batch_refs_cap = 0
+        self._cnx_cc_opts = NULL
+        self._cnx_cc_opts_n = 0
         if self._ctx is NULL:
             raise MemoryError("Failed to create transport context")
         # Register for module-level SIGUSR2 counter dump.
         _TRANSPORT_REGISTRY.add(self)
 
     def __dealloc__(self):
+        cdef size_t i
         self._shutdown()
         free(self._batch_refs)
         self._batch_refs = NULL
+        for i in range(self._cnx_cc_opts_n):
+            free(self._cnx_cc_opts[i])
+        free(self._cnx_cc_opts)
+        self._cnx_cc_opts = NULL
+        self._cnx_cc_opts_n = 0
         if self._ctx is not NULL:
             self._release_undrained_rx()
             aiopquic_ctx_destroy(self._ctx)
@@ -3669,6 +3682,67 @@ cdef class TransportContext:
                 picoquic_wake_up_network_thread(self._thread_ctx)
         return 0
 
+    cdef int _cnx_cc_entry(self, spsc_entry_t* entry, name, options) except -1:
+        """Fill entry's algorithm and option fields; ValueError for a bad
+        name or options."""
+        cdef bytes b_name, b_opts
+        cdef const void* alg
+        cdef const char* c_opts
+        cdef char* held = NULL
+        cdef char** grown
+        cdef size_t i, n
+        if name is None:
+            raise ValueError("congestion_control_algorithm is required")
+        check_congestion_control_algorithm(name)
+        check_congestion_control_options(options, name)
+        b_name = name.encode() if isinstance(name, str) else name
+        alg = picoquic_get_congestion_algorithm(b_name)
+        entry.error_code = <uint64_t><uintptr_t>alg
+        if options is None:
+            return 0
+        b_opts = options.encode()
+        c_opts = b_opts
+        n = len(b_opts)
+        # picoquic keeps the pointer: one copy per distinct string.
+        for i in range(self._cnx_cc_opts_n):
+            if strcmp(self._cnx_cc_opts[i], c_opts) == 0:
+                held = self._cnx_cc_opts[i]
+                break
+        if held is NULL:
+            grown = <char**>realloc(
+                self._cnx_cc_opts, (self._cnx_cc_opts_n + 1) * sizeof(char*))
+            if grown is NULL:
+                raise MemoryError()
+            self._cnx_cc_opts = grown
+            held = <char*>malloc(n + 1)
+            if held is NULL:
+                raise MemoryError()
+            memcpy(held, c_opts, n + 1)
+            self._cnx_cc_opts[self._cnx_cc_opts_n] = held
+            self._cnx_cc_opts_n += 1
+        entry.stream_id = <uint64_t><uintptr_t>held
+        return 0
+
+    def set_congestion_control_algorithm(self, uintptr_t cnx_ptr, name,
+                                         options=None):
+        """Switch one connection's congestion control to `name`, with
+        `options` for it. Each path's new algorithm is seeded with its
+        previous window. Returns 0 posted, 1 TX event ring full (retry).
+        Raises ValueError for an unknown name or bad options."""
+        cdef spsc_entry_t entry
+        memset(&entry, 0, sizeof(entry))
+        self._cnx_cc_entry(&entry, name, options)
+        entry.event_type = SPSC_EVT_TX_SET_CC_ALGORITHM
+        entry.cnx = <void*>cnx_ptr
+        while spsc_ring_push(self._ctx.tx_event_ring, &entry, NULL, 0) != 0:
+            if aiopquic_arm_tx_event_ring_drain_pending(self._ctx):
+                return 1
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        if self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+        return 0
+
     def set_default_datagram_priority(self, uint8_t priority):
         """Datagram priority new connections start at (picoquic default 9).
         Applies to connections created after the call."""
@@ -5034,6 +5108,26 @@ cdef class WebTransportSessionState:
         self._transport.wake_up()
         return 0
 
+    def push_congestion_control_algorithm(self, name, options=None):
+        """Congestion control for this session's connection; see
+        TransportContext.set_congestion_control_algorithm(). Returns 0
+        posted, 1 TX event ring full (retry)."""
+        cdef spsc_entry_t entry
+        if self._wt is NULL:
+            raise ConnectionError("WT session closed")
+        memset(&entry, 0, sizeof(entry))
+        self._transport._cnx_cc_entry(&entry, name, options)
+        entry.event_type = SPSC_EVT_TX_WT_SET_CC_ALGORITHM
+        entry.cnx = <void*>self._wt
+        entry.stream_ctx = <void*>self._wt
+        while spsc_ring_push(
+                self._transport._ctx.tx_event_ring, &entry, NULL, 0) != 0:
+            if aiopquic_arm_tx_event_ring_drain_pending(self._transport._ctx):
+                return 1
+        self._transport._ctx.cnt_tx_event_ring_pushes += 1
+        self._transport.wake_up()
+        return 0
+
     def push_stop_sending(self, uint64_t stream_id, uint64_t error_code):
         cdef spsc_entry_t entry
         memset(&entry, 0, sizeof(entry))
@@ -5076,6 +5170,8 @@ cdef extern from "c/test_access.h":
     int aiopquic_test_cnx_datagram_priority(picoquic_cnx_t* cnx)
     int aiopquic_test_default_datagram_priority(picoquic_quic_t* quic)
     const char* aiopquic_test_cnx_cc_options(picoquic_cnx_t* cnx)
+    const char* aiopquic_test_cnx_cc_algorithm(picoquic_cnx_t* cnx)
+    int64_t aiopquic_test_cnx_path0_cwin(picoquic_cnx_t* cnx)
     int aiopquic_test_cnx_packet_train_mode(picoquic_cnx_t* cnx)
     void aiopquic_test_take_perflog(picoquic_quic_t* quic)
     int aiopquic_test_hold_tx_wake(aiopquic_ctx_t* ctx)
@@ -5152,6 +5248,36 @@ def _wt_cc_options(WebTransportSessionState st):
     if st._wt is NULL:
         return None
     return _cnx_cc_options(st._wt.cnx)
+
+
+cdef _cnx_cc_algorithm(picoquic_cnx_t* cnx):
+    cdef const char* s = aiopquic_test_cnx_cc_algorithm(cnx)
+    return None if s is NULL else s.decode()
+
+
+def _cc_algorithm(uintptr_t cnx_ptr):
+    """picoquic's congestion-control algorithm name for a connection, or
+    None (test only)."""
+    return _cnx_cc_algorithm(<picoquic_cnx_t*>cnx_ptr)
+
+
+def _wt_cc_algorithm(WebTransportSessionState st):
+    """The algorithm name of a WT session's connection, or None (test only)."""
+    if st._wt is NULL:
+        return None
+    return _cnx_cc_algorithm(st._wt.cnx)
+
+
+def _path0_cwin(uintptr_t cnx_ptr):
+    """Path 0's congestion window in bytes, -1 for none (test only)."""
+    return aiopquic_test_cnx_path0_cwin(<picoquic_cnx_t*>cnx_ptr)
+
+
+def _wt_path0_cwin(WebTransportSessionState st):
+    """Path 0's window of a WT session's connection, -1 for none (test only)."""
+    if st._wt is NULL:
+        return -1
+    return aiopquic_test_cnx_path0_cwin(st._wt.cnx)
 
 
 def _packet_train_mode(uintptr_t cnx_ptr):

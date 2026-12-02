@@ -216,9 +216,17 @@ typedef enum {
      * wt_session pointer in entry.cnx. */
     SPSC_EVT_TX_SET_STREAM_CHAIN = 156,
     SPSC_EVT_TX_WT_SET_STREAM_CHAIN = 157,
+
+    /* Congestion control of one connection (asyncio → picoquic worker):
+     * entry.error_code the picoquic_congestion_algorithm_t*, entry.stream_id
+     * the option string (0 for none), owned by the TransportContext. The WT
+     * twin carries a wt_session pointer in entry.cnx. */
+    SPSC_EVT_TX_SET_CC_ALGORITHM = 158,
+    SPSC_EVT_TX_WT_SET_CC_ALGORITHM = 159,
+
     /* MARK_ACTIVE for each stream of an aiopquic_mark_batch_t in
      * entry.stream_ctx (one fanout() call); the worker frees it. */
-    SPSC_EVT_TX_MARK_ACTIVE_BATCH = 158,
+    SPSC_EVT_TX_MARK_ACTIVE_BATCH = 160,
 
     /* WebTransport (H3) — picoquic thread → asyncio thread. The
      * `cnx` field carries the picoquic_cnx_t*; `stream_id` is the

@@ -1827,6 +1827,15 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         return 1;
     }
 
+    case SPSC_EVT_TX_WT_SET_CC_ALGORITHM: {
+        if (!s || !s->cnx) {
+            ctx->cnt_tx_event_dropped_dead_cnx++;
+            return 1;
+        }
+        aiopquic_apply_cc_algorithm(s->cnx, entry);
+        return 1;
+    }
+
     case SPSC_EVT_TX_WT_STOP_SENDING: {
         if (!s || !s->cnx) return 1;
         if (aiopquic_stream_can_receive(s->cnx, entry->stream_id)) {
