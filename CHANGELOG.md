@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `fanout()` posts one TX event per call for the streams it re-arms, instead of one per stream, so a `DestSet` may hold more streams than the TX event ring has entries. New counter `mark_batch_processed`.
 - WebTransport: `create_stream()` raises `TimeoutError` at its timeout while the TX event ring stays full, instead of retrying past it; the timeout starts once the create is admitted (queued-byte budget and stream retirement are not counted). An `on_created` callback that raises is logged, so session close still fails the other pending creates and wakes parked writers.
 - Experimental: `set_congestion_control_algorithm(name, options=None)` on `QuicConnection` and `WebTransportSession` switches one connection's congestion control mid-connection; the new algorithm starts seeded with each path's previous window. Carries a picoquic c4 fix: a seeded window no longer leaves c4's delay threshold at 0, which divided by zero on the next delay sample.
 - Fanout: `DestSet` indexes carry a slot generation, so `remove()` with a stale index returns False and leaves the newer entry; `fanout()` refuses a stream another writer FIN'd with `FANOUT_GONE`; a MARK_ACTIVE that fails after its bytes are committed is owed and re-posted, never reported as a refusal.
