@@ -512,6 +512,14 @@ typedef struct {
     uint64_t        worker_set_priority_rejected;
     uint64_t        worker_set_priority_last_err;
     uint64_t        worker_set_dgram_priority_applied;
+    /* CC switches applied; path 0's window after the last, stored
+     * before the count, and its lowest while watched. */
+    uint64_t        worker_cc_applied;
+    uint64_t        worker_cc_applied_cwin;
+    uint64_t        worker_cc_applied_min_cwin;
+    /* The cnx watched after the last switch (NULL once done), and until. */
+    void*           cc_watch_cnx;
+    uint64_t        cc_watch_until;
     /* TX events discarded because their cnx was freed between push
      * and pop. Covers every event type behind the stale-cnx guard. */
     uint64_t        cnt_tx_event_dropped_dead_cnx;
@@ -2503,10 +2511,16 @@ static inline void aiopquic_apply_stream_priority(aiopquic_ctx_t* ctx,
     }
 }
 
+/* After a switch, path 0's window is watched for this many RTTs, and at
+ * least this long. */
+#define AIOPQUIC_CC_WATCH_RTTS 16
+#define AIOPQUIC_CC_WATCH_MIN_US 20000
+
 /* Switches a connection's congestion control, then seeds each path's new
  * algorithm with its previous window through seed_cwin, as session resume
  * does; the algorithm validates the seed with its own resume logic. */
-static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
+static void aiopquic_apply_cc_algorithm(aiopquic_ctx_t* ctx,
+                                        picoquic_cnx_t* cnx,
                                         const spsc_entry_t* entry) {
     picoquic_congestion_algorithm_t const* alg =
         (picoquic_congestion_algorithm_t const*)(uintptr_t)entry->error_code;
@@ -2526,11 +2540,8 @@ static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
         }
     }
     picoquic_set_congestion_algorithm_ex(cnx, alg, options);
-    if (old_cwin == NULL) {
-        return;
-    }
     uint64_t now = picoquic_get_quic_time(cnx->quic);
-    for (int i = 0; i < nb_paths && i < cnx->nb_paths; i++) {
+    for (int i = 0; old_cwin != NULL && i < nb_paths && i < cnx->nb_paths; i++) {
         if (old_cwin[i] > cnx->path[i]->cwin) {
             picoquic_per_ack_state_t ack_state = { 0 };
             ack_state.pc = picoquic_packet_context_application;
@@ -2542,6 +2553,34 @@ static void aiopquic_apply_cc_algorithm(picoquic_cnx_t* cnx,
     }
     if (old_cwin != stack_cwin) {
         free(old_cwin);
+    }
+    uint64_t cwin = 0;
+    uint64_t watch = AIOPQUIC_CC_WATCH_MIN_US;
+    if (cnx->nb_paths > 0) {
+        cwin = cnx->path[0]->cwin;
+        if (watch < AIOPQUIC_CC_WATCH_RTTS * cnx->path[0]->smoothed_rtt) {
+            watch = AIOPQUIC_CC_WATCH_RTTS * cnx->path[0]->smoothed_rtt;
+        }
+    }
+    ctx->worker_cc_applied_cwin = cwin;
+    ctx->worker_cc_applied_min_cwin = cwin;
+    ctx->cc_watch_until = now + watch;
+    __atomic_store_n(&ctx->cc_watch_cnx, cnx, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->worker_cc_applied, ctx->worker_cc_applied + 1,
+                     __ATOMIC_RELEASE);
+}
+
+/* Lowest path-0 window of the cnx watched after a switch, until the
+ * watch ends or the cnx goes. */
+static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx, picoquic_quic_t* quic) {
+    picoquic_cnx_t* cnx = (picoquic_cnx_t*)ctx->cc_watch_cnx;
+    if (picoquic_current_time() >= ctx->cc_watch_until
+            || !aiopquic_cnx_live(ctx, quic, cnx) || cnx->nb_paths == 0) {
+        __atomic_store_n(&ctx->cc_watch_cnx, NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (cnx->path[0]->cwin < ctx->worker_cc_applied_min_cwin) {
+        ctx->worker_cc_applied_min_cwin = cnx->path[0]->cwin;
     }
 }
 
@@ -2627,6 +2666,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                              void* callback_argv) {
     aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)callback_ctx;
     ctx->cnt_loop_cb++;
+    if (ctx->cc_watch_cnx != NULL && quic != NULL) {
+        aiopquic_cc_watch(ctx, quic);
+    }
     /* Running: producers may skip the wake until time_check re-arms. */
     if (__atomic_load_n(&ctx->tx_worker_idle, __ATOMIC_RELAXED) != 0) {
         if (ctx->tx_worker_armed_at == 0) {
@@ -2676,6 +2718,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 ? aiopquic_tx_worker_idle_arm(ctx)
                 : spsc_ring_peek(ctx->tx_event_ring) != NULL;
             if (!queued) {
+                /* An arm with no TX entry behind it: its producer may
+                 * have skipped the wake, so fire before waiting. */
+                aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                 break;
             }
             /* Drained entries can make a send due now. */
@@ -2911,7 +2956,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                         aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                         break;
                     case SPSC_EVT_TX_SET_CC_ALGORITHM:
-                        aiopquic_apply_cc_algorithm(cnx, entry);
+                        aiopquic_apply_cc_algorithm(ctx, cnx, entry);
                         ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
                         aiopquic_maybe_fire_tx_event_ring_drained(ctx);
                         break;

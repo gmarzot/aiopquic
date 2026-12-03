@@ -1832,7 +1832,7 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
             ctx->cnt_tx_event_dropped_dead_cnx++;
             return 1;
         }
-        aiopquic_apply_cc_algorithm(s->cnx, entry);
+        aiopquic_apply_cc_algorithm(ctx, s->cnx, entry);
         return 1;
     }
 

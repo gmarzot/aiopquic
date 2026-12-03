@@ -49,16 +49,23 @@ async def _send(conn, sid, total):
     await conn.send_stream_data_drained(sid, chunk, end_stream=True)
 
 
-async def _switch_mid_transfer(conn, read_alg, read_cwin, received, sent):
-    """Wait for the window to grow under bbr, switch to c4, and return
-    path 0's window as first seen under c4."""
+async def _switch_mid_transfer(conn, transport, read_alg, read_cwin, received,
+                               sent):
+    """Wait for the window to grow under bbr, switch to c4, and return path
+    0's window as the switch left it and its lowest in the RTTs after, both
+    read by the worker."""
     await _until(lambda: read_cwin() > 4 * CWIN_INITIAL or sent.done())
     assert not sent.done(), "transfer ended before the window grew"
     assert read_alg() == "bbr"
     assert received() < TRANSFER
+    applied = transport.counters["cc_applied"]
     assert conn.set_congestion_control_algorithm("c4") == 0
-    await _until(lambda: read_alg() == "c4")
-    return read_cwin()
+    await _until(lambda: transport.counters["cc_applied"] > applied)
+    assert read_alg() == "c4"
+    await _until(lambda: not transport.counters["cc_watching"])
+    assert not sent.done(), "transfer ended while the window was watched"
+    c = transport.counters
+    return c["cc_applied_cwin"], c["cc_applied_min_cwin"]
 
 
 class _Sink(QuicConnectionProtocol):
@@ -135,10 +142,11 @@ async def test_quic_switch_keeps_window():
         sid = q.conn.get_next_available_stream_id()
         sent = asyncio.ensure_future(_send(q.conn, sid, TRANSFER))
         try:
-            cwin = await _switch_mid_transfer(
-                q.conn, lambda: _cc_algorithm(ptr), lambda: _path0_cwin(ptr),
-                q.received, sent)
+            cwin, low = await _switch_mid_transfer(
+                q.conn, q.conn._transport, lambda: _cc_algorithm(ptr),
+                lambda: _path0_cwin(ptr), q.received, sent)
             assert cwin > 2 * CWIN_INITIAL
+            assert low > 2 * CWIN_INITIAL, f"window fell to {low} after the switch"
             await asyncio.wait_for(sent, 30.0)
             await _until(lambda: q.received() == TRANSFER, 30.0)
         finally:
@@ -230,10 +238,11 @@ async def test_wt_switch_keeps_window():
         sid = await w.session.create_stream(bidir=False)
         sent = asyncio.ensure_future(_send(w.session, sid, TRANSFER))
         try:
-            cwin = await _switch_mid_transfer(
-                w.session, lambda: _wt_cc_algorithm(st),
+            cwin, low = await _switch_mid_transfer(
+                w.session, w.session.transport, lambda: _wt_cc_algorithm(st),
                 lambda: _wt_path0_cwin(st), w.received, sent)
             assert cwin > 2 * CWIN_INITIAL
+            assert low > 2 * CWIN_INITIAL, f"window fell to {low} after the switch"
             await asyncio.wait_for(sent, 30.0)
             await _until(lambda: w.received() == TRANSFER, 30.0)
         finally:
