@@ -140,7 +140,6 @@ cdef extern from "picoquic.h":
         picoquic_quic_t* quic, const void* alg, const char* alg_option_string)
     void picoquic_set_packet_train_mode(picoquic_quic_t* quic, int train_mode)
 
-    void picoquic_register_all_congestion_control_algorithms()
     const void* picoquic_get_congestion_algorithm(const char* alg_name)
 
     void picoquic_free(picoquic_quic_t* quic)
@@ -777,8 +776,20 @@ cdef extern from "c/h3wt_callback.h":
 DEF DEFAULT_RING_CAPACITY = 262144
 
 
+cdef extern from "c/cc_floor.h":
+    void aiopquic_register_cc_algorithms()
+    void aiopquic_cc_floor_parse_options(const char* x, double* k,
+                                         uint64_t* rate_bps,
+                                         uint64_t* budget_ms)
+    uint64_t aiopquic_cc_floor_rate(uint64_t media, double k, double loss,
+                                    double loss_min, uint64_t bw_max)
+    int aiopquic_cc_floor_queue_guard(int held, uint64_t base, uint64_t wmin,
+                                      uint64_t budget)
+    void aiopquic_cc_floor_inner_options(const char* x, char* out, size_t n)
+
+
 _CC_NAMES = ("newreno", "reno", "cubic", "dcubic", "fast", "bbr", "bbr1",
-             "prague", "c4")
+             "prague", "c4", "bbr1-floor", "bbr-floor")
 
 
 def check_congestion_control_algorithm(name):
@@ -1223,7 +1234,7 @@ cdef void _register_cc_algorithms():
     threads read it, so it is never rewritten."""
     global _cc_registered
     if not _cc_registered:
-        picoquic_register_all_congestion_control_algorithms()
+        aiopquic_register_cc_algorithms()
         _cc_registered = True
 
 
@@ -2337,7 +2348,12 @@ cdef class TransportContext:
         ProbeRTT), then the ack phase (bits 8-15) and the filled-pipe,
         recovery, PTO-recovery, packet-conservation and idle-restart
         flags (bits 16-20); the model bandwidth in bytes per second.
-        cubic: the state and W_max in packets.
+        cubic: the state and W_max in packets. bbr1-floor and bbr-floor:
+        cc_state holds the inner bbr1 or bbr state (bits 0-7), floor
+        engaged (bit 8), released on RTT growth (bit 9) or on loss (bit
+        10), and the media-rate estimate (bits 32-63); cc_param holds the
+        inner algorithm's bandwidth (bits 0-31) and the floor rate (bits
+        32-63). Rates in bytes per second, saturating at 2**32 - 1.
 
         Values are as of the last worker snapshot; each call asks for a
         fresh one. Returns an empty dict on NULL cnx_ptr (cnx torn down
@@ -5291,6 +5307,38 @@ def _wt_path0_cwin(WebTransportSessionState st):
     if st._wt is NULL:
         return -1
     return aiopquic_test_cnx_path0_cwin(st._wt.cnx)
+
+
+def _cc_floor_options(options):
+    """The floor controllers' (K, 0 = headroom from loss; pinned media rate
+    in bits/s, 0 = estimate; latency budget in ms, 0 = none) for an option
+    string (test only)."""
+    cdef bytes b = options.encode()
+    cdef double k = 0.0
+    cdef uint64_t rate_bps = 0
+    cdef uint64_t budget_ms = 0
+    aiopquic_cc_floor_parse_options(b, &k, &rate_bps, &budget_ms)
+    return k, rate_bps, budget_ms
+
+
+def _cc_floor_rate(media, k, loss, loss_min, bw_max):
+    """The floor rate in bytes/s for those inputs (test only)."""
+    return aiopquic_cc_floor_rate(media, k, loss, loss_min, bw_max)
+
+
+def _cc_floor_inner_options(options):
+    """The option string the floor hands its inner algorithm (test only)."""
+    cdef bytes b = options.encode()
+    cdef char out[256]
+    aiopquic_cc_floor_inner_options(b, out, sizeof(out))
+    return out.decode()
+
+
+def _cc_floor_queue_guard(held, base, wmin, budget=0):
+    """The queue guard's next state, RTTs and budget in microseconds (test
+    only)."""
+    return bool(aiopquic_cc_floor_queue_guard(1 if held else 0, base, wmin,
+                                              budget))
 
 
 def _packet_train_mode(uintptr_t cnx_ptr):
