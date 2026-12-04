@@ -268,8 +268,8 @@ AIOPQUIC_SEND_LENGTH_MAX=8192   # cap kernel-coalesced buffer (Linux GSO on)
 
 ### qlog / textlog tracing
 
-Off by default — at multi-Gbps rates, writing qlog roughly halves
-throughput, so don't measure with it on. Enable via
+Off by default — qlog writes an event for every packet, which costs a
+large share of multi-Gbps throughput, so don't measure with it on. Enable via
 `QuicConfiguration.qlog_dir` (or the `AIOPQUIC_QLOG_DIR` env
 fallback); picoquic writes one `.qlog` file per connection into that
 directory (it must already exist). `AIOPQUIC_TEXTLOG_FILE` enables the
