@@ -282,5 +282,5 @@ applies nor reverse-applies stops the build: drop or regenerate it.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;
   check `quic.closed`.
-- qlog roughly halves multi-Gbps throughput.
+- qlog writes an event for every packet: it costs a large share of multi-Gbps throughput.
 - macOS: no GSO; `AIOPQUIC_SEND_LENGTH_MAX` above `net.inet.udp.maxdgram` fails with EMSGSIZE.
