@@ -788,12 +788,20 @@ static inline aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
     return ctx;
 }
 
+/* Close the wake fds and mark them closed (-1), so a later close cannot
+ * hit a reused fd number. Readers and writers see EBADF afterwards. */
+static inline void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx) {
+    if (ctx->wake_write_fd >= 0 && ctx->wake_write_fd != ctx->eventfd) {
+        close(ctx->wake_write_fd);
+    }
+    if (ctx->eventfd >= 0) close(ctx->eventfd);
+    ctx->wake_write_fd = -1;
+    ctx->eventfd = -1;
+}
+
 static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     if (ctx) {
-        if (ctx->eventfd >= 0) close(ctx->eventfd);
-        if (ctx->wake_write_fd >= 0 && ctx->wake_write_fd != ctx->eventfd) {
-            close(ctx->wake_write_fd);
-        }
+        aiopquic_ctx_close_wake(ctx);
         spsc_overflow_destroy(&ctx->rx_overflow);
         spsc_ring_destroy(ctx->rx_event_ring);
         spsc_ring_destroy(ctx->tx_event_ring);

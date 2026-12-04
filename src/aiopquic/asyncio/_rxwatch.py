@@ -44,8 +44,8 @@ def _readable(fd: int) -> bool | None:
         return None
 
 
-def _registered(loop, fd: int) -> str | None:
-    """The callback the loop holds for fd's readability, or None."""
+def _reader(loop, fd: int):
+    """The live callback the loop holds for fd's readability, or None."""
     try:
         key = loop._selector.get_key(fd)
     except (KeyError, AttributeError, ValueError):
@@ -53,7 +53,14 @@ def _registered(loop, fd: int) -> str | None:
     reader = key.data[0] if key.data else None
     if reader is None or reader.cancelled():
         return None
-    callback = reader._callback
+    return reader._callback
+
+
+def _registered(loop, fd: int) -> str | None:
+    """Name of the callback the loop holds for fd's readability, or None."""
+    callback = _reader(loop, fd)
+    if callback is None:
+        return None
     owner = getattr(callback, "__self__", None)
     return getattr(callback, "__qualname__", repr(callback)) + (
         f"@{id(owner):#x}" if owner is not None else "")
@@ -66,13 +73,58 @@ class _Watch:
         self.fd = transport.eventfd
         self.owner_id = None
         self.owner_name = None
-        self.callback = None
+        self._callback = None
         self.history = collections.deque(maxlen=32)
         self.handle = None
         self.clears = None
         self.waiting = 0
         self.rescues = 0
         self.last_brief = 0.0
+
+    @property
+    def callback(self):
+        return self._callback() if self._callback is not None else None
+
+    @callback.setter
+    def callback(self, callback) -> None:
+        # Held weakly: only the loop's reader keeps the owner alive, so a
+        # dropped owner is collected once its loop is closed.
+        self._callback = None
+        if callback is None:
+            return
+        try:
+            self._callback = weakref.WeakMethod(callback, self._owner_gone)
+        except TypeError:   # not a method, or its owner takes no weakref
+            self._callback = lambda: callback
+
+    def _owner_gone(self, ref) -> None:
+        # No reader to remove: the loop's reader would have kept the owner.
+        if ref is not self._callback:
+            return
+        self._callback = None
+        self.owner_id = self.owner_name = None
+        self.cancel()
+        if _by_fd.get(self.fd) is self:
+            del _by_fd[self.fd]
+
+    def drop(self, transport, op: str, who) -> None:
+        """Remove the reader if this watch still holds the fd, and stop."""
+        if _by_fd.get(self.fd) is self:
+            # A closed fd's number may now belong to another reader.
+            callback = self.callback
+            if transport.eventfd == self.fd or (
+                    callback is not None
+                    and _reader(self.loop, self.fd) == callback):
+                try:
+                    self.loop.remove_reader(self.fd)
+                except Exception:
+                    pass
+            del _by_fd[self.fd]
+            self.note(op, who)
+        else:
+            self.note(f"{op} skipped: fd {self.fd} now held by another", who)
+        self.owner_id = self.owner_name = self.callback = None
+        self.cancel()
 
     def note(self, op: str, owner) -> None:
         self.history.append((round(time.monotonic(), 3), op, _name(owner)))
@@ -89,7 +141,8 @@ class _Watch:
     def tick(self) -> None:
         self.handle = None
         transport = self.transport()
-        if transport is None or self.callback is None or transport.eventfd < 0:
+        if (transport is None or self.callback is None
+                or transport.eventfd != self.fd):
             return
         count = transport.rx_event_ring_count
         clears = transport.rx_clears
@@ -126,18 +179,19 @@ class _Watch:
                          self.rescues, count,
                          counters.get("rx_notify_pending_now"),
                          _readable(self.fd), reader)
+        callback = self.callback
         if reader is None:
-            self.loop.add_reader(self.fd, self.callback)
+            self.loop.add_reader(self.fd, callback)
             self.history.append((round(now, 3), "re-added after rescue",
                                  self.owner_name))
         elif _readable(self.fd):
             # Registered and readable, yet never called: the poller has
             # lost the fd. Register it afresh.
             self.loop.remove_reader(self.fd)
-            self.loop.add_reader(self.fd, self.callback)
+            self.loop.add_reader(self.fd, callback)
             self.history.append((round(now, 3), "re-registered after rescue",
                                  self.owner_name))
-        self.callback()
+        callback()
 
 
 def set_reader(loop, transport, callback, owner) -> None:
@@ -183,17 +237,15 @@ def clear_reader(loop, transport, owner) -> None:
             except Exception:
                 pass
         return
-    if _by_fd.get(watch.fd) is watch:
-        try:
-            loop.remove_reader(watch.fd)
-        except Exception:
-            pass
-        del _by_fd[watch.fd]
-        watch.note("remove", owner)
-    else:
-        watch.note(f"remove skipped: fd {watch.fd} now held by another", owner)
-    watch.owner_id = watch.owner_name = watch.callback = None
-    watch.cancel()
+    watch.drop(transport, "remove", owner)
+
+
+def release(transport) -> None:
+    """Remove the transport's RX reader, whoever holds it. Called before the
+    transport stops, which closes the fd."""
+    watch = _watches.get(transport)
+    if watch is not None and _by_fd.get(watch.fd) is watch:
+        watch.drop(transport, "remove before stop", transport)
 
 
 def rescues(transport) -> int:

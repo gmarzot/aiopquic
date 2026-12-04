@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from aiopquic.quic.configuration import QuicConfiguration
-from aiopquic.asyncio._rxwatch import clear_reader, set_reader
+from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import shared_port_args, worker_count
 from aiopquic.quic.connection import drain_and_route
 from aiopquic._binding._transport import (
@@ -1741,6 +1741,7 @@ async def connect_webtransport(
             pass
         await client.detach()
         if own_transport:
+            release(transport)
             try:
                 transport.stop()
             except Exception:
@@ -1780,6 +1781,7 @@ class WebTransportServer:
         except Exception:
             pass
         if self._own_transport:
+            release(self._transport)
             try:
                 self._transport.stop()
             except Exception:

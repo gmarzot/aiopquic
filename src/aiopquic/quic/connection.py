@@ -1414,12 +1414,20 @@ class QuicConnection:
         if self._engine is not None:
             return
         if self._transport is not None:
+            _release_reader(self._transport)
             self._transport.stop()
             self._transport = None
         # The worker is joined: a close event it never delivered (aclose()
         # timed out) cannot free these any more.
         self._closed = True
         self._destroy_stream_ctxs()
+
+
+def _release_reader(transport) -> None:
+    """Remove transport's loop reader before stop() closes its wake fd."""
+    # Imported here: aiopquic.asyncio imports this module.
+    from aiopquic.asyncio._rxwatch import release
+    release(transport)
 
 
 class QuicEngine:
@@ -1586,6 +1594,7 @@ class QuicEngine:
         # Stop transport first — joins worker, runs picoquic_free,
         # fires every close callback while Python wrappers are alive.
         if self._transport is not None:
+            _release_reader(self._transport)
             self._transport.stop()
             self._transport = None
         # CLOSE events still queued are never routed: end each connection

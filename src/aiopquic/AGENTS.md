@@ -52,12 +52,14 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
   picks the client's first offer on its allowlist; an offer with no match is refused with HTTP 400.
 
 **Lifecycle.** `TransportContext.start()` creates picoquic and its thread, once. `stop()` drains
-the TX ring to picoquic (up to 50 ms) and joins the thread; it does not wait for the wire, so
-`aclose()` first when the peer must see the close. `connect()` and `connect_webtransport()` own the
-transport they create and exit through `aclose()`; with `transport=t` the caller owns `t`. A
+the TX ring to picoquic (up to 50 ms), joins the thread and closes the wake fd (`eventfd` is then
+-1; a later `start()` raises); it does not wait for the wire, so `aclose()` first when the peer
+must see the close. `connect()` and `connect_webtransport()` own the transport they create and
+exit through `aclose()`; with `transport=t` the caller owns `t`. A
 WebTransport session built directly instead of through `connect_webtransport()` must
 `await session.detach()` after `aclose()` and before `transport.stop()`, or its transport's
-event dispatcher (and the wake fd) is held for the life of the process.
+event dispatcher (and the transport's rings) is held for the life of the process, and its loop
+reader outlives the fd.
 
 **Close events.** One `ConnectionTerminated` per connection; `frame_type` None = peer application
 close, 0 = transport close; `reason_phrase` is the peer's. `WebTransportSessionClosed.connection_closed`
@@ -217,7 +219,8 @@ used from the asyncio thread only. A None return means admitted, not delivered.
   one owner per transport, removals by others refused, fd-number reuse detected. Its timer drains
   a ring that held events through two checks without a drain and logs a "rx wake lost" report:
   `wake_trace()` (notify flips, drains, clears, ages in ms), wake counters, the reader history,
-  whether the eventfd was readable and which callback the loop held.
+  whether the eventfd was readable and which callback the loop held. The watch holds its owner
+  weakly; `release()` removes the reader before aiopquic stops a transport.
 - Several contexts (workers) share nothing but read-only keys and the port. Each ring keeps one
   producer and one consumer. The CC table is registered once per process: workers read it.
 - asyncio alone produces `tx_event_ring`, each `sc->tx` and each datagram ring, and alone consumes
