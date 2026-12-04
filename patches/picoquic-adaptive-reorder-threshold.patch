@@ -1,8 +1,8 @@
 diff --git a/UnitTest1/unittest1.cpp b/UnitTest1/unittest1.cpp
-index b4bfe5d6..c5aea515 100644
+index db074b65..903c65cc 100644
 --- a/UnitTest1/unittest1.cpp
 +++ b/UnitTest1/unittest1.cpp
-@@ -3491,6 +3491,13 @@ namespace UnitTest1
+@@ -3617,6 +3617,13 @@ namespace UnitTest1
              Assert::AreEqual(ret, 0);
          }
  
@@ -17,10 +17,10 @@ index b4bfe5d6..c5aea515 100644
          {
              int ret = bbr1_test();
 diff --git a/picoquic/loss_recovery.c b/picoquic/loss_recovery.c
-index d4f8197b..20aa8c8f 100644
+index 02610bd8..936e9955 100644
 --- a/picoquic/loss_recovery.c
 +++ b/picoquic/loss_recovery.c
-@@ -569,9 +569,9 @@ static int picoquic_is_packet_probably_lost(picoquic_cnx_t* cnx,
+@@ -572,9 +572,9 @@ static int picoquic_is_packet_probably_lost(picoquic_cnx_t* cnx,
              &old_p->send_path->pkt_ctx : &cnx->pkt_ctx[old_p->pc];
          delta_seq = pkt_ctx->highest_acknowledged - old_p->sequence_number;
  
@@ -34,22 +34,22 @@ index d4f8197b..20aa8c8f 100644
              retransmit_time = current_time;
              is_probably_lost = 1;
 diff --git a/picoquic_t/picoquic_t.c b/picoquic_t/picoquic_t.c
-index 851aa3eb..32dd1052 100644
+index 4f2c114e..a0d9f072 100644
 --- a/picoquic_t/picoquic_t.c
 +++ b/picoquic_t/picoquic_t.c
-@@ -608,6 +608,7 @@ static const picoquic_test_def_t test_table[] = {
-     { "bbr_asym100_nodelay", bbr_asym100_nodelay_test },
-     { "bbr_asym400", bbr_asym400_test },
-     { "cc_lost_feedback_ack_only", cc_lost_feedback_ack_only_test },
+@@ -626,6 +626,7 @@ static const picoquic_test_def_t test_table[] = {
+     { "cc_persistent_congestion", cc_persistent_congestion_test },
+     { "fastcc_timeout", fastcc_timeout_test },
+     { "bbr1_rto_recovery", bbr1_rto_recovery_test },
 +    { "reorder_threshold", reorder_threshold_test },
      { "bbr1", bbr1_test },
      { "bbr1_long", bbr1_long_test },
      { "l4s_reno", l4s_reno_test },
 diff --git a/picoquictest/congestion_test.c b/picoquictest/congestion_test.c
-index 26367e67..290d23b0 100644
+index f2a1a813..037741e4 100644
 --- a/picoquictest/congestion_test.c
 +++ b/picoquictest/congestion_test.c
-@@ -1743,3 +1743,74 @@ int cc_lost_feedback_ack_only_test(void)
+@@ -2458,3 +2458,74 @@ int cc_persistent_congestion_test(void)
      }
      return ret;
  }
@@ -125,13 +125,13 @@ index 26367e67..290d23b0 100644
 +    return ret;
 +}
 diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
-index 2f1283ea..23a5f9ca 100644
+index 5e07e15d..ab83486f 100644
 --- a/picoquictest/picoquictest.h
 +++ b/picoquictest/picoquictest.h
-@@ -612,6 +612,7 @@ int bbr_asym100_test(void);
- int bbr_asym100_nodelay_test(void);
- int bbr_asym400_test(void);
- int cc_lost_feedback_ack_only_test(void);
+@@ -637,6 +637,7 @@ int cc_reset_gate_test(void);
+ int cc_persistent_congestion_test(void);
+ int fastcc_timeout_test(void);
+ int bbr1_rto_recovery_test(void);
 +int reorder_threshold_test(void);
  int l4s_reno_test(void);
  int l4s_prague_test(void);
