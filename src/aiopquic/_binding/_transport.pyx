@@ -2750,19 +2750,16 @@ cdef class TransportContext:
         replenishment as peer data lands). StreamChunk.__getbuffer__
         used to also push, but per-chunk pushes were the storm root
         cause; getbuffer now only accounts pending_sub. """
-        # Hysteresis: require rx_consumed to advance by at least
-        # HYSTERESIS_BYTES (1/16 of advertise_cap, ~256KB at default
-        # 4MB cap) before pushing. Tighter than ring_cap/4 so latency
-        # stays low under continuous load (peer's window advances in
-        # ~256KB steps = ~0.8ms at 2.5Gbps, well under typical p99
-        # targets). Still ~256× lower event rate than per-chunk push.
+        # Push once rx_consumed advances by 1/16 of the ring: 1 MiB at
+        # the default 16 MiB max_stream_data, 256 KiB for the 4 MiB ring
+        # of a start() without rx_data_ring_cap.
         cdef uint64_t consumed = aiopquic_stream_ctx_rx_consumed_load(sc)
         cdef uint64_t last_push = aiopquic_stream_ctx_last_fc_push_consumed_load(sc)
         cdef uint64_t hysteresis = self._ctx.rx_data_ring_cap
         if hysteresis > 0:
-            hysteresis >>= 4  # 1/16 of advertise_cap (~256KB default)
+            hysteresis >>= 4
         else:
-            hysteresis = 1 << 18  # 256 KB fallback
+            hysteresis = 1 << 18
         if consumed - last_push < hysteresis:
             return
         aiopquic_stream_ctx_last_fc_push_consumed_store(sc, consumed)
@@ -4261,12 +4258,10 @@ cdef class TransportContext:
             picoquic_enable_sslkeylog(self._quic, 1)
             picoquic_set_key_log_file(self._quic, _b_keylog)
 
-        # qlog: per-cnx JSON traces of CC state, RTT, FC frames, etc.
-        # picoquic writes one .qlog file per connection (named by initial
-        # CID) into the given directory. Explicit qlog_dir arg wins; if
-        # not provided, fall back to AIOPQUIC_QLOG_DIR env var so qlog
-        # can be enabled from the shell without code changes. Directory
-        # must already exist; picoquic doesn't create it.
+        # qlog: one JSON trace per connection (named by initial CID) of
+        # every packet, CC state, RTT and FC frames. Explicit qlog_dir arg
+        # wins; otherwise AIOPQUIC_QLOG_DIR. Directory must already exist;
+        # picoquic doesn't create it.
         cdef bytes _b_qlog
         _qlog_dir = qlog_dir
         if _qlog_dir is None:
@@ -4275,6 +4270,8 @@ cdef class TransportContext:
             if _env_qlog:
                 _qlog_dir = _env_qlog
         if _qlog_dir is not None:
+            # Log level 1: every packet, not only the first 100.
+            picoquic_set_log_level(self._quic, 1)
             _b_qlog = (_qlog_dir.encode()
                        if isinstance(_qlog_dir, str)
                        else _qlog_dir)

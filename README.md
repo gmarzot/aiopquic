@@ -40,7 +40,7 @@
 - Connection management: idle timeout, keep-alive, application close codes
 - Connection migration (inherited from picoquic)
 - Per-connection multiplexing on the server side via `QuicEngine`
-- qlog (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
+- qlog of every packet (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
   (`python -m aiopquic.versions`)
 
 ### Performance
