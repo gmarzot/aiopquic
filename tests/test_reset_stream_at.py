@@ -51,20 +51,18 @@ async def _until(pred, timeout=10.0):
 
 
 def _wire_resets(qlog_dir):
-    """{stream_id: frame type} of the resets the qlog's endpoint received.
-    picoquic's qlog writes final_size as reliable_size, so sizes are not
-    read from it."""
+    """{stream_id: frame type} of the resets the qlog's endpoint received."""
     paths = glob.glob(os.path.join(str(qlog_dir), "*.qlog"))
     assert len(paths) == 1, paths
     with open(paths[0]) as f:
         events = json.load(f)["traces"][0]["events"]
     seen = {}
     for ev in events:
-        if ev[2] != "packet_received":
+        if ev["name"] != "quic:packet_received":
             continue
-        for fr in ev[3].get("frames") or []:
+        for fr in ev["data"].get("frames") or []:
             if fr["frame_type"] in ("reset_stream", "reset_stream_at"):
-                seen[fr.get("id", fr.get("stream_id"))] = fr["frame_type"]
+                seen[fr.get("stream_id")] = fr["frame_type"]
     return seen
 
 

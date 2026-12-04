@@ -302,9 +302,9 @@ def _sent_frames(qlog_dir, sids):
             events = json.load(f)["traces"][0]["events"]
     except (OSError, ValueError):
         return None
-    return [fr for ev in events if ev[2] == "packet_sent"
-            for fr in ev[3].get("frames") or []
-            if fr.get("frame_type") == "stream" and fr["id"] in sids]
+    return [fr for ev in events if ev["name"] == "quic:packet_sent"
+            for fr in ev["data"].get("frames") or []
+            if fr.get("frame_type") == "stream" and fr["stream_id"] in sids]
 
 
 async def _first_sends(qlog_dir, sids, size=STREAM_BYTES, timeout=10.0):
@@ -320,7 +320,7 @@ async def _first_sends(qlog_dir, sids, size=STREAM_BYTES, timeout=10.0):
         frames = _sent_frames(qlog_dir, sids)
         total = {sid: 0 for sid in sids}
         for fr in frames or []:
-            total[fr["id"]] = max(total[fr["id"]], fr["offset"] + fr["length"])
+            total[fr["stream_id"]] = max(total[fr["stream_id"]], fr["offset"] + fr["raw"]["length"])
         short = {sid: n for sid, n in total.items() if n < sizes[sid]}
         if frames is not None and not short:
             break
@@ -331,10 +331,10 @@ async def _first_sends(qlog_dir, sids, size=STREAM_BYTES, timeout=10.0):
     sent = {sid: n - sizes[sid] for sid, n in total.items()}
     out = []
     for fr in frames:
-        end = fr["offset"] + fr["length"]
-        if end > sent[fr["id"]]:
-            out.append((fr["id"], end - max(fr["offset"], sent[fr["id"]])))
-            sent[fr["id"]] = end
+        end = fr["offset"] + fr["raw"]["length"]
+        if end > sent[fr["stream_id"]]:
+            out.append((fr["stream_id"], end - max(fr["offset"], sent[fr["stream_id"]])))
+            sent[fr["stream_id"]] = end
     return out
 
 

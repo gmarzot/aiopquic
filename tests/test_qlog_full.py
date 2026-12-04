@@ -45,13 +45,13 @@ def _sent(path, sid):
     """(packet_sent count, end offset of the FIN-carrying frame sent on sid)."""
     n_sent, fin_end = 0, None
     for ev in qlog.load(path):
-        if ev["event"] != "packet_sent":
+        if ev["name"] != "quic:packet_sent":
             continue
         n_sent += 1
         for fr in ev["data"].get("frames") or []:
-            if (fr.get("frame_type") == "stream" and fr.get("id") == sid
+            if (fr.get("frame_type") == "stream" and fr.get("stream_id") == sid
                     and fr.get("fin")):
-                fin_end = fr["offset"] + fr["length"]
+                fin_end = fr["offset"] + fr["raw"]["length"]
     return n_sent, fin_end
 
 

@@ -50,9 +50,9 @@ def _sent_fc_frames(qlog_dir):
         events = json.load(f)["traces"][0]["events"]
     max_data, max_stream_data = [], []
     for ev in events:
-        if ev[2] != "packet_sent":
+        if ev["name"] != "quic:packet_sent":
             continue
-        for fr in ev[3].get("frames") or []:
+        for fr in ev["data"].get("frames") or []:
             if fr["frame_type"] == "max_data":
                 max_data.append(fr["maximum"])
             elif fr["frame_type"] == "max_stream_data":
@@ -167,10 +167,10 @@ def _credit_for_fin_first_streams(qlog_dir):
         events = json.load(f)["traces"][0]["events"]
     first_fin, credited = {}, []
     for ev in events:
-        for fr in ev[3].get("frames") or []:
-            if ev[2] == "packet_received" and fr["frame_type"] == "stream":
-                first_fin.setdefault(fr["id"], bool(fr.get("fin")))
-            elif (ev[2] == "packet_sent"
+        for fr in ev["data"].get("frames") or []:
+            if ev["name"] == "quic:packet_received" and fr["frame_type"] == "stream":
+                first_fin.setdefault(fr["stream_id"], bool(fr.get("fin")))
+            elif (ev["name"] == "quic:packet_sent"
                     and fr["frame_type"] == "max_stream_data"):
                 credited.append(fr["stream_id"])
     fin_first = {sid for sid, fin in first_fin.items() if fin}
@@ -196,12 +196,12 @@ def _stream_window_lead(qlog_dir, stream_id):
         events = json.load(f)["traces"][0]["events"]
     received, lead = 0, 0
     for ev in events:
-        for fr in ev[3].get("frames") or []:
-            if fr.get("id", fr.get("stream_id")) != stream_id:
+        for fr in ev["data"].get("frames") or []:
+            if fr.get("stream_id") != stream_id:
                 continue
-            if ev[2] == "packet_received" and fr["frame_type"] == "stream":
-                received = max(received, fr["offset"] + fr["length"])
-            elif (ev[2] == "packet_sent"
+            if ev["name"] == "quic:packet_received" and fr["frame_type"] == "stream":
+                received = max(received, fr["offset"] + fr["raw"]["length"])
+            elif (ev["name"] == "quic:packet_sent"
                     and fr["frame_type"] == "max_stream_data"):
                 lead = max(lead, fr["maximum"] - received)
     return lead
@@ -268,13 +268,13 @@ def _cnx_window_lead(qlog_dir):
         events = json.load(f)["traces"][0]["events"]
     top, received, lead, n = {}, 0, 0, 0
     for ev in events:
-        for fr in ev[3].get("frames") or []:
-            if ev[2] == "packet_received" and fr["frame_type"] == "stream":
-                end = fr["offset"] + fr["length"]
-                if end > top.get(fr["id"], 0):
-                    received += end - top.get(fr["id"], 0)
-                    top[fr["id"]] = end
-            elif ev[2] == "packet_sent" and fr["frame_type"] == "max_data":
+        for fr in ev["data"].get("frames") or []:
+            if ev["name"] == "quic:packet_received" and fr["frame_type"] == "stream":
+                end = fr["offset"] + fr["raw"]["length"]
+                if end > top.get(fr["stream_id"], 0):
+                    received += end - top.get(fr["stream_id"], 0)
+                    top[fr["stream_id"]] = end
+            elif ev["name"] == "quic:packet_sent" and fr["frame_type"] == "max_data":
                 n += 1
                 lead = max(lead, fr["maximum"] - received)
     return lead, n
