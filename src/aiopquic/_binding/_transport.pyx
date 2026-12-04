@@ -441,6 +441,7 @@ cdef extern from "c/callback.h":
                                           uint32_t rx_cap,
                                           uint32_t low_water_pct)
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
+    void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
     uint64_t aiopquic_rx_consumed(aiopquic_ctx_t* ctx)
@@ -1710,7 +1711,8 @@ cdef class TransportContext:
             spsc_ring_pop(self._ctx.rx_event_ring)
 
     cdef void _shutdown(self):
-        """Stop the network thread and free picoquic context."""
+        """Stop the network thread, free picoquic and close the wake fds."""
+        cdef bint ran = self._thread_ctx is not NULL or self._quic is not NULL
         if self._thread_ctx is not NULL:
             # Clear the C-side mirror BEFORE freeing so any in-flight
             # aiopquic_push_fc_credit calls see NULL and skip wake.
@@ -1728,11 +1730,15 @@ cdef class TransportContext:
         if self._quic is not NULL:
             picoquic_free(self._quic)
             self._quic = NULL
+        # After picoquic_free: its close callbacks still write the wake fd.
+        if ran and self._ctx is not NULL:
+            aiopquic_ctx_close_wake(self._ctx)
         self._started = False
 
     @property
     def eventfd(self):
-        """File descriptor for asyncio add_reader() registration."""
+        """File descriptor for asyncio add_reader() registration; -1 once
+        stopped."""
         return self._ctx.eventfd
 
     @property
@@ -4056,6 +4062,8 @@ cdef class TransportContext:
         """
         if self._started:
             raise RuntimeError("Transport already started")
+        if self._ctx.eventfd < 0:
+            raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
