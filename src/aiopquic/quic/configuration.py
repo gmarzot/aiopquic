@@ -94,8 +94,9 @@ class QuicConfiguration:
     secrets_log_file: str | None = None
     # Directory for picoquic qlog traces (one JSON file per connection,
     # named by initial CID: CC state, RTT, FC frames). Directory must
-    # already exist. The AIOPQUIC_QLOG_DIR env var serves as a
-    # shell-level fallback when this is None.
+    # already exist. Every packet is recorded, so files grow with the
+    # traffic. The AIOPQUIC_QLOG_DIR env var serves as a shell-level
+    # fallback when this is None.
     qlog_dir: str | None = None
     # Congestion-control algorithm for picoquic to use on this transport.
     # Default "bbr" (v3): holds its rate under random loss and jitter,
