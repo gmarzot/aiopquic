@@ -1,6 +1,6 @@
 """bbr1-floor and bbr-floor: bbr1 or bbr with a floor above the media rate,
-capped below the bottleneck, released on RTT growth or an outage. Rates in
-path_quality() are bytes per second."""
+capped below the bottleneck, released on RTT growth or an outage longer
+than the outage span. Rates in path_quality() are bytes per second."""
 import asyncio
 import os
 import random
@@ -10,8 +10,9 @@ import time
 import pytest
 
 from aiopquic._binding._transport import (
-    _cc_floor_inner_options, _cc_floor_options, _cc_floor_queue_guard,
-    _cc_floor_rate)
+    _cc_floor_bin_media, _cc_floor_hold, _cc_floor_inner_options,
+    _cc_floor_options, _cc_floor_queue_guard, _cc_floor_rate, _cc_floor_ride,
+    _cc_floor_span)
 from aiopquic.asyncio import QuicConnectionProtocol, connect, serve
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import StreamDataReceived
@@ -27,7 +28,7 @@ ALGOS = ["bbr1-floor", "bbr-floor"]
 
 MEDIA_BPS = 4_000_000
 TICK = 0.01
-ENGAGED, QUEUE_GUARD, LOSS_GUARD = 0x100, 0x200, 0x400
+ENGAGED, QUEUE_GUARD, LOSS_GUARD, RIDE = 0x100, 0x200, 0x400, 0x800
 
 pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
                                 reason="picoquic certs not found")
@@ -58,17 +59,24 @@ pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
     ("L", (0.0, 0, 0)),
     ("L600000", (0.0, 0, 600_000)),
     ("L600001", (0.0, 0, 0)),
+    ("O0", (0.0, 0, 0, 0)),
+    ("O1500", (0.0, 0, 0, 1500)),
+    ("K1.2L320O500", (1.2, 0, 320, 500)),
+    ("O", (0.0, 0, 0, None)),
+    ("O600001", (0.0, 0, 0, None)),
 ])
 def test_option_string(opts, expected):
-    k, rate_bps, budget_ms = _cc_floor_options(opts)
-    want = expected if len(expected) == 3 else (*expected, 0)
-    assert (k, rate_bps, budget_ms) == (pytest.approx(want[0]), want[1], want[2])
+    k, rate_bps, budget_ms, span_ms = _cc_floor_options(opts)
+    want = expected + (0, None)[len(expected) - 2:]
+    assert (k, rate_bps, budget_ms, span_ms) == (
+        pytest.approx(want[0]), want[1], want[2], want[3])
 
 
 @pytest.mark.parametrize("opts,expected", [
     ("K1.5R20000000L320", ""),
     ("T50000Q0.02K1.1", "T50000Q0.02"),
     ("K1.2T5R4000000Q0.5L600x", "T5Q0.5x"),
+    ("O500T5O0Q0.5", "T5Q0.5"),
     ("", ""),
 ])
 def test_inner_options_drop_the_floor_fields(opts, expected):
@@ -143,6 +151,85 @@ def test_queue_guard_follows_the_latency_budget(held, base, wmin, budget, expect
     assert _cc_floor_queue_guard(held, base, wmin, budget) is expected
 
 
+@pytest.mark.parametrize("nbytes,app_bytes,duration,expected", [
+    # All acked bytes of a counted bin, not only the app-limited ones.
+    (2_500_000, 2_500_000, 1_000_000, 2_500_000),
+    (2_500_000, 2_000_000, 1_000_000, 2_500_000),
+    (2_500_000, 1_875_000, 1_000_000, 2_500_000),
+    (2_500_000, 2_500_000, 1_250_000, 2_000_000),
+    # Under 3/4 app-limited, or empty: not counted.
+    (2_500_000, 1_874_999, 1_000_000, 0),
+    (0, 0, 1_000_000, 0),
+    (1000, 1000, 0, 0),
+])
+def test_bin_media(nbytes, app_bytes, duration, expected):
+    assert _cc_floor_bin_media(nbytes, app_bytes, duration) == expected
+
+
+@pytest.mark.parametrize("span_opt,budget,rtt_min,expected", [
+    (None, 0, 80_000, 320_000),       # 4 x min RTT
+    (None, 320_000, 80_000, 320_000),  # the latency budget
+    (None, 1_600_000, 400_000, 1_600_000),
+    (500_000, 320_000, 80_000, 500_000),  # O wins
+    (0, 320_000, 80_000, 0),              # O0: off
+])
+def test_outage_span(span_opt, budget, rtt_min, expected):
+    assert _cc_floor_span(span_opt, budget, rtt_min) == expected
+
+
+# 20 Mb/s media x 1.14 on a ~24 Mb/s bottleneck, 400 ms RTT.
+FLOOR = 2_900_000.0
+SRTT = 400_000
+
+
+@pytest.mark.parametrize("inner_pacing,phase", [
+    (2_260_000, "bbr1 ProbeBW drain, 0.75 x BtlBw"),
+    (2_710_000, "bbr ProbeBW_DOWN, 0.9 x bw"),
+    (1_045_000, "bbr1 Drain after Startup, 1 / 2.89 x BtlBw"),
+    (3_000, "after a timeout"),
+])
+def test_hold_lifts_pacing_in_every_inner_phase(inner_pacing, phase):
+    pacing, _ = _cc_floor_hold(inner_pacing, 100_000, FLOOR, SRTT, 0)
+    assert pacing == FLOOR, phase
+
+
+def test_hold_never_lowers_the_inner_algorithm():
+    pacing, cwin = _cc_floor_hold(3_760_000, 9_000_000, FLOOR, SRTT, 1_600_000)
+    assert (pacing, cwin) == (3_760_000, 9_000_000)
+
+
+@pytest.mark.parametrize("span,expected", [
+    # rate x (srtt + span): room to send at the floor through the span.
+    (1_600_000, int(FLOOR * 2.0)),
+    (320_000, int(FLOOR * 0.8)),
+    # Never under 2 x BDP, the cwin without a span.
+    (100_000, int(FLOOR * 0.8)),
+    (0, int(FLOOR * 0.8)),
+])
+def test_hold_cwin_covers_the_outage_span(span, expected):
+    # bbr1 sets cwin to the minimum on a timeout.
+    _, cwin = _cc_floor_hold(3_000, 3072, FLOOR, SRTT, span)
+    assert abs(cwin - expected) <= 1
+
+
+@pytest.mark.parametrize("ack_engaged,since,now,span,recover,expected", [
+    # 80 ms RTT, 200 ms PTO, 320 ms span; last feedback at 1 s.
+    (True, 1_000_000, 1_150_000, 320_000, 0, False),   # within a PTO
+    (True, 1_000_000, 1_250_000, 320_000, 0, True),    # outage
+    (True, 1_000_000, 1_320_000, 320_000, 0, True),
+    (True, 1_000_000, 1_320_001, 320_000, 0, False),   # past the span
+    (False, 1_000_000, 1_250_000, 320_000, 0, False),  # not engaged
+    (True, 1_000_000, 1_250_000, 0, 0, False),         # O0
+    (True, 0, 1_250_000, 320_000, 0, False),           # no ack yet
+    # After the outage, until recover_until.
+    (False, 1_000_000, 1_500_000, 320_000, 1_600_000, True),
+    (True, 1_000_000, 1_600_000, 320_000, 1_600_000, False),
+])
+def test_ride(ack_engaged, since, now, span, recover, expected):
+    assert _cc_floor_ride(ack_engaged, since, now, 200_000, span,
+                          recover) is expected
+
+
 @pytest.mark.parametrize("algo", ALGOS)
 def test_configuration_accepts_floor(algo):
     cfg = QuicConfiguration(congestion_control_algorithm=algo,
@@ -162,13 +249,15 @@ class _Sink(QuicConnectionProtocol):
 
 class _Relay(asyncio.DatagramProtocol):
     """Client <-> server with a one-way `delay`; drops client packets at
-    random while `loss` is set, and every packet while `down`."""
+    random while `loss` is set, and every packet while `down`, counting
+    the client bytes dropped then in `down_bytes`."""
 
     def __init__(self, server_port, delay, loss=0.0):
         self.server_port = server_port
         self.delay = delay
         self.loss = loss
         self.down = False
+        self.down_bytes = 0
         self.client = None
         self.rng = random.Random(7)
 
@@ -183,6 +272,8 @@ class _Relay(asyncio.DatagramProtocol):
             if self.loss and self.rng.random() < self.loss:
                 return
         if self.down:
+            if not from_server:
+                self.down_bytes += len(data)
             return
         dst = self.client if from_server else ("127.0.0.1", self.server_port)
         if dst is not None:
@@ -390,3 +481,41 @@ async def test_outage_releases_the_floor_until_it_clears(algo):
     assert before and all(s & ENGAGED for s in before), states
     assert any(s & LOSS_GUARD and not s & ENGAGED for s in during), states
     assert after and after[-1] & ENGAGED, states
+
+
+async def _through_outage(algo, opts):
+    """A 600 ms outage at 1.0 s on a 40 ms path: client bytes sent into it,
+    and the client's cc_state samples with times."""
+    server, relay, port, ccfg, sinks = await _session(algo, opts, 0.02)
+    states = []
+    try:
+        async with connect("127.0.0.1", port, configuration=ccfg) as client:
+            quic = client._quic
+
+            def tick(elapsed):
+                relay.down = 1.0 <= elapsed < 1.6
+                q = quic.path_quality()
+                states.append((elapsed, q.get("cc_state", 0), q))
+
+            await _send_media(quic, 3.0, tick)
+    finally:
+        _close(server, relay)
+    return relay.down_bytes, states
+
+
+@pytest.mark.parametrize("algo", ALGOS)
+async def test_floor_rides_through_a_short_outage(algo):
+    media = MEDIA_BPS / 8
+    ridden, states = await _through_outage(algo, f"R{MEDIA_BPS}O1000")
+    stopped, _ = await _through_outage(algo, f"R{MEDIA_BPS}O0")
+    # Kept sending at about the media rate through the 600 ms.
+    assert ridden >= 0.5 * media * 0.6, (ridden, stopped)
+    assert stopped < 0.6 * ridden, (ridden, stopped)
+    during = [s for t, s, _ in states if 1.2 < t < 1.6]
+    assert during and all(s & ENGAGED and not s & LOSS_GUARD for s in during), states
+    assert any(s & RIDE for s in during), states
+    # Acks resume: the floor stays engaged, pacing at or above it.
+    after = [(s, q) for t, s, q in states if t > 2.0]
+    assert after and all(s & ENGAGED and not s & LOSS_GUARD for s, _ in after), after
+    s, q = after[-1]
+    assert q["pacing_rate"] >= q["cc_param"] >> 32, q

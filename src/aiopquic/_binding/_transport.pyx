@@ -780,12 +780,24 @@ cdef extern from "c/cc_floor.h":
     void aiopquic_register_cc_algorithms()
     void aiopquic_cc_floor_parse_options(const char* x, double* k,
                                          uint64_t* rate_bps,
-                                         uint64_t* budget_ms)
+                                         uint64_t* budget_ms,
+                                         uint64_t* span_ms)
     uint64_t aiopquic_cc_floor_rate(uint64_t media, double k, double loss,
                                     double loss_min, uint64_t bw_max)
     int aiopquic_cc_floor_queue_guard(int held, uint64_t base, uint64_t wmin,
                                       uint64_t budget)
     void aiopquic_cc_floor_inner_options(const char* x, char* out, size_t n)
+    uint64_t aiopquic_cc_floor_bin_media(uint64_t bytes, uint64_t app_bytes,
+                                         uint64_t duration_us)
+    uint64_t aiopquic_cc_floor_span(uint64_t span_opt, uint64_t budget,
+                                    uint64_t rtt_min)
+    void aiopquic_cc_floor_hold(uint64_t pacing, uint64_t cwin, double rate,
+                                uint64_t srtt, uint64_t span,
+                                double* pacing_out, uint64_t* cwin_out)
+    int aiopquic_cc_floor_ride(int ack_engaged, uint64_t since, uint64_t now,
+                               uint64_t pto, uint64_t span,
+                               uint64_t recover_until)
+    uint64_t AIOPQUIC_CC_FLOOR_SPAN_UNSET
 
 
 _CC_NAMES = ("newreno", "reno", "cubic", "dcubic", "fast", "bbr", "bbr1",
@@ -5311,14 +5323,16 @@ def _wt_path0_cwin(WebTransportSessionState st):
 
 def _cc_floor_options(options):
     """The floor controllers' (K, 0 = headroom from loss; pinned media rate
-    in bits/s, 0 = estimate; latency budget in ms, 0 = none) for an option
-    string (test only)."""
+    in bits/s, 0 = estimate; latency budget in ms, 0 = none; outage span in
+    ms, None = derived) for an option string (test only)."""
     cdef bytes b = options.encode()
     cdef double k = 0.0
     cdef uint64_t rate_bps = 0
     cdef uint64_t budget_ms = 0
-    aiopquic_cc_floor_parse_options(b, &k, &rate_bps, &budget_ms)
-    return k, rate_bps, budget_ms
+    cdef uint64_t span_ms = AIOPQUIC_CC_FLOOR_SPAN_UNSET
+    aiopquic_cc_floor_parse_options(b, &k, &rate_bps, &budget_ms, &span_ms)
+    return (k, rate_bps, budget_ms,
+            None if span_ms == AIOPQUIC_CC_FLOOR_SPAN_UNSET else span_ms)
 
 
 def _cc_floor_rate(media, k, loss, loss_min, bw_max):
@@ -5332,6 +5346,35 @@ def _cc_floor_inner_options(options):
     cdef char out[256]
     aiopquic_cc_floor_inner_options(b, out, sizeof(out))
     return out.decode()
+
+
+def _cc_floor_bin_media(nbytes, app_bytes, duration_us):
+    """A 1 s bin's media rate in bytes/s, 0 = not counted (test only)."""
+    return aiopquic_cc_floor_bin_media(nbytes, app_bytes, duration_us)
+
+
+def _cc_floor_span(span_opt, budget, rtt_min):
+    """The outage span in microseconds; span_opt None = derived (test
+    only)."""
+    return aiopquic_cc_floor_span(
+        AIOPQUIC_CC_FLOOR_SPAN_UNSET if span_opt is None else span_opt,
+        budget, rtt_min)
+
+
+def _cc_floor_hold(pacing, cwin, rate, srtt, span):
+    """(pacing, cwin) after the engaged floor's hold over the inner
+    algorithm's, bytes/s and bytes (test only)."""
+    cdef double p = 0.0
+    cdef uint64_t c = 0
+    aiopquic_cc_floor_hold(pacing, cwin, rate, srtt, span, &p, &c)
+    return p, c
+
+
+def _cc_floor_ride(ack_engaged, since, now, pto, span, recover_until=0):
+    """Whether losses count as an outage's, times in microseconds (test
+    only)."""
+    return bool(aiopquic_cc_floor_ride(1 if ack_engaged else 0, since, now,
+                                       pto, span, recover_until))
 
 
 def _cc_floor_queue_guard(held, base, wmin, budget=0):
