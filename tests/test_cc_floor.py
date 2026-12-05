@@ -321,9 +321,10 @@ async def _delivered_under_loss(algo, opts):
         _close(server, relay)
 
 
-async def test_plain_bbr1_falls_behind_under_loss():
-    # Or the impairment in the floor test proves nothing.
-    plain, _ = await _delivered_under_loss("bbr1", None)
+async def test_plain_bbr_falls_behind_under_loss():
+    # Or the impairment in the floor test proves nothing. Plain bbr1 does
+    # not back off on random loss, so bbr is the control.
+    plain, _ = await _delivered_under_loss("bbr", None)
     assert plain < 0.6 * MEDIA_BPS / 8, plain
 
 
