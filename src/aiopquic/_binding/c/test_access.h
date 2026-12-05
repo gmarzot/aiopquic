@@ -20,6 +20,16 @@ static inline const char* aiopquic_test_cnx_cc_options(picoquic_cnx_t* cnx) {
     return cnx == NULL ? NULL : cnx->congestion_alg_option_string;
 }
 
+static inline const char* aiopquic_test_cnx_cc_algorithm(picoquic_cnx_t* cnx) {
+    return (cnx == NULL || cnx->congestion_alg == NULL)
+        ? NULL : cnx->congestion_alg->congestion_algorithm_id;
+}
+
+static inline int64_t aiopquic_test_cnx_path0_cwin(picoquic_cnx_t* cnx) {
+    return (cnx == NULL || cnx->nb_paths < 1 || cnx->path[0] == NULL)
+        ? -1 : (int64_t)cnx->path[0]->cwin;
+}
+
 static inline int aiopquic_test_cnx_packet_train_mode(picoquic_cnx_t* cnx) {
     return cnx == NULL ? -1 : (int)cnx->quic->packet_train_mode;
 }
@@ -42,6 +52,10 @@ static inline void aiopquic_test_take_perflog(picoquic_quic_t* quic) {
  * idle: it is then blocked until its own timer and drains nothing. */
 static inline int aiopquic_test_hold_tx_wake(aiopquic_ctx_t* ctx) {
     return __atomic_exchange_n(&ctx->tx_worker_idle, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+static inline uint32_t aiopquic_test_stream_ctx_refs(aiopquic_stream_ctx_t* sc) {
+    return atomic_load_explicit(&sc->refcount, memory_order_acquire);
 }
 
 #endif /* AIOPQUIC_TEST_ACCESS_H */

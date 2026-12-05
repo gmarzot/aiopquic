@@ -109,3 +109,40 @@ async def test_wt_owed_mark_reposts_on_ring_drain():
             await _owed_mark_goes_out_on_drain(wt, "_state", inbox)
     finally:
         server.close()
+
+
+async def test_arm_without_tx_event_fires_before_wait():
+    """An arm that no TX event follows, its wake skipped, fires on the
+    network thread's next pass; here a peer datagram makes that pass."""
+    inbox = asyncio.Queue()
+    peers = []
+
+    class Peer(QuicConnectionProtocol):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            peers.append(self)
+
+    class Client(QuicConnectionProtocol):
+        def quic_event_received(self, ev):
+            if isinstance(ev, DatagramFrameReceived):
+                inbox.put_nowait(bytes(ev.data))
+
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_config(False),
+                         create_protocol=Peer)
+    try:
+        async with connect("127.0.0.1", port, configuration=_config(True),
+                           create_protocol=Client) as c:
+            transport = c._quic._transport
+            drained = transport.tx_event_ring_drain_event
+            await asyncio.sleep(0.05)
+            drained.clear()
+            fires = transport.counters["tx_event_ring_fires"]
+            # The ring is already drained: the arm stays, nothing is woken.
+            assert not transport.arm_tx_event_ring_drain_pending()
+            assert peers[0]._quic.send_datagram_frame(b"poke") == 4
+            assert await asyncio.wait_for(inbox.get(), 2) == b"poke"
+            await asyncio.wait_for(drained.wait(), 1)
+            assert transport.counters["tx_event_ring_fires"] == fires + 1
+    finally:
+        server.close()

@@ -2,7 +2,27 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: `TransportContext.stop()` closes the wake fd (an eventfd; a pipe on macOS), so a stopped context no longer holds it while referenced; `eventfd` is -1 afterwards and `start()` raises. aiopquic removes the loop's reader before any stop it makes, and a `serve()` handle dropped without `close()` is released once its event loop closes.
+- Fix: qlog (`qlog_dir` or `AIOPQUIC_QLOG_DIR`) records every packet of a connection; it stopped after the first 100 sent.
+- `fanout()` posts one TX event per call for the streams it re-arms, instead of one per stream, so a `DestSet` may hold more streams than the TX event ring has entries. New counter `mark_batch_processed`.
+- WebTransport: `create_stream()` raises `TimeoutError` at its timeout while the TX event ring stays full, instead of retrying past it; the timeout starts once the create is admitted (queued-byte budget and stream retirement are not counted). An `on_created` callback that raises is logged, so session close still fails the other pending creates and wakes parked writers.
+- Experimental: `set_congestion_control_algorithm(name, options=None)` on `QuicConnection` and `WebTransportSession` switches one connection's congestion control mid-connection; the new algorithm starts seeded with each path's previous window. Carries a picoquic c4 fix: a seeded window no longer leaves c4's delay threshold at 0, which divided by zero on the next delay sample.
+- The TX event ring's drain signal, armed with no TX event behind it, fires before the network thread waits, so a datagram or fanout mark owed while that thread was running no longer waits for unrelated traffic.
+- `counters` gains `cc_applied`, `cc_applied_cwin` and `cc_applied_min_cwin`: congestion-control switches applied, path 0's window as the last one left it, and its lowest in the RTTs after (`cc_watching` while still watched).
+- Carries a picoquic c4 fix: c4 seeded with a window (a mid-connection switch, or session resume) takes its nominal rate from the seed, so a delay or loss signal while resuming backs off from the seeded window instead of dropping to the initial one.
+- Fanout: `DestSet` indexes carry a slot generation, so `remove()` with a stale index returns False and leaves the newer entry; `fanout()` refuses a stream another writer FIN'd with `FANOUT_GONE`; a MARK_ACTIVE that fails after its bytes are committed is owed and re-posted, never reported as a refusal.
+- Fanout: the `aiopquic.fanout` API (`DestSet`, `fanout()`, `fanout_datagram()`, the `FANOUT_*` codes and their semantics) is stable for 0.8.x.
+- `parse_object_subgroup_vi64` raises `LengthFieldError` (an `OverflowError`, in `aiopquic.exceptions` and `aiopquic.streamchain`) naming the field, value, bound and chain offset when a block, KVP value or payload length exceeds what a stream can carry (2^62-1), instead of failing its `Py_ssize_t` conversion; a KVP value past its block raises it in both codecs.
+- `TransportContext.fanout(dests, data, end_stream)` writes one object to every stream in a `DestSet` (raw QUIC and WebTransport, one transport) in one call: all or nothing per destination, `(index, FANOUT_*)` refusals, a rotated start and at most one worker wake. `fanout_datagram()` does the same for datagrams. `DestSet.add(conn, stream_id)` / `add_datagram(conn)` take a `QuicConnection` or `WebTransportSession`, whose read-only `transport` is the `TransportContext` a set is bound to; `aiopquic.fanout` exports `DestSet` and the `FANOUT_*` codes.
+- WebTransport: `WebTransportSession.queue_new_streams` (default True) queues a `WebTransportNewStream` for `events()` per peer-opened stream; a subclass that never reads `events()` sets it False, so the queue no longer grows by one event per stream for the session's life.
+- `stream_released(stream_id)` on `QuicConnection` and `WebTransportSession`: True once a stream this endpoint opened has nothing left to reset, i.e. the peer acknowledged its data and FIN or its reset (on WebTransport, also once either side reset or stopped it), or the connection or session closed.
+- WebTransport: `create_stream_nowait(..., on_created=)` submits a create without waiting for the stream id, and returns False with nothing submitted when it would have to wait (session TX budget, full TX event ring, streams being retired). The reply passes the id, or 0 for a refused create, to `on_created`.
+
+## v0.8.0rc2
+
+- Stream chains on stock picoquic: `set_stream_chain(stream_id, chain, order)` on `QuicConnection` and `WebTransportSession`, and `chain=`/`order=` on `send_stream_data`, `send_stream_data_drained` and `create_stream`, send a chain's streams one at a time by (order, stream id) while the chain shares its priority level with other streams, e.g. one chain per track with the group as order. Only a chain's lowest stream with data is active; the next takes over when it drains, ends or resets, and keeps the chain's round-robin turn; a stream beyond the peer's stream limit does not hold the streams that can send. `counters` gains `set_chain_applied`, `set_chain_rejected`, `set_chain_last_err`, `chain_holds`, `chain_promotes`, `chain_preempts` and `chain_drops`.
 - `congestion_control_algorithm="bbr1-floor"` and `"bbr-floor"` (prototypes): bbr1 or bbr that keeps pacing above the media rate, measured from app-limited acks, by enough to carry the measured loss and below the measured bottleneck, and cwin at twice that rate's BDP, so random or bursty loss no longer cuts a live stream below its own rate. They fall back to the plain algorithm while RTT grows past its level when the floor engaged or more than half the last RTT's bytes were lost. Options: `K<ratio>` fixes the ratio, `R<bits/s>` pins the media rate. `path_quality()` reports the floor in `cc_state` and `cc_param`.
+- `bbr1-floor` / `bbr-floor` (prototypes): the media estimate counts all acked bytes of an app-limited bin, so the floor holds pacing above the media rate through drain and probe-down; cwin covers sending at the floor through an outage span (`O<ms>`, default the latency budget `L`, else 4 min RTTs; `O0` off), and the loss guard holds off during such an outage and while its losses are declared.
 - Carries a picoquic loss-detection fix: a path that has shown packet reordering no longer declares a packet lost on the 3-packet threshold while the gap is within the largest reordering seen; picoquic's time threshold (about 30 ms) decides instead. Browser viewers behind reordering home paths took ~5 spurious losses a second, which held BBR's window near 100 KB.
 - Carries picoquic #2363 until it merges: h3zero parses an HTTP/3 frame type split across packets. A peer that sent a WebTransport stream's first byte on its own had the stream misread or the connection closed with H3_FRAME_UNEXPECTED, and a split reserved frame type after HEADERS dropped the DATA frame that followed.
 - Carries a picoquic Cubic fix until it merges upstream: a spurious-loss undo no longer sets cwin from the cubic curve over all the time since the last recovery, which grew cwin past 1e13 bytes on long low-loss sessions and left them unpaced.
@@ -27,9 +47,9 @@
   caches its first buffered segment (#2349).
 - picoquic 36e1418c: a crafted version-upgrade request no longer hangs the network thread (picoquic
   #2331), and the lost-feedback signal no longer drops BBR's or C4's window on an app-limited path (#2337).
-- picoquic dropped fusion AES-GCM (#2326), so AES-GCM always comes from the linked OpenSSL. On 3.5 a relay
-  runs about 2% fewer instructions per send than with fusion, on 3.0 about 8% more; `build.sh` warns
-  below 3.5.
+- x86_64 keeps fusion AES-GCM: `patches/picoquic-fusion-aes-gcm.patch` restores what picoquic #2326 removed,
+  and x86_64 wheels now carry it too (picotls gates it on AES-NI, PCLMULQDQ and AVX2 at run time). Elsewhere
+  AES-GCM comes from the linked OpenSSL; `build.sh` warns below 3.5.
 - picoquic b9893f28: wake scheduling uses a uint64 splay tree (picoquic #2328) and packet setup no longer
   clears the payload buffer (#2327).
 - A stream write posts a TX event only when picoquic has parked the stream, and a TX event checks its
