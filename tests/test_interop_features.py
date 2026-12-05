@@ -98,12 +98,12 @@ async def _fetch(host, port, cfg, *, early=False):
 def _qlog_events(qlog_dir):
     for path in glob.glob(os.path.join(qlog_dir, "*.client.qlog")):
         for event in json.load(open(path))["traces"][0]["events"]:
-            yield event[2], event[3]
+            yield event["name"].removeprefix("quic:"), event["data"]
 
 
 def _packets(qlog_dir, name="packet_sent"):
     """(packet_type, header) of each client packet event called name."""
-    return [(data.get("packet_type"), data.get("header", {}))
+    return [(data.get("header", {}).get("packet_type"), data.get("header", {}))
             for ev, data in _qlog_events(qlog_dir) if ev == name]
 
 

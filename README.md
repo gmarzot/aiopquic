@@ -29,7 +29,7 @@
 - Stream and datagram priority on one scale: `set_stream_priority`, `set_datagram_priority`
 - Congestion control by name: `bbr` (v3, default), `bbr1`, `cubic`, `dcubic`, `newreno`, `fast`,
   `prague`, `c4`, and the prototypes `bbr1-floor` and `bbr-floor` (bbr1 or bbr with a media-rate
-  floor)
+  floor); per connection at runtime with `set_congestion_control_algorithm`
 - Address validation with Retry (`serve(..., retry=True)`), QUIC v2 by compatible version
   negotiation (`supported_versions`), session resumption and 0-RTT (`session_ticket_file`)
 - TLS: certificate verification against certifi's roots or a private CA, post-quantum key exchange
@@ -41,7 +41,7 @@
 - Connection management: idle timeout, keep-alive, application close codes
 - Connection migration (inherited from picoquic)
 - Per-connection multiplexing on the server side via `QuicEngine`
-- qlog (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
+- qlog of every packet (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
   (`python -m aiopquic.versions`)
 
 ### Performance

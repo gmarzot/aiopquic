@@ -24,7 +24,7 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t, int64_t, uintptr_t
 from libc.stdlib cimport free, malloc, realloc
-from libc.string cimport memcpy, memset
+from libc.string cimport memcpy, memset, strcmp
 
 from aiopquic._binding.spsc_ring cimport (
     spsc_ring_t, spsc_ring_create, spsc_ring_destroy,
@@ -47,7 +47,7 @@ from aiopquic._binding.spsc_ring cimport (
     SPSC_EVT_TX_CLOSE,
     SPSC_EVT_TX_MARK_ACTIVE, SPSC_EVT_TX_CONNECT,
     SPSC_EVT_TX_WT_OPEN, SPSC_EVT_TX_WT_CREATE_STREAM,
-    AIOPQUIC_WT_CREATE_BIDIR, AIOPQUIC_WT_CREATE_FIN,
+    AIOPQUIC_WT_CREATE_BIDIR, AIOPQUIC_WT_CREATE_FIN, AIOPQUIC_WT_CREATE_CHAIN,
     SPSC_EVT_TX_WT_CLOSE, SPSC_EVT_TX_WT_DRAIN, SPSC_EVT_TX_WT_FIN,
     SPSC_EVT_TX_WT_RESET_STREAM, SPSC_EVT_TX_WT_DEREGISTER,
     SPSC_EVT_TX_WT_STOP_SENDING,
@@ -61,6 +61,11 @@ from aiopquic._binding.spsc_ring cimport (
     SPSC_EVT_TX_SET_DATAGRAM_PRIORITY,
     SPSC_EVT_TX_WT_SET_DATAGRAM_PRIORITY,
     SPSC_EVT_TX_SET_MAX_CONNECTIONS,
+    SPSC_EVT_TX_SET_STREAM_CHAIN,
+    SPSC_EVT_TX_WT_SET_STREAM_CHAIN,
+    SPSC_EVT_TX_SET_CC_ALGORITHM,
+    SPSC_EVT_TX_WT_SET_CC_ALGORITHM,
+    aiopquic_stream_chain_arg_t,
     SPSC_EVT_DATAGRAM_TX_DRAINED,
     SPSC_EVT_TX_CNX_REFRESH,
     SPSC_EVT_CNX_STACK, SPSC_EVT_CNX_SNAPSHOT,
@@ -352,6 +357,7 @@ cdef extern from "c/callback.h":
         char* wt_supported_protocols
         void* dual_wt_params
         uint64_t worker_mark_active_processed
+        uint64_t worker_mark_batch_processed
         uint64_t worker_prepare_to_send_calls
         uint64_t worker_prepare_to_send_pulled_bytes
         uint64_t worker_rx_event_drops
@@ -395,6 +401,10 @@ cdef extern from "c/callback.h":
         uint64_t worker_set_priority_rejected
         uint64_t worker_set_priority_last_err
         uint64_t worker_set_dgram_priority_applied
+        uint64_t worker_cc_applied
+        uint64_t worker_cc_applied_cwin
+        uint64_t worker_cc_applied_min_cwin
+        void* cc_watch_cnx
         uint64_t cnt_tx_event_dropped_dead_cnx
         uint64_t cnt_tx_wrong_direction_dropped
         uint64_t cnt_tx_reattach_after_close
@@ -418,11 +428,19 @@ cdef extern from "c/callback.h":
         uint8_t live_cnxs_hooked
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
+        uint64_t worker_set_chain_applied
+        uint64_t worker_set_chain_rejected
+        uint64_t worker_set_chain_last_err
+        uint64_t cnt_chain_holds
+        uint64_t cnt_chain_promotes
+        uint64_t cnt_chain_preempts
+        uint64_t cnt_chain_drops
 
     aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
                                           uint32_t rx_cap,
                                           uint32_t low_water_pct)
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
+    void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
     uint64_t aiopquic_rx_consumed(aiopquic_ctx_t* ctx)
@@ -515,6 +533,7 @@ cdef extern from "c/datagram_buf.h":
     ctypedef struct aiopquic_dgram_buf_t:
         uint32_t capacity
         uint32_t max_record
+        uint8_t closed
         uint64_t records_pushed
         uint64_t push_full
         uint64_t push_oversize
@@ -1286,6 +1305,249 @@ def _bind_preflight(addrs, int port, bint shared=False):
                 s.bind((address, port))
 
 
+# ---------------------------------------------------------------------------
+# Fanout: one write to many destinations of one TransportContext.
+# ---------------------------------------------------------------------------
+
+cdef extern from "c/callback.h":
+    ctypedef struct aiopquic_mark_batch_t:
+        uint32_t n
+        uint32_t cap
+    aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap)
+    void aiopquic_mark_batch_add(aiopquic_mark_batch_t* b, void* cnx,
+                                 aiopquic_stream_ctx_t* sc,
+                                 uint64_t stream_id, int wt)
+    uint32_t aiopquic_mark_batch_prune(aiopquic_mark_batch_t* b)
+    void aiopquic_mark_batch_free(aiopquic_mark_batch_t* b)
+    int aiopquic_tx_push_mark_batch(aiopquic_ctx_t* ctx,
+                                    aiopquic_mark_batch_t* b)
+
+cdef enum:
+    # Destination kinds, as the _fanout_dest() accessors report them.
+    _FO_QUIC_STREAM = 0
+    _FO_WT_STREAM = 1
+    _FO_QUIC_DATAGRAM = 2
+    _FO_WT_DATAGRAM = 3
+    # Per-destination refusal codes from fanout() and fanout_datagram().
+    _FO_EVENT_RING_FULL = 1  # TX event ring full; its drain signal is armed
+    _FO_RING_FULL = 2        # stream or datagram ring full; drain armed
+    _FO_TOO_LARGE = 3        # over the destination's ring or record cap
+    _FO_GONE = 4             # stream FIN'd, reset or stopped, or closed
+    _FO_NO_MEMORY = 5        # the stream's TX ring could not be allocated
+
+FANOUT_QUIC_STREAM = _FO_QUIC_STREAM
+FANOUT_WT_STREAM = _FO_WT_STREAM
+FANOUT_QUIC_DATAGRAM = _FO_QUIC_DATAGRAM
+FANOUT_WT_DATAGRAM = _FO_WT_DATAGRAM
+FANOUT_EVENT_RING_FULL = _FO_EVENT_RING_FULL
+FANOUT_RING_FULL = _FO_RING_FULL
+FANOUT_TOO_LARGE = _FO_TOO_LARGE
+FANOUT_GONE = _FO_GONE
+FANOUT_NO_MEMORY = _FO_NO_MEMORY
+
+ctypedef struct fanout_dest_t:
+    void* cnx           # picoquic cnx; the WT session for FANOUT_WT_DATAGRAM
+    void* ptr           # aiopquic_stream_ctx_t* or aiopquic_dgram_buf_t*
+    uint64_t stream_id
+    uint32_t ring_cap
+    uint32_t gen        # bumped on each add to the slot
+    uint8_t kind
+    uint8_t live
+
+
+cdef inline bint _fanout_stream_gone(aiopquic_stream_ctx_t* sc) noexcept:
+    """No more writes: FIN'd by any writer, reset, stopped or closed."""
+    return sc.pending_destroy or (
+        sc.tx is not NULL and aiopquic_stream_buf_fin_pending(sc.tx))
+
+
+cdef inline uint64_t _fanout_index(fanout_dest_t* e, uint32_t slot) noexcept:
+    return (<uint64_t>e.gen << 32) | slot
+
+
+cdef class DestSet:
+    """Destinations of one TransportContext that fanout() (or, with
+    datagram=True, fanout_datagram()) writes in one call.
+
+    add(conn, stream_id) / add_datagram(conn) take a QuicConnection or
+    WebTransportSession of that transport, hold a reference on the stream
+    context or datagram ring, and return the entry's index. An index
+    names one add: once its slot is reused, remove() and stream_id() no
+    longer match it. Asyncio thread only.
+    """
+    cdef object _transport
+    cdef bint _datagram
+    cdef fanout_dest_t* _ents
+    cdef uint32_t _n            # slots in use, live or free
+    cdef uint32_t _cap
+    cdef uint32_t* _free
+    cdef uint32_t _nfree
+    cdef uint32_t _live
+    cdef uint32_t _rot
+    cdef list _owners           # per slot: object kept alive, or None
+
+    def __cinit__(self, transport, bint datagram=False):
+        if not isinstance(transport, TransportContext):
+            raise TypeError("DestSet needs a TransportContext")
+        self._transport = transport
+        self._datagram = datagram
+        self._ents = NULL
+        self._free = NULL
+        self._n = self._cap = self._nfree = self._live = self._rot = 0
+        self._owners = []
+
+    def __dealloc__(self):
+        cdef uint32_t i
+        if self._ents is not NULL:
+            for i in range(self._n):
+                if self._ents[i].live:
+                    _fanout_unref(&self._ents[i])
+            free(self._ents)
+            self._ents = NULL
+        if self._free is not NULL:
+            free(self._free)
+            self._free = NULL
+
+    def __len__(self):
+        return self._live
+
+    @property
+    def datagram(self):
+        return self._datagram
+
+    @property
+    def start(self):
+        """Slot the next fanout call starts at."""
+        return self._rot % self._n if self._n else 0
+
+    def add(self, conn, uint64_t stream_id):
+        """Add conn's stream stream_id; returns its index, or None when the
+        connection or session is closed or the stream is unknown or ended.
+
+        Raises ValueError for a datagram set, a conn of another
+        TransportContext, or an object that is not a connection."""
+        if self._datagram:
+            raise ValueError("add() on a datagram DestSet; use add_datagram()")
+        dest_of = getattr(conn, "_fanout_dest", None)
+        if dest_of is None:
+            raise ValueError("not a QuicConnection or WebTransportSession")
+        dest = dest_of(stream_id)
+        return None if dest is None else self._add(dest)
+
+    def add_datagram(self, conn):
+        """Add conn's datagrams; returns the index, or None when the
+        connection or session is closed or has no datagrams.
+
+        Raises ValueError for a stream set, a conn of another
+        TransportContext, or an object that is not a connection."""
+        if not self._datagram:
+            raise ValueError("add_datagram() on a stream DestSet")
+        dest_of = getattr(conn, "_fanout_datagram_dest", None)
+        if dest_of is None:
+            raise ValueError("not a QuicConnection or WebTransportSession")
+        dest = dest_of()
+        return None if dest is None else self._add(dest)
+
+    def _add(self, dest):
+        """Add a (transport, kind, cnx, stream_id, ptr, ring_cap, owner)
+        tuple from a _fanout_dest() accessor; returns its index, or None
+        for a stream that takes no more writes or a closed ring."""
+        cdef fanout_dest_t* e
+        cdef uint32_t i, cap
+        cdef void* grown
+        transport, kind, cnx, stream_id, ptr, ring_cap, owner = dest
+        if transport is not self._transport:
+            raise ValueError("destination belongs to another TransportContext")
+        if kind not in (FANOUT_QUIC_STREAM, FANOUT_WT_STREAM,
+                        FANOUT_QUIC_DATAGRAM, FANOUT_WT_DATAGRAM):
+            raise ValueError(f"unknown destination kind {kind}")
+        if self._datagram != (kind in (FANOUT_QUIC_DATAGRAM,
+                                       FANOUT_WT_DATAGRAM)):
+            raise ValueError(f"destination kind {kind} does not fit this set")
+        if not cnx or not ptr:
+            raise ValueError("destination has no connection or context")
+        if self._datagram:
+            if (<aiopquic_dgram_buf_t*><uintptr_t>ptr).closed:
+                return None
+        elif _fanout_stream_gone(<aiopquic_stream_ctx_t*><uintptr_t>ptr):
+            return None
+        if self._nfree:
+            self._nfree -= 1
+            i = self._free[self._nfree]
+        else:
+            if self._n == self._cap:
+                cap = self._cap * 2 if self._cap else 16
+                grown = realloc(self._ents, cap * sizeof(fanout_dest_t))
+                if grown is NULL:
+                    raise MemoryError()
+                self._ents = <fanout_dest_t*>grown
+                grown = realloc(self._free, cap * sizeof(uint32_t))
+                if grown is NULL:
+                    raise MemoryError()
+                self._free = <uint32_t*>grown
+                self._cap = cap
+            i = self._n
+            self._n += 1
+            self._ents[i].gen = 0
+            self._owners.append(None)
+        e = &self._ents[i]
+        e.cnx = <void*><uintptr_t>cnx
+        e.ptr = <void*><uintptr_t>ptr
+        e.stream_id = stream_id
+        e.ring_cap = ring_cap
+        e.kind = kind
+        e.gen += 1
+        e.live = 1
+        if self._datagram:
+            aiopquic_dgram_buf_addref(<aiopquic_dgram_buf_t*>e.ptr)
+        else:
+            aiopquic_stream_ctx_ref(<aiopquic_stream_ctx_t*>e.ptr)
+        self._owners[i] = owner
+        self._live += 1
+        return _fanout_index(e, i)
+
+    cdef fanout_dest_t* _entry(self, uint64_t index) noexcept:
+        cdef uint32_t i = <uint32_t>(index & 0xFFFFFFFFu)
+        cdef fanout_dest_t* e
+        if i >= self._n:
+            return NULL
+        e = &self._ents[i]
+        if not e.live or e.gen != <uint32_t>(index >> 32):
+            return NULL
+        return e
+
+    def remove(self, uint64_t index):
+        """Drop the destination at index; later calls skip it. False, and
+        nothing changes, when index names no live entry (removed, or its
+        slot since reused)."""
+        cdef fanout_dest_t* e = self._entry(index)
+        cdef uint32_t i = <uint32_t>(index & 0xFFFFFFFFu)
+        if e is NULL:
+            return False
+        _fanout_unref(e)
+        e.live = 0
+        self._owners[i] = None
+        self._free[self._nfree] = i
+        self._nfree += 1
+        self._live -= 1
+        return True
+
+    def stream_id(self, uint64_t index):
+        """Stream id of the destination at index (0 for a datagram).
+        Raises IndexError when index names no live entry."""
+        cdef fanout_dest_t* e = self._entry(index)
+        if e is NULL:
+            raise IndexError(f"no destination at {index:#x}")
+        return e.stream_id
+
+
+cdef inline void _fanout_unref(fanout_dest_t* e) noexcept:
+    if e.kind == _FO_QUIC_DATAGRAM or e.kind == _FO_WT_DATAGRAM:
+        aiopquic_dgram_buf_unref(<aiopquic_dgram_buf_t*>e.ptr)
+    else:
+        aiopquic_stream_ctx_destroy(<aiopquic_stream_ctx_t*>e.ptr)
+
+
 cdef class TransportContext:
     """
     Manages the picoquic context and network thread.
@@ -1330,6 +1592,9 @@ cdef class TransportContext:
     cdef bytes _ticket_key
     cdef bytes _web_folder
     cdef bytes _cc_options
+    # Per-connection option strings, freed after picoquic in __dealloc__.
+    cdef char** _cnx_cc_opts
+    cdef size_t _cnx_cc_opts_n
     cdef picohttp_server_path_item_t _wt_path_item
     cdef picohttp_server_parameters_t _wt_params
     # Forensic counters for the atomic send_stream_data path.
@@ -1339,12 +1604,23 @@ cdef class TransportContext:
     cdef uint64_t _send_busy_event_ring
     cdef uint64_t _send_busy_stream_ring
     cdef uint64_t _send_alloc_fail
+    cdef uint64_t _fanout_calls
+    cdef uint64_t _fanout_writes
+    cdef uint64_t _fanout_refusals
+    cdef uint64_t _fanout_dgram_calls
+    cdef uint64_t _fanout_dgram_writes
+    cdef uint64_t _fanout_dgram_refusals
     # Connection-global TX-ring drain wakeup. Lazy-allocated on first
     # access (needs a running event loop); see tx_event_ring_drain_event.
     cdef object _tx_event_ring_drain_event
     # Datagram senders whose MARK the full TX event ring refused; each
     # re-posts it on the next ring drain.
     cdef set _dgram_mark_owers
+    # fanout() mark batches whose push failed (aiopquic_mark_batch_t*);
+    # posted on the next call or ring drain.
+    cdef list _fanout_owed
+    cdef aiopquic_mark_batch_t* _fanout_spare   # an empty batch to reuse
+    cdef uint32_t _fanout_fail_marks   # test hook: fail the next N pushes
     # Test-friendly low-level pull primitive: per-(cnx, sid) sc_ptr
     # tracker for tx_send_stream(). Production code uses
     # QuicConnection.send_stream_data which manages its own per-cnx
@@ -1387,8 +1663,14 @@ cdef class TransportContext:
         self._send_busy_event_ring = 0
         self._send_busy_stream_ring = 0
         self._send_alloc_fail = 0
+        self._fanout_calls = self._fanout_writes = self._fanout_refusals = 0
+        self._fanout_dgram_calls = self._fanout_dgram_writes = 0
+        self._fanout_dgram_refusals = 0
         self._tx_event_ring_drain_event = None
         self._dgram_mark_owers = set()
+        self._fanout_owed = []
+        self._fanout_spare = NULL
+        self._fanout_fail_marks = 0
         self._test_stream_ctxs = {}
         self._cnx_snapshots = {}
         self._snapshot_drops = []
@@ -1396,15 +1678,23 @@ cdef class TransportContext:
         self._batch_refs = NULL
         self._batch_refs_n = 0
         self._batch_refs_cap = 0
+        self._cnx_cc_opts = NULL
+        self._cnx_cc_opts_n = 0
         if self._ctx is NULL:
             raise MemoryError("Failed to create transport context")
         # Register for module-level SIGUSR2 counter dump.
         _TRANSPORT_REGISTRY.add(self)
 
     def __dealloc__(self):
+        cdef size_t i
         self._shutdown()
         free(self._batch_refs)
         self._batch_refs = NULL
+        for i in range(self._cnx_cc_opts_n):
+            free(self._cnx_cc_opts[i])
+        free(self._cnx_cc_opts)
+        self._cnx_cc_opts = NULL
+        self._cnx_cc_opts_n = 0
         if self._ctx is not NULL:
             self._release_undrained_rx()
             aiopquic_ctx_destroy(self._ctx)
@@ -1432,7 +1722,8 @@ cdef class TransportContext:
             spsc_ring_pop(self._ctx.rx_event_ring)
 
     cdef void _shutdown(self):
-        """Stop the network thread and free picoquic context."""
+        """Stop the network thread, free picoquic and close the wake fds."""
+        cdef bint ran = self._thread_ctx is not NULL or self._quic is not NULL
         if self._thread_ctx is not NULL:
             # Clear the C-side mirror BEFORE freeing so any in-flight
             # aiopquic_push_fc_credit calls see NULL and skip wake.
@@ -1443,17 +1734,22 @@ cdef class TransportContext:
         if self._ctx is not NULL:
             aiopquic_dgram_ring_release_undrained(self._ctx)
             aiopquic_tx_sc_release_undrained(self._ctx)
+        self._fanout_release_owed()
         self._release_batch_refs()
         if self._quic is not NULL and self._ticket_file is not None:
             picoquic_save_session_tickets(self._quic, self._ticket_file)
         if self._quic is not NULL:
             picoquic_free(self._quic)
             self._quic = NULL
+        # After picoquic_free: its close callbacks still write the wake fd.
+        if ran and self._ctx is not NULL:
+            aiopquic_ctx_close_wake(self._ctx)
         self._started = False
 
     @property
     def eventfd(self):
-        """File descriptor for asyncio add_reader() registration."""
+        """File descriptor for asyncio add_reader() registration; -1 once
+        stopped."""
         return self._ctx.eventfd
 
     @property
@@ -1499,6 +1795,10 @@ cdef class TransportContext:
           set_priority_applied vs set_priority_rejected: picoquic accepted or
             refused the priority; set_priority_last_err carries the code.
             Ring drain alone cannot tell these from a dead-cnx drop
+          set_chain_applied / set_chain_rejected / set_chain_last_err: the
+            same for stream chains
+          chain_drops: chained streams whose connection went before they
+            left their chain
           tx_event_dropped_dead_cnx > 0: events whose cnx was freed between
             push and pop — silently discarded, every event type
           tx_wrong_direction_dropped > 0: RESET_STREAM / STOP_SENDING requested
@@ -1531,10 +1831,22 @@ cdef class TransportContext:
             'prepare_to_send_pulled_bytes': self._ctx.worker_prepare_to_send_pulled_bytes,
             'prepare_to_send_empty': self._ctx.cnt_prepare_to_send_empty,
             'mark_active_processed': self._ctx.worker_mark_active_processed,
+            'mark_batch_processed': self._ctx.worker_mark_batch_processed,
             'set_priority_applied': self._ctx.worker_set_priority_applied,
             'set_priority_rejected': self._ctx.worker_set_priority_rejected,
             'set_priority_last_err': self._ctx.worker_set_priority_last_err,
+            'set_chain_applied': self._ctx.worker_set_chain_applied,
+            'set_chain_rejected': self._ctx.worker_set_chain_rejected,
+            'set_chain_last_err': self._ctx.worker_set_chain_last_err,
+            'chain_holds': self._ctx.cnt_chain_holds,
+            'chain_promotes': self._ctx.cnt_chain_promotes,
+            'chain_preempts': self._ctx.cnt_chain_preempts,
+            'chain_drops': self._ctx.cnt_chain_drops,
             'set_dgram_priority_applied': self._ctx.worker_set_dgram_priority_applied,
+            'cc_applied': self._ctx.worker_cc_applied,
+            'cc_applied_cwin': self._ctx.worker_cc_applied_cwin,
+            'cc_applied_min_cwin': self._ctx.worker_cc_applied_min_cwin,
+            'cc_watching': 1 if self._ctx.cc_watch_cnx is not NULL else 0,
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
             'cnx_live_walks': self._ctx.cnt_cnx_live_walks,
             'live_cnxs_hooked': self._ctx.live_cnxs_hooked,
@@ -2283,6 +2595,8 @@ cdef class TransportContext:
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 if self._dgram_mark_owers:
                     self._repost_dgram_marks()
+                if self._fanout_owed:
+                    self._fanout_repost_and_wake()
                 continue
 
             # A cnx snapshot answering a refresh: cache it, never deliver.
@@ -2458,19 +2772,16 @@ cdef class TransportContext:
         replenishment as peer data lands). StreamChunk.__getbuffer__
         used to also push, but per-chunk pushes were the storm root
         cause; getbuffer now only accounts pending_sub. """
-        # Hysteresis: require rx_consumed to advance by at least
-        # HYSTERESIS_BYTES (1/16 of advertise_cap, ~256KB at default
-        # 4MB cap) before pushing. Tighter than ring_cap/4 so latency
-        # stays low under continuous load (peer's window advances in
-        # ~256KB steps = ~0.8ms at 2.5Gbps, well under typical p99
-        # targets). Still ~256× lower event rate than per-chunk push.
+        # Push once rx_consumed advances by 1/16 of the ring: 1 MiB at
+        # the default 16 MiB max_stream_data, 256 KiB for the 4 MiB ring
+        # of a start() without rx_data_ring_cap.
         cdef uint64_t consumed = aiopquic_stream_ctx_rx_consumed_load(sc)
         cdef uint64_t last_push = aiopquic_stream_ctx_last_fc_push_consumed_load(sc)
         cdef uint64_t hysteresis = self._ctx.rx_data_ring_cap
         if hysteresis > 0:
-            hysteresis >>= 4  # 1/16 of advertise_cap (~256KB default)
+            hysteresis >>= 4
         else:
-            hysteresis = 1 << 18  # 256 KB fallback
+            hysteresis = 1 << 18
         if consumed - last_push < hysteresis:
             return
         aiopquic_stream_ctx_last_fc_push_consumed_store(sc, consumed)
@@ -2572,6 +2883,8 @@ cdef class TransportContext:
                 count += 1
                 if self._dgram_mark_owers:
                     self._repost_dgram_marks()
+                if self._fanout_owed:
+                    self._fanout_repost_and_wake()
                 continue
 
             if entry.event_type == SPSC_EVT_CNX_SNAPSHOT:
@@ -2746,7 +3059,7 @@ cdef class TransportContext:
                         bint end_stream, uintptr_t cnx_ptr,
                         uintptr_t stream_ctx,
                         uint32_t stream_ring_cap,
-                        int priority=-1):
+                        int priority=-1, chain=None, order=None):
         """Atomic send_stream_data primitive — all-or-nothing.
 
         Composes ensure-tx-ring + tx-event-ring capacity check + per-
@@ -2767,17 +3080,31 @@ cdef class TransportContext:
             2   per-stream send ring full (caller retries)
            -1   allocation failure (sc->tx couldn't be created)
 
-        priority (0-255, -1 for none) is applied ahead of the bytes,
+        priority (0-255, -1 for none) and chain (with order, as in
+        set_stream_chain; None for none) are applied ahead of the bytes,
         in the same event when this write activates the stream.
         """
         cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*>stream_ctx
         cdef const uint8_t* data_ptr = NULL
         cdef uint32_t data_len = 0
         cdef spsc_entry_t entry
+        cdef aiopquic_stream_chain_arg_t chain_arg
+        cdef const uint8_t* chain_ptr = NULL
+        cdef uint32_t chain_len = 0
+        cdef uint32_t events = 1
         cdef int rc
 
         if not -1 <= priority <= 255:
             raise OverflowError(f"stream priority out of range: {priority}")
+        if chain is not None:
+            chain_arg.chain_id = chain
+            chain_arg.chain_order = 0 if order is None else order
+            chain_ptr = <const uint8_t*>&chain_arg
+            chain_len = sizeof(chain_arg)
+            if priority >= 0:
+                events = 2
+        elif order is not None:
+            raise ValueError("order without chain")
 
         self._send_calls += 1
 
@@ -2786,10 +3113,12 @@ cdef class TransportContext:
             data_len = <uint32_t>len(data)
 
         # PRE-CHECK 1: TX event ring must have room for the
-        # MARK_ACTIVE event we'll push after committing bytes.
+        # MARK_ACTIVE event we'll push after committing bytes, or for
+        # the priority and chain events of an already active stream.
         # Without this, retry semantics duplicate bytes on the wire.
         # Single-producer (asyncio thread) ⇒ no TOCTOU window.
-        if (spsc_ring_count(self._ctx.tx_event_ring) >= self._ctx.tx_event_ring.capacity
+        if (spsc_ring_count(self._ctx.tx_event_ring) + events
+                > self._ctx.tx_event_ring.capacity
                 and aiopquic_arm_tx_event_ring_drain_pending(self._ctx)):
             # Armed before returning rc=1, so the caller can await
             # tx_event_ring_drain_event without losing the wakeup. An arm
@@ -2820,6 +3149,9 @@ cdef class TransportContext:
             self._ctx.cnt_tx_mark_active_skipped += 1
             if priority >= 0:
                 self.set_stream_priority(cnx_ptr, stream_id, priority)
+            if chain_ptr is not NULL:
+                self._push_stream_chain(cnx_ptr, stream_id, stream_ctx,
+                                        &chain_arg)
             return 0
 
         # Push MARK_ACTIVE event. Pre-check above guarantees room
@@ -2831,7 +3163,7 @@ cdef class TransportContext:
         entry.cnx = <void*>cnx_ptr
         entry.stream_ctx = <void*>sc
         entry.error_code = <uint64_t>(priority + 1)
-        rc = aiopquic_tx_push_sc(self._ctx, &entry, NULL, 0)
+        rc = aiopquic_tx_push_sc(self._ctx, &entry, chain_ptr, chain_len)
         if rc == 0:
             self._ctx.cnt_tx_event_ring_pushes += 1
         else:
@@ -2853,10 +3185,295 @@ cdef class TransportContext:
 
         return 0
 
+    cdef inline bint _fanout_event_room(self, uint32_t* ev_free) noexcept:
+        """Room for one more TX event. ev_free is a lower bound on free
+        entries (the worker only adds room); re-read when it hits 0."""
+        cdef spsc_ring_t* ring = self._ctx.tx_event_ring
+        if ev_free[0] == 0:
+            ev_free[0] = ring.capacity - spsc_ring_count(ring)
+            if ev_free[0] == 0:
+                # Armed before refusing, so the caller can await
+                # tx_event_ring_drain_event; an arm that finds the ring
+                # drained re-reads it.
+                if aiopquic_arm_tx_event_ring_drain_pending(self._ctx):
+                    return False
+                ev_free[0] = ring.capacity - spsc_ring_count(ring)
+                if ev_free[0] == 0:
+                    return False
+        return True
+
+    cdef inline int _fanout_push_batch(self, aiopquic_mark_batch_t* b) noexcept:
+        if self._fanout_fail_marks:
+            self._fanout_fail_marks -= 1
+            return -1
+        if aiopquic_tx_push_mark_batch(self._ctx, b) != 0:
+            return -1
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        return 0
+
+    cdef aiopquic_mark_batch_t* _fanout_batch(self, uint32_t cap) noexcept:
+        """An empty mark batch with room for cap streams, or NULL."""
+        cdef aiopquic_mark_batch_t* b = self._fanout_spare
+        if b is not NULL:
+            self._fanout_spare = NULL
+            if b.cap >= cap:
+                return b
+            aiopquic_mark_batch_free(b)
+        return aiopquic_mark_batch_new(cap)
+
+    cdef bint _fanout_repost(self):
+        """Post owed batches, less the marks of streams now gone. True
+        when one posted. A batch that still fails stays owed, with the TX
+        event ring's drain signal armed."""
+        cdef aiopquic_mark_batch_t* b
+        cdef bint marked = False
+        owed = self._fanout_owed
+        self._fanout_owed = []
+        for p in owed:
+            b = <aiopquic_mark_batch_t*><uintptr_t>p
+            if aiopquic_mark_batch_prune(b) == 0:
+                aiopquic_mark_batch_free(b)
+            elif self._fanout_push_batch(b) == 0:
+                marked = True
+            else:
+                self._fanout_owed.append(p)
+        if self._fanout_owed:
+            aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
+        return marked
+
+    cdef void _fanout_repost_and_wake(self):
+        if self._fanout_repost() and self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+
+    cdef void _fanout_release_owed(self):
+        owed = self._fanout_owed
+        if self._fanout_spare is not NULL:
+            aiopquic_mark_batch_free(self._fanout_spare)
+            self._fanout_spare = NULL
+        if not owed:
+            return      # None once GC cleared it ahead of __dealloc__
+        self._fanout_owed = []
+        for p in owed:
+            aiopquic_mark_batch_free(<aiopquic_mark_batch_t*><uintptr_t>p)
+
+    def fanout(self, DestSet dests not None, bytes data, bint end_stream=False):
+        """Write data (and FIN with end_stream) to every stream in dests.
+
+        Each destination takes all of data or none of it, as with
+        tx_send_atomic. The first destination visited rotates per call.
+        One TX event carries the call's stream activations, and the call
+        wakes the worker at most once.
+
+        Returns None when every live destination took the write, else a
+        list of (index, code) for those that did not, code one of
+        FANOUT_EVENT_RING_FULL, FANOUT_RING_FULL, FANOUT_TOO_LARGE,
+        FANOUT_GONE, FANOUT_NO_MEMORY. A refused destination has nothing
+        of this write committed. A stream FIN'd by any writer is GONE.
+        """
+        cdef fanout_dest_t* e
+        cdef aiopquic_stream_ctx_t* sc
+        cdef const uint8_t* data_ptr = NULL
+        cdef uint32_t data_len = 0
+        cdef uint32_t n = dests._n
+        cdef uint32_t i, k, start
+        cdef uint32_t ev_free = 0
+        cdef uint64_t written = 0
+        cdef aiopquic_mark_batch_t* batch = NULL
+        cdef int rc, code
+        cdef bint room
+        cdef bint marked = False
+        cdef list refused = None
+
+        if dests._transport is not self:
+            raise ValueError("DestSet belongs to another TransportContext")
+        if dests._datagram:
+            raise ValueError("fanout() on a datagram DestSet")
+        self._fanout_calls += 1
+        if self._fanout_owed:
+            marked = self._fanout_repost()
+        if n == 0:
+            return None
+        if data is not None:
+            data_ptr = <const uint8_t*>data
+            data_len = <uint32_t>len(data)
+        start = dests._rot % n
+        dests._rot = start + 1
+        # Nothing is pushed until the loop ends, so one check covers it.
+        room = self._fanout_event_room(&ev_free)
+
+        for k in range(n):
+            i = start + k
+            if i >= n:
+                i -= n
+            e = &dests._ents[i]
+            if not e.live:
+                continue
+            sc = <aiopquic_stream_ctx_t*>e.ptr
+            code = 0
+            if _fanout_stream_gone(sc):
+                code = _FO_GONE
+            elif not room:
+                code = _FO_EVENT_RING_FULL
+            else:
+                # Before the commit: a committed write must get its mark.
+                if batch is NULL:
+                    batch = self._fanout_batch(dests._live)
+                if batch is NULL:
+                    code = _FO_NO_MEMORY
+                else:
+                    rc = aiopquic_stream_ctx_send_data(
+                        sc, data_ptr, data_len, e.ring_cap, end_stream)
+                    if rc == -2:
+                        code = _FO_TOO_LARGE
+                    elif rc == 0:
+                        code = _FO_RING_FULL
+                    elif rc < 0:
+                        code = _FO_NO_MEMORY
+                    elif aiopquic_stream_ctx_tx_arm(sc):
+                        aiopquic_mark_batch_add(batch, e.cnx, sc, e.stream_id,
+                                                e.kind == _FO_WT_STREAM)
+                    else:
+                        self._ctx.cnt_tx_mark_active_skipped += 1
+            if code:
+                if refused is None:
+                    refused = []
+                refused.append((_fanout_index(e, i), code))
+            else:
+                written += 1
+
+        if batch is not NULL:
+            if batch.n == 0:
+                self._fanout_spare = batch
+            elif self._fanout_push_batch(batch) == 0:
+                marked = True
+            else:
+                # The streams stay armed, so no other writer posts a mark.
+                self._fanout_owed.append(<uintptr_t>batch)
+                aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
+        if written and data_len:
+            aiopquic_tx_data_bytes_pushed_add(written * data_len)
+        self._fanout_writes += written
+        if refused is not None:
+            self._fanout_refusals += len(refused)
+        if marked and self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+        return refused
+
+    def fanout_datagram(self, DestSet dests not None, bytes data):
+        """Queue one datagram to every connection or WT session in dests.
+
+        Each destination takes the whole record or nothing. Returns None
+        or a list of (index, code) as fanout(): FANOUT_EVENT_RING_FULL,
+        FANOUT_RING_FULL (record ring full; drain event armed),
+        FANOUT_TOO_LARGE (over that ring's payload cap) or FANOUT_GONE.
+
+        Raises ValueError for an empty payload.
+        """
+        cdef fanout_dest_t* e
+        cdef aiopquic_dgram_buf_t* db
+        cdef const uint8_t* data_ptr
+        cdef uint32_t data_len
+        cdef uint32_t n = dests._n
+        cdef uint32_t i, k, start
+        cdef uint32_t ev_free = 0
+        cdef uint64_t written = 0
+        cdef spsc_entry_t entry
+        cdef int rc, code
+        cdef bint marked = False
+        cdef list refused = None
+
+        if dests._transport is not self:
+            raise ValueError("DestSet belongs to another TransportContext")
+        if not dests._datagram:
+            raise ValueError("fanout_datagram() on a stream DestSet")
+        if not data:
+            raise ValueError("fanout_datagram: empty payload")
+        self._fanout_dgram_calls += 1
+        if n == 0:
+            return None
+        data_ptr = <const uint8_t*>data
+        data_len = <uint32_t>len(data)
+        start = dests._rot % n
+        dests._rot = start + 1
+        memset(&entry, 0, sizeof(entry))
+
+        for k in range(n):
+            i = start + k
+            if i >= n:
+                i -= n
+            e = &dests._ents[i]
+            if not e.live:
+                continue
+            db = <aiopquic_dgram_buf_t*>e.ptr
+            code = 0
+            if db.closed:
+                code = _FO_GONE
+            elif not self._fanout_event_room(&ev_free):
+                code = _FO_EVENT_RING_FULL
+            else:
+                rc = aiopquic_dgram_buf_push_record(db, data_ptr, data_len)
+                if rc == 0:
+                    code = _FO_RING_FULL
+                elif rc < 0:
+                    code = _FO_TOO_LARGE
+                else:
+                    if e.kind == _FO_WT_DATAGRAM:
+                        entry.event_type = SPSC_EVT_TX_MARK_WT_DATAGRAM_READY
+                        entry.cnx = e.cnx
+                        entry.stream_ctx = e.cnx
+                        entry.error_code = <uint64_t><uintptr_t>db
+                    else:
+                        entry.event_type = SPSC_EVT_TX_MARK_DATAGRAM_READY
+                        entry.cnx = e.cnx
+                        entry.stream_ctx = <void*>db
+                        entry.error_code = 0
+                    if spsc_ring_push(self._ctx.tx_event_ring,
+                                      &entry, NULL, 0) == 0:
+                        self._ctx.cnt_tx_event_ring_pushes += 1
+                        ev_free -= 1
+                        marked = True
+                    else:
+                        # Unreachable with one producer; the record waits
+                        # for this destination's next mark.
+                        aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
+                        code = _FO_EVENT_RING_FULL
+            if code:
+                if refused is None:
+                    refused = []
+                refused.append((_fanout_index(e, i), code))
+            else:
+                written += 1
+
+        self._fanout_dgram_writes += written
+        if refused is not None:
+            self._fanout_dgram_refusals += len(refused)
+        if marked and self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+        return refused
+
+    cdef uintptr_t _test_stream_ctx(self, uintptr_t cnx_ptr,
+                                    uint64_t stream_id) except 0:
+        """tx_send_stream's context for (cnx_ptr, stream_id), created on
+        first use."""
+        cdef aiopquic_stream_ctx_t* sc
+        key = (cnx_ptr, stream_id)
+        cached = self._test_stream_ctxs.get(key)
+        if cached is not None:
+            return <uintptr_t>cached
+        sc = aiopquic_stream_ctx_create()
+        if sc is NULL:
+            raise MemoryError("aiopquic_stream_ctx_create returned NULL")
+        aiopquic_cnt_sc_create_python_helper_inc()
+        self._test_stream_ctxs[key] = <uintptr_t>sc
+        return <uintptr_t>sc
+
     def tx_send_stream(self, uintptr_t cnx_ptr, uint64_t stream_id,
                         bytes data, bint end_stream=False,
                         uint32_t stream_ring_cap=AIOPQUIC_TX_DATA_RING_CAP_DEFAULT,
-                        int priority=-1):
+                        int priority=-1, chain=None, order=None):
         """Test-friendly low-level pull-model send primitive.
 
         Wraps tx_send_atomic with per-(cnx, sid) stream-context lifecycle
@@ -2879,22 +3496,11 @@ cdef class TransportContext:
             MemoryError: per-stream send ring allocation failed, or
                 aiopquic_stream_ctx_create returned NULL on first use.
         """
-        cdef aiopquic_stream_ctx_t* sc
-        cdef uintptr_t sc_ptr
+        cdef uintptr_t sc_ptr = self._test_stream_ctx(cnx_ptr, stream_id)
         cdef int rc
-        key = (cnx_ptr, stream_id)
-        cached = self._test_stream_ctxs.get(key)
-        if cached is None:
-            sc = aiopquic_stream_ctx_create()
-            if sc is NULL:
-                raise MemoryError("aiopquic_stream_ctx_create returned NULL")
-            aiopquic_cnt_sc_create_python_helper_inc()
-            sc_ptr = <uintptr_t>sc
-            self._test_stream_ctxs[key] = sc_ptr
-        else:
-            sc_ptr = <uintptr_t>cached
         rc = self.tx_send_atomic(stream_id, data, end_stream,
-                                  cnx_ptr, sc_ptr, stream_ring_cap, priority)
+                                  cnx_ptr, sc_ptr, stream_ring_cap, priority,
+                                  chain, order)
         if rc == 1:
             raise BufferError(
                 f"TX event ring full (stream={stream_id})"
@@ -3017,6 +3623,45 @@ cdef class TransportContext:
                 picoquic_wake_up_network_thread(self._thread_ctx)
         return 0
 
+    cdef int _push_stream_chain(self, uintptr_t cnx_ptr, uint64_t stream_id,
+                                uintptr_t stream_ctx,
+                                const aiopquic_stream_chain_arg_t* arg) except -1:
+        cdef spsc_entry_t entry
+        cdef int rc
+        memset(&entry, 0, sizeof(entry))
+        entry.event_type = SPSC_EVT_TX_SET_STREAM_CHAIN
+        entry.cnx = <void*>cnx_ptr
+        entry.stream_id = stream_id
+        entry.stream_ctx = <void*>stream_ctx
+        while True:
+            rc = aiopquic_tx_push_sc(self._ctx, &entry, <const uint8_t*>arg,
+                                     sizeof(aiopquic_stream_chain_arg_t))
+            if rc == 0:
+                break
+            if rc == -2:
+                raise MemoryError("SET_STREAM_CHAIN alloc failed")
+            if aiopquic_arm_tx_event_ring_drain_pending(self._ctx):
+                return 1
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        if self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+        return 0
+
+    def set_stream_chain(self, uintptr_t cnx_ptr, uint64_t stream_id,
+                         uint64_t chain, uint64_t order,
+                         uintptr_t stream_ctx=0):
+        """Place a stream in chain `chain` of its connection at rank
+        `order`; chain 0 takes it out. `stream_ctx` is the stream's
+        context, as for tx_send_atomic; 0 takes tx_send_stream's. Returns
+        0 posted, 1 TX event ring full (retry)."""
+        cdef aiopquic_stream_chain_arg_t arg
+        arg.chain_id = chain
+        arg.chain_order = order
+        if stream_ctx == 0:
+            stream_ctx = self._test_stream_ctx(cnx_ptr, stream_id)
+        return self._push_stream_chain(cnx_ptr, stream_id, stream_ctx, &arg)
+
     def set_default_stream_priority(self, uint8_t priority):
         """Priority newly created streams start at (picoquic default 9).
         Applies to streams created after the call."""
@@ -3055,6 +3700,67 @@ cdef class TransportContext:
         entry.event_type = SPSC_EVT_TX_SET_DATAGRAM_PRIORITY
         entry.cnx = <void*>cnx_ptr
         entry.error_code = priority
+        while spsc_ring_push(self._ctx.tx_event_ring, &entry, NULL, 0) != 0:
+            if aiopquic_arm_tx_event_ring_drain_pending(self._ctx):
+                return 1
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        if self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+        return 0
+
+    cdef int _cnx_cc_entry(self, spsc_entry_t* entry, name, options) except -1:
+        """Fill entry's algorithm and option fields; ValueError for a bad
+        name or options."""
+        cdef bytes b_name, b_opts
+        cdef const void* alg
+        cdef const char* c_opts
+        cdef char* held = NULL
+        cdef char** grown
+        cdef size_t i, n
+        if name is None:
+            raise ValueError("congestion_control_algorithm is required")
+        check_congestion_control_algorithm(name)
+        check_congestion_control_options(options, name)
+        b_name = name.encode() if isinstance(name, str) else name
+        alg = picoquic_get_congestion_algorithm(b_name)
+        entry.error_code = <uint64_t><uintptr_t>alg
+        if options is None:
+            return 0
+        b_opts = options.encode()
+        c_opts = b_opts
+        n = len(b_opts)
+        # picoquic keeps the pointer: one copy per distinct string.
+        for i in range(self._cnx_cc_opts_n):
+            if strcmp(self._cnx_cc_opts[i], c_opts) == 0:
+                held = self._cnx_cc_opts[i]
+                break
+        if held is NULL:
+            grown = <char**>realloc(
+                self._cnx_cc_opts, (self._cnx_cc_opts_n + 1) * sizeof(char*))
+            if grown is NULL:
+                raise MemoryError()
+            self._cnx_cc_opts = grown
+            held = <char*>malloc(n + 1)
+            if held is NULL:
+                raise MemoryError()
+            memcpy(held, c_opts, n + 1)
+            self._cnx_cc_opts[self._cnx_cc_opts_n] = held
+            self._cnx_cc_opts_n += 1
+        entry.stream_id = <uint64_t><uintptr_t>held
+        return 0
+
+    def set_congestion_control_algorithm(self, uintptr_t cnx_ptr, name,
+                                         options=None):
+        """Switch one connection's congestion control to `name`, with
+        `options` for it. Each path's new algorithm is seeded with its
+        previous window. Returns 0 posted, 1 TX event ring full (retry).
+        Raises ValueError for an unknown name or bad options."""
+        cdef spsc_entry_t entry
+        memset(&entry, 0, sizeof(entry))
+        self._cnx_cc_entry(&entry, name, options)
+        entry.event_type = SPSC_EVT_TX_SET_CC_ALGORITHM
+        entry.cnx = <void*>cnx_ptr
         while spsc_ring_push(self._ctx.tx_event_ring, &entry, NULL, 0) != 0:
             if aiopquic_arm_tx_event_ring_drain_pending(self._ctx):
                 return 1
@@ -3179,6 +3885,36 @@ cdef class TransportContext:
     def send_alloc_fail(self):
         """Times tx_send_atomic returned -1 (allocation failure)."""
         return self._send_alloc_fail
+
+    @property
+    def fanout_calls(self):
+        """fanout() calls."""
+        return self._fanout_calls
+
+    @property
+    def fanout_writes(self):
+        """Destinations fanout() wrote to."""
+        return self._fanout_writes
+
+    @property
+    def fanout_refusals(self):
+        """Destinations fanout() refused."""
+        return self._fanout_refusals
+
+    @property
+    def fanout_datagram_calls(self):
+        """fanout_datagram() calls."""
+        return self._fanout_dgram_calls
+
+    @property
+    def fanout_datagram_writes(self):
+        """Datagrams fanout_datagram() queued."""
+        return self._fanout_dgram_writes
+
+    @property
+    def fanout_datagram_refusals(self):
+        """Destinations fanout_datagram() refused."""
+        return self._fanout_dgram_refusals
 
     @property
     def worker_mark_active_processed(self):
@@ -3339,6 +4075,8 @@ cdef class TransportContext:
         """
         if self._started:
             raise RuntimeError("Transport already started")
+        if self._ctx.eventfd < 0:
+            raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
@@ -3544,12 +4282,10 @@ cdef class TransportContext:
             picoquic_enable_sslkeylog(self._quic, 1)
             picoquic_set_key_log_file(self._quic, _b_keylog)
 
-        # qlog: per-cnx JSON traces of CC state, RTT, FC frames, etc.
-        # picoquic writes one .qlog file per connection (named by initial
-        # CID) into the given directory. Explicit qlog_dir arg wins; if
-        # not provided, fall back to AIOPQUIC_QLOG_DIR env var so qlog
-        # can be enabled from the shell without code changes. Directory
-        # must already exist; picoquic doesn't create it.
+        # qlog: one JSON trace per connection (named by initial CID) of
+        # every packet, CC state, RTT and FC frames. Explicit qlog_dir arg
+        # wins; otherwise AIOPQUIC_QLOG_DIR. Directory must already exist;
+        # picoquic doesn't create it.
         cdef bytes _b_qlog
         _qlog_dir = qlog_dir
         if _qlog_dir is None:
@@ -3558,6 +4294,8 @@ cdef class TransportContext:
             if _env_qlog:
                 _qlog_dir = _env_qlog
         if _qlog_dir is not None:
+            # Log level 1: every packet, not only the first 100.
+            picoquic_set_log_level(self._quic, 1)
             _b_qlog = (_qlog_dir.encode()
                        if isinstance(_qlog_dir, str)
                        else _qlog_dir)
@@ -4056,18 +4794,26 @@ cdef class WebTransportSessionState:
     def push_create_stream(self, bint bidir, bytes initial=b"",
                            bint end_stream=False,
                            uint32_t stream_ring_cap=AIOPQUIC_TX_DATA_RING_CAP_DEFAULT,
-                           int priority=-1):
+                           int priority=-1, chain=None, order=None):
         """Push TX_WT_CREATE_STREAM. Reply event WT_STREAM_CREATED
         carries the assigned stream_id in stream_id field. initial and
         end_stream queue behind the stream header; priority (0-255, -1
-        for none) applies first."""
+        for none), then chain and order (None for none), apply first."""
         cdef spsc_entry_t entry
+        cdef aiopquic_stream_chain_arg_t chain_arg
+        if chain is not None:
+            chain_arg.chain_id = chain
+            chain_arg.chain_order = 0 if order is None else order
+            initial = (<char*>&chain_arg)[:sizeof(chain_arg)] + initial
+        elif order is not None:
+            raise ValueError("order without chain")
         memset(&entry, 0, sizeof(entry))
         entry.event_type = SPSC_EVT_TX_WT_CREATE_STREAM
         entry.cnx = <void*>self._wt
         entry.stream_ctx = <void*>self._wt
         entry.is_fin = ((AIOPQUIC_WT_CREATE_BIDIR if bidir else 0)
-                        | (AIOPQUIC_WT_CREATE_FIN if end_stream else 0))
+                        | (AIOPQUIC_WT_CREATE_FIN if end_stream else 0)
+                        | (AIOPQUIC_WT_CREATE_CHAIN if chain is not None else 0))
         entry.aux = stream_ring_cap
         if priority >= 0:
             entry.error_code = <uint64_t>priority + 1
@@ -4344,6 +5090,34 @@ cdef class WebTransportSessionState:
         self._transport.wake_up()
         return 0
 
+    def push_stream_chain(self, uint64_t stream_id, uint64_t chain,
+                          uint64_t order):
+        """Stream chain for one WT stream, as TransportContext.set_stream_chain."""
+        cdef spsc_entry_t entry
+        cdef aiopquic_stream_chain_arg_t arg
+        cdef int rc
+        if self._wt is NULL:
+            raise ConnectionError("WT session closed")
+        arg.chain_id = chain
+        arg.chain_order = order
+        memset(&entry, 0, sizeof(entry))
+        entry.event_type = SPSC_EVT_TX_WT_SET_STREAM_CHAIN
+        entry.cnx = <void*>self._wt
+        entry.stream_ctx = <void*>self._wt
+        entry.stream_id = stream_id
+        while True:
+            rc = spsc_ring_push(self._transport._ctx.tx_event_ring, &entry,
+                                <const uint8_t*>&arg, sizeof(arg))
+            if rc == 0:
+                break
+            if rc == -2:
+                raise MemoryError("WT_SET_STREAM_CHAIN alloc failed")
+            if aiopquic_arm_tx_event_ring_drain_pending(self._transport._ctx):
+                return 1
+        self._transport._ctx.cnt_tx_event_ring_pushes += 1
+        self._transport.wake_up()
+        return 0
+
     def push_datagram_priority(self, uint8_t priority):
         """Datagram priority for this session's connection, on the stream
         scale. Returns 0 posted, 1 TX event ring full (retry)."""
@@ -4355,6 +5129,26 @@ cdef class WebTransportSessionState:
         entry.cnx = <void*>self._wt
         entry.stream_ctx = <void*>self._wt
         entry.error_code = priority
+        while spsc_ring_push(
+                self._transport._ctx.tx_event_ring, &entry, NULL, 0) != 0:
+            if aiopquic_arm_tx_event_ring_drain_pending(self._transport._ctx):
+                return 1
+        self._transport._ctx.cnt_tx_event_ring_pushes += 1
+        self._transport.wake_up()
+        return 0
+
+    def push_congestion_control_algorithm(self, name, options=None):
+        """Congestion control for this session's connection; see
+        TransportContext.set_congestion_control_algorithm(). Returns 0
+        posted, 1 TX event ring full (retry)."""
+        cdef spsc_entry_t entry
+        if self._wt is NULL:
+            raise ConnectionError("WT session closed")
+        memset(&entry, 0, sizeof(entry))
+        self._transport._cnx_cc_entry(&entry, name, options)
+        entry.event_type = SPSC_EVT_TX_WT_SET_CC_ALGORITHM
+        entry.cnx = <void*>self._wt
+        entry.stream_ctx = <void*>self._wt
         while spsc_ring_push(
                 self._transport._ctx.tx_event_ring, &entry, NULL, 0) != 0:
             if aiopquic_arm_tx_event_ring_drain_pending(self._transport._ctx):
@@ -4405,9 +5199,12 @@ cdef extern from "c/test_access.h":
     int aiopquic_test_cnx_datagram_priority(picoquic_cnx_t* cnx)
     int aiopquic_test_default_datagram_priority(picoquic_quic_t* quic)
     const char* aiopquic_test_cnx_cc_options(picoquic_cnx_t* cnx)
+    const char* aiopquic_test_cnx_cc_algorithm(picoquic_cnx_t* cnx)
+    int64_t aiopquic_test_cnx_path0_cwin(picoquic_cnx_t* cnx)
     int aiopquic_test_cnx_packet_train_mode(picoquic_cnx_t* cnx)
     void aiopquic_test_take_perflog(picoquic_quic_t* quic)
     int aiopquic_test_hold_tx_wake(aiopquic_ctx_t* ctx)
+    uint32_t aiopquic_test_stream_ctx_refs(aiopquic_stream_ctx_t* sc)
 
 
 def _datagram_priority(uintptr_t cnx_ptr):
@@ -4424,6 +5221,27 @@ def _hold_tx_wake(TransportContext t):
     """Take an idle worker's wake so TX pushes stay queued; True if the
     worker was idle (test only)."""
     return aiopquic_test_hold_tx_wake(t._ctx) != 0
+
+
+def _fanout_fail_marks(TransportContext t, uint32_t n):
+    """Fail the next n fanout() mark-batch pushes as a full TX event ring
+    would; returns the count left from before (test only)."""
+    cdef uint32_t left = t._fanout_fail_marks
+    t._fanout_fail_marks = n
+    return left
+
+
+def _fanout_owed(TransportContext t):
+    """Stream marks in owed fanout() batches (test only)."""
+    cdef uint64_t n = 0
+    for p in t._fanout_owed:
+        n += (<aiopquic_mark_batch_t*><uintptr_t>p).n
+    return n
+
+
+def _stream_ctx_refs(uintptr_t sc_ptr):
+    """References held on a stream context (test only)."""
+    return aiopquic_test_stream_ctx_refs(<aiopquic_stream_ctx_t*>sc_ptr)
 
 
 def _live_cnx_attach(TransportContext t):
@@ -4459,6 +5277,36 @@ def _wt_cc_options(WebTransportSessionState st):
     if st._wt is NULL:
         return None
     return _cnx_cc_options(st._wt.cnx)
+
+
+cdef _cnx_cc_algorithm(picoquic_cnx_t* cnx):
+    cdef const char* s = aiopquic_test_cnx_cc_algorithm(cnx)
+    return None if s is NULL else s.decode()
+
+
+def _cc_algorithm(uintptr_t cnx_ptr):
+    """picoquic's congestion-control algorithm name for a connection, or
+    None (test only)."""
+    return _cnx_cc_algorithm(<picoquic_cnx_t*>cnx_ptr)
+
+
+def _wt_cc_algorithm(WebTransportSessionState st):
+    """The algorithm name of a WT session's connection, or None (test only)."""
+    if st._wt is NULL:
+        return None
+    return _cnx_cc_algorithm(st._wt.cnx)
+
+
+def _path0_cwin(uintptr_t cnx_ptr):
+    """Path 0's congestion window in bytes, -1 for none (test only)."""
+    return aiopquic_test_cnx_path0_cwin(<picoquic_cnx_t*>cnx_ptr)
+
+
+def _wt_path0_cwin(WebTransportSessionState st):
+    """Path 0's window of a WT session's connection, -1 for none (test only)."""
+    if st._wt is NULL:
+        return -1
+    return aiopquic_test_cnx_path0_cwin(st._wt.cnx)
 
 
 def _cc_floor_options(options):
@@ -4668,6 +5516,20 @@ def stream_ctx_destroy(uintptr_t sc_ptr):
         return
     aiopquic_cnt_sc_destroy_python_helper_inc()
     aiopquic_stream_ctx_destroy(<aiopquic_stream_ctx_t*>sc_ptr)
+
+
+def stream_ctx_mark_gone(uintptr_t sc_ptr):
+    """Mark a stream context as taking no more writes: fanout() refuses
+    it with FANOUT_GONE. Asyncio thread, while it holds a reference."""
+    if sc_ptr != 0:
+        (<aiopquic_stream_ctx_t*>sc_ptr).pending_destroy = 1
+
+
+def dgram_ring_mark_closed(uintptr_t db_ptr):
+    """Mark a datagram ring as closed: fanout_datagram() refuses it with
+    FANOUT_GONE. Asyncio thread, while it holds a reference."""
+    if db_ptr != 0:
+        (<aiopquic_dgram_buf_t*>db_ptr).closed = 1
 
 
 def stream_ctx_ensure_tx(uintptr_t sc_ptr, uint32_t capacity):
