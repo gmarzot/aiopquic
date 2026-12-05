@@ -115,16 +115,16 @@ async def test_initial_leaves_with_header(tmp_path):
         events = json.load(f)["traces"][0]["events"]
     packets = []
     for ev in events:
-        if ev[2] != "packet_received":
+        if ev["name"] != "quic:packet_received":
             continue
-        frames = [fr for fr in ev[3].get("frames") or []
-                  if fr["frame_type"] == "stream" and fr["id"] == sid]
+        frames = [fr for fr in ev["data"].get("frames") or []
+                  if fr["frame_type"] == "stream" and fr["stream_id"] == sid]
         if frames:
             packets.append(frames)
     assert packets, "no stream frames for the created stream"
     first = packets[0]
     assert min(fr["offset"] for fr in first) == 0
-    end = max(fr["offset"] + fr["length"] for fr in first)
+    end = max(fr["offset"] + fr["raw"]["length"] for fr in first)
     assert end > len(body), first
     assert any(fr.get("fin") for fr in first), first
 
