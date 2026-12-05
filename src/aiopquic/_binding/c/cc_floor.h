@@ -5,13 +5,15 @@
  *
  * Every callback delegates to the inner algorithm on its own state. After
  * each notify, while the floor is engaged, pacing is raised to at least the
- * floor rate and cwin to twice that rate's BDP over the smoothed RTT, so
- * loss does not cut a live stream below its own rate.
+ * floor rate whatever the inner algorithm's phase (drain and probe-down
+ * included), and cwin to at least that rate times (smoothed RTT + the
+ * outage span), never under twice its BDP, so loss does not cut a live
+ * stream below its own rate and a short outage does not stop the sender.
  *
- * Media rate: app-limited bytes acked per 1 s bin, a bin counting when at
- * least 3/4 of its acked bytes were app-limited, so a backlog drained at
- * full rate does not inflate it. The estimate is the largest counted bin of
- * the last 10 s, held while no bin counts (the sender is below demand).
+ * Media rate: bytes acked per 1 s bin, a bin counting when at least 3/4 of
+ * its acked bytes were app-limited, so a backlog drained at full rate does
+ * not inflate it much. The estimate is the largest counted bin of the last
+ * 10 s, held while no bin counts (the sender is below demand).
  *
  * Floor rate: media x (1 + headroom), headroom = loss / (1 - loss) + 5%
  * (at most 100%), loss being the lost share of the last 10 s; K<ratio>
@@ -25,9 +27,21 @@
  * L - 2 x baseline still arrives in time, so the guard allows that much
  * growth.
  *
+ * Outage ride-through: when in-flight data has had no ack for more than a
+ * PTO but at most the outage span, and the floor was engaged at the last
+ * ack, the loss guard holds off and losses declared meanwhile are not
+ * counted, so the floor keeps pacing and cwin up and the sender keeps
+ * sending at the floor rate. The same holds for 2 smoothed RTTs after acks
+ * resume, while the outage's losses are declared. Span: O<ms> if given,
+ * else the latency budget L (data sent within L of the outage start can
+ * still arrive in time, and the queue guard already allows that much
+ * queueing), else 4 x the baseline min RTT. A longer outage releases the
+ * floor through the loss guard as before.
+ *
  * Options: K<ratio> fixes the ratio; R<bits/s> pins the media rate;
- * L<ms> is the latency budget. Other characters are ignored, and reach the
- * inner algorithm with these three removed: bbr reads R and L as its own
+ * L<ms> is the latency budget; O<ms> is the outage span, O0 turning the
+ * ride-through off. Other characters are ignored, and reach the inner
+ * algorithm with these four removed: bbr reads R and L as its own
  * experiment switches.
  *
  * Network thread only: state is per path and picoquic calls a connection's
@@ -69,11 +83,15 @@
 #define AIOPQUIC_CC_FLOOR_GROWTH_DIV 4
 #define AIOPQUIC_CC_FLOOR_GROWTH_MIN_US 10000ull
 #define AIOPQUIC_CC_FLOOR_L_MAX_MS 600000ull
+#define AIOPQUIC_CC_FLOOR_SPAN_UNSET UINT64_MAX
+#define AIOPQUIC_CC_FLOOR_SPAN_RTTS 4
+#define AIOPQUIC_CC_FLOOR_RECOVER_RTTS 2
 
 /* cc_state bits above the inner algorithm's state byte. */
 #define AIOPQUIC_CC_FLOOR_ENGAGED 0x100u
 #define AIOPQUIC_CC_FLOOR_QUEUE_GUARD 0x200u
 #define AIOPQUIC_CC_FLOOR_LOSS_GUARD 0x400u
+#define AIOPQUIC_CC_FLOOR_RIDE 0x800u
 
 typedef struct {
     uint64_t end;                   /* 0 = empty */
@@ -89,6 +107,7 @@ typedef struct {
     double k;                       /* 0 = headroom from loss */
     uint64_t pinned_rate;           /* bytes/s; 0 = estimate */
     uint64_t budget_us;             /* latency budget; 0 = none */
+    uint64_t span_opt_us;           /* outage span; SPAN_UNSET = derived, 0 = off */
     uint64_t estimate;              /* bytes/s */
     uint64_t floor_rate;            /* bytes/s */
 
@@ -117,17 +136,40 @@ typedef struct {
     uint64_t lost_prev;
     uint64_t delivered_prev;
 
+    uint64_t last_ack;              /* 0 = none yet */
+    uint64_t recover_until;
+
     unsigned int bin_started : 1;
     unsigned int queue_guard : 1;
     unsigned int loss_guard : 1;
     unsigned int engaged : 1;
+    unsigned int ack_engaged : 1;   /* engaged as of the last ack */
+    unsigned int riding : 1;
 } aiopquic_cc_floor_t;
 
-/* K<ratio> (0 < K <= 16), R<bits/s> (up to 1 Tb/s) and L<ms> (1 ms to
- * 10 min); each output keeps its value when absent or out of range. */
+/* Digits at *x, saturating past max; *x moves past them. Returns the
+ * digit count. */
+static int aiopquic_cc_floor_parse_uint(const char** x, uint64_t max, uint64_t* out) {
+    uint64_t u = 0;
+    int digits = 0;
+    while (**x >= '0' && **x <= '9') {
+        if (u <= max) {
+            u = u * 10 + (uint64_t)(**x - '0');
+        }
+        digits++;
+        (*x)++;
+    }
+    *out = u;
+    return digits;
+}
+
+/* K<ratio> (0 < K <= 16), R<bits/s> (up to 1 Tb/s), L<ms> (1 ms to
+ * 10 min) and O<ms> (0 to 10 min); each output keeps its value when absent
+ * or out of range. */
 static void aiopquic_cc_floor_parse_options(const char* x, double* k,
                                             uint64_t* rate_bps,
-                                            uint64_t* budget_ms) {
+                                            uint64_t* budget_ms,
+                                            uint64_t* span_ms) {
     if (x == NULL) {
         return;
     }
@@ -158,36 +200,28 @@ static void aiopquic_cc_floor_parse_options(const char* x, double* k,
                 *k = d;
             }
         } else if (c == 'R') {
-            uint64_t u = 0;
-            int digits = 0;
-            while (*x >= '0' && *x <= '9') {
-                if (u <= AIOPQUIC_CC_FLOOR_R_MAX) {
-                    u = u * 10 + (uint64_t)(*x - '0');
-                }
-                digits++;
-                x++;
-            }
-            if (digits > 0 && u <= AIOPQUIC_CC_FLOOR_R_MAX) {
+            uint64_t u;
+            if (aiopquic_cc_floor_parse_uint(&x, AIOPQUIC_CC_FLOOR_R_MAX, &u) > 0
+                && u <= AIOPQUIC_CC_FLOOR_R_MAX) {
                 *rate_bps = u;
             }
         } else if (c == 'L') {
-            uint64_t u = 0;
-            int digits = 0;
-            while (*x >= '0' && *x <= '9') {
-                if (u <= AIOPQUIC_CC_FLOOR_L_MAX_MS) {
-                    u = u * 10 + (uint64_t)(*x - '0');
-                }
-                digits++;
-                x++;
-            }
-            if (digits > 0 && u > 0 && u <= AIOPQUIC_CC_FLOOR_L_MAX_MS) {
+            uint64_t u;
+            if (aiopquic_cc_floor_parse_uint(&x, AIOPQUIC_CC_FLOOR_L_MAX_MS, &u) > 0
+                && u > 0 && u <= AIOPQUIC_CC_FLOOR_L_MAX_MS) {
                 *budget_ms = u;
+            }
+        } else if (c == 'O') {
+            uint64_t u;
+            if (aiopquic_cc_floor_parse_uint(&x, AIOPQUIC_CC_FLOOR_L_MAX_MS, &u) > 0
+                && u <= AIOPQUIC_CC_FLOOR_L_MAX_MS) {
+                *span_ms = u;
             }
         }
     }
 }
 
-/* option_string without the floor's K, R and L fields, for the inner
+/* option_string without the floor's K, R, L and O fields, for the inner
  * algorithm; out holds at most n - 1 characters. */
 static void aiopquic_cc_floor_inner_options(const char* x, char* out, size_t n) {
     size_t i = 0;
@@ -196,7 +230,7 @@ static void aiopquic_cc_floor_inner_options(const char* x, char* out, size_t n) 
     }
     while (x != NULL && *x != 0) {
         char c = *x++;
-        if (c == 'K' || c == 'R' || c == 'L') {
+        if (c == 'K' || c == 'R' || c == 'L' || c == 'O') {
             while ((*x >= '0' && *x <= '9') || (c == 'K' && *x == '.')) {
                 x++;
             }
@@ -258,6 +292,66 @@ static int aiopquic_cc_floor_queue_guard(int held, uint64_t base, uint64_t wmin,
     return held ? growth > limit / 2 : growth > limit;
 }
 
+/* A bin's media rate in bytes/s, 0 when under 3/4 of its acked bytes were
+ * app-limited. All its acked bytes count: the sender kept up with demand
+ * for most of the bin, and counting only the app-limited ones would put
+ * the estimate up to 1/4 under the media rate. */
+static uint64_t aiopquic_cc_floor_bin_media(uint64_t bytes, uint64_t app_bytes,
+                                            uint64_t duration_us) {
+    if (bytes == 0 || duration_us == 0 || 4 * app_bytes < 3 * bytes) {
+        return 0;
+    }
+    return (uint64_t)((double)bytes * 1000000.0 / (double)duration_us);
+}
+
+/* Outage span in microseconds: O if set, else the latency budget, else
+ * 4 x min RTT. */
+static uint64_t aiopquic_cc_floor_span(uint64_t span_opt, uint64_t budget,
+                                       uint64_t rtt_min) {
+    if (span_opt != AIOPQUIC_CC_FLOOR_SPAN_UNSET) {
+        return span_opt;
+    }
+    if (budget > 0) {
+        return budget;
+    }
+    return AIOPQUIC_CC_FLOOR_SPAN_RTTS * rtt_min;
+}
+
+/* Floor cwin in bytes: room to send at rate for srtt + span without an
+ * ack, at least 2 x the BDP. */
+static uint64_t aiopquic_cc_floor_cwin(double rate, uint64_t srtt, uint64_t span) {
+    uint64_t extra = span > srtt ? span : srtt;
+    return (uint64_t)(rate * (double)(srtt + extra) / 1000000.0);
+}
+
+/* Pacing (bytes/s) and cwin after the inner algorithm set them, with the
+ * floor engaged: raised to the floor's, never lowered. */
+static void aiopquic_cc_floor_hold(uint64_t pacing, uint64_t cwin, double rate,
+                                   uint64_t srtt, uint64_t span,
+                                   double* pacing_out, uint64_t* cwin_out) {
+    double p = (double)pacing;
+    *pacing_out = p < rate ? rate : p;
+    uint64_t c = aiopquic_cc_floor_cwin(rate, srtt, span);
+    *cwin_out = cwin < c ? c : cwin;
+}
+
+/* Whether losses are outage losses: before recover_until, or with the
+ * floor engaged at the last ack, no feedback for more than pto and at most
+ * span. since: the later of the last ack and the oldest unacked
+ * ack-eliciting packet's send time, so an app-limited pause is no gap. */
+static int aiopquic_cc_floor_ride(int ack_engaged, uint64_t since, uint64_t now,
+                                  uint64_t pto, uint64_t span,
+                                  uint64_t recover_until) {
+    if (now < recover_until) {
+        return 1;
+    }
+    if (!ack_engaged || since == 0 || span == 0 || now < since) {
+        return 0;
+    }
+    uint64_t gap = now - since;
+    return gap > pto && gap <= span;
+}
+
 /* bbr1's send quantum for that pacing rate (default quantum ratio). */
 static inline uint64_t aiopquic_cc_floor_quantum(double rate, size_t mtu) {
     if (rate < 150000.0) {
@@ -284,6 +378,8 @@ static void aiopquic_cc_floor_reset_guards(aiopquic_cc_floor_t* f,
     f->delivered_prev = 0;
     f->queue_guard = 0;
     f->loss_guard = 0;
+    f->recover_until = 0;
+    f->riding = 0;
 }
 
 /* Refreshes the windowed loss, min loss and max delivery rate, the current
@@ -324,11 +420,8 @@ static void aiopquic_cc_floor_close_bin(aiopquic_cc_floor_t* f, picoquic_path_t*
     }
     aiopquic_cc_floor_bin_t* b = &f->bins[f->bin_next];
     b->end = now;
-    b->media = 0;
-    if (f->bin_bytes > 0 && 4 * f->bin_app_bytes >= 3 * f->bin_bytes) {
-        b->media = (uint64_t)((double)f->bin_app_bytes * 1000000.0
-                              / (double)(now - f->bin_start));
-    }
+    b->media = aiopquic_cc_floor_bin_media(f->bin_bytes, f->bin_app_bytes,
+                                           now - f->bin_start);
     b->bw_max = f->bin_bw_max;
     b->lost = path_x->total_bytes_lost - f->bin_lost_mark;
     b->delivered = path_x->delivered - f->bin_delivered_mark;
@@ -358,8 +451,37 @@ static void aiopquic_cc_floor_close_bin(aiopquic_cc_floor_t* f, picoquic_path_t*
     f->bin_delivered_mark = path_x->delivered;
 }
 
+static uint64_t aiopquic_cc_floor_path_span(aiopquic_cc_floor_t* f, picoquic_path_t* path_x) {
+    return aiopquic_cc_floor_span(f->span_opt_us, f->budget_us,
+                                  f->rtt_base != 0 ? f->rtt_base : path_x->rtt_min);
+}
+
+/* aiopquic_cc_floor_ride() for this path now. */
+static int aiopquic_cc_floor_riding(aiopquic_cc_floor_t* f, picoquic_path_t* path_x,
+                                    uint64_t now, uint64_t recover_until) {
+    uint64_t since = f->last_ack;
+    picoquic_cnx_t* cnx = path_x->cnx;
+    if (since != 0 && cnx != NULL) {
+        picoquic_packet_context_t* pkt_ctx = cnx->is_multipath_enabled
+            ? &path_x->pkt_ctx : &cnx->pkt_ctx[picoquic_packet_context_application];
+        picoquic_packet_t* p = picoquic_first_ack_eliciting_packet(pkt_ctx);
+        if (p != NULL && p->send_time > since) {
+            since = p->send_time;
+        }
+    }
+    uint64_t pto = path_x->retransmit_timer > path_x->smoothed_rtt
+        ? path_x->retransmit_timer : path_x->smoothed_rtt;
+    return aiopquic_cc_floor_ride(f->ack_engaged, since, now, pto,
+                                  aiopquic_cc_floor_path_span(f, path_x), recover_until);
+}
+
 static void aiopquic_cc_floor_on_ack(aiopquic_cc_floor_t* f, picoquic_path_t* path_x,
                                      picoquic_per_ack_state_t* ack, uint64_t now) {
+    /* First ack after a ridden outage: the outage's losses are declared next. */
+    if (aiopquic_cc_floor_riding(f, path_x, now, 0)) {
+        f->recover_until = now + AIOPQUIC_CC_FLOOR_RECOVER_RTTS * path_x->smoothed_rtt;
+    }
+    f->last_ack = now;
     if (!f->bin_started) {
         f->bin_started = 1;
         f->bin_start = now;
@@ -415,6 +537,16 @@ static void aiopquic_cc_floor_update_guards(aiopquic_cc_floor_t* f,
     f->queue_guard = aiopquic_cc_floor_queue_guard(f->queue_guard, f->rtt_base, wmin,
                                                    f->budget_us);
 
+    f->riding = aiopquic_cc_floor_riding(f, path_x, now, f->recover_until);
+    if (f->riding) {
+        f->lost_mark = path_x->total_bytes_lost;
+        f->delivered_mark = path_x->delivered;
+        f->lost_prev = 0;
+        f->delivered_prev = 0;
+        f->loss_win_start = now;
+        f->loss_guard = 0;
+        return;
+    }
     if (path_x->total_bytes_lost < f->lost_mark) {
         f->lost_mark = path_x->total_bytes_lost;
     }
@@ -437,7 +569,8 @@ static void aiopquic_cc_floor_update_guards(aiopquic_cc_floor_t* f,
     }
 }
 
-static void aiopquic_cc_floor_apply(aiopquic_cc_floor_t* f, picoquic_path_t* path_x) {
+static void aiopquic_cc_floor_apply(aiopquic_cc_floor_t* f, picoquic_path_t* path_x,
+                                    int is_ack) {
     uint64_t media = f->pinned_rate != 0 ? f->pinned_rate : f->estimate;
     f->floor_rate = aiopquic_cc_floor_rate(media, f->k, f->loss, f->loss_min, f->bw_max);
     if (media > 0 && f->rtt_base == 0) {
@@ -447,18 +580,22 @@ static void aiopquic_cc_floor_apply(aiopquic_cc_floor_t* f, picoquic_path_t* pat
         }
     }
     f->engaged = media > 0 && !f->queue_guard && !f->loss_guard;
+    if (is_ack) {
+        f->ack_engaged = f->engaged;
+    }
     if (!f->engaged) {
         return;
     }
     double rate = (double)f->floor_rate;
-    if ((double)path_x->pacing.rate < rate) {
-        picoquic_update_pacing_rate(path_x, rate,
-                                    aiopquic_cc_floor_quantum(rate, path_x->send_mtu));
+    double pacing;
+    uint64_t cwin;
+    aiopquic_cc_floor_hold(path_x->pacing.rate, path_x->cwin, rate, path_x->smoothed_rtt,
+                           aiopquic_cc_floor_path_span(f, path_x), &pacing, &cwin);
+    if (pacing > (double)path_x->pacing.rate) {
+        picoquic_update_pacing_rate(path_x, pacing,
+                                    aiopquic_cc_floor_quantum(pacing, path_x->send_mtu));
     }
-    uint64_t cwin = (uint64_t)(2.0 * rate * (double)path_x->smoothed_rtt / 1000000.0);
-    if (path_x->cwin < cwin) {
-        path_x->cwin = cwin;
-    }
+    path_x->cwin = cwin;
 }
 
 static void aiopquic_cc_floor_init(picoquic_path_t* path_x, char const* option_string,
@@ -480,9 +617,12 @@ static void aiopquic_cc_floor_init(picoquic_path_t* path_x, char const* option_s
     f->inner_state = path_x->congestion_alg_state;
     uint64_t rate_bps = 0;
     uint64_t budget_ms = 0;
-    aiopquic_cc_floor_parse_options(option_string, &f->k, &rate_bps, &budget_ms);
+    uint64_t span_ms = AIOPQUIC_CC_FLOOR_SPAN_UNSET;
+    aiopquic_cc_floor_parse_options(option_string, &f->k, &rate_bps, &budget_ms, &span_ms);
     f->pinned_rate = rate_bps / 8;
     f->budget_us = budget_ms * 1000;
+    f->span_opt_us = span_ms == AIOPQUIC_CC_FLOOR_SPAN_UNSET
+        ? AIOPQUIC_CC_FLOOR_SPAN_UNSET : span_ms * 1000;
     aiopquic_cc_floor_reset_guards(f, path_x, current_time);
     path_x->congestion_alg_state = f;
 }
@@ -529,7 +669,9 @@ static void aiopquic_cc_floor_notify(picoquic_cnx_t* cnx, picoquic_path_t* path_
         break;
     }
     aiopquic_cc_floor_update_guards(f, path_x, current_time);
-    aiopquic_cc_floor_apply(f, path_x);
+    aiopquic_cc_floor_apply(f, path_x,
+                            notification == picoquic_congestion_notification_acknowledgement
+                            && ack_state != NULL);
 }
 
 static void aiopquic_cc_floor_delete(picoquic_path_t* path_x) {
@@ -547,7 +689,7 @@ static inline uint64_t aiopquic_cc_floor_sat32(uint64_t v) {
 }
 
 /* cc_state: the inner algorithm's state (bits 0-7), ENGAGED / QUEUE_GUARD
- * / LOSS_GUARD (bits 8-10), the media rate in bytes/s (bits 32-63).
+ * / LOSS_GUARD / RIDE (bits 8-11), the media rate in bytes/s (bits 32-63).
  * cc_param: the inner algorithm's bandwidth (bits 0-31) and the floor rate
  * (bits 32-63), bytes/s. Rates saturate at 2^32 - 1. */
 static void aiopquic_cc_floor_observe(picoquic_path_t* path_x, uint64_t* cc_state,
@@ -567,7 +709,8 @@ static void aiopquic_cc_floor_observe(picoquic_path_t* path_x, uint64_t* cc_stat
     uint64_t media = f->pinned_rate != 0 ? f->pinned_rate : f->estimate;
     uint64_t flags = (f->engaged ? AIOPQUIC_CC_FLOOR_ENGAGED : 0)
         | (f->queue_guard ? AIOPQUIC_CC_FLOOR_QUEUE_GUARD : 0)
-        | (f->loss_guard ? AIOPQUIC_CC_FLOOR_LOSS_GUARD : 0);
+        | (f->loss_guard ? AIOPQUIC_CC_FLOOR_LOSS_GUARD : 0)
+        | (f->riding ? AIOPQUIC_CC_FLOOR_RIDE : 0);
     *cc_state = (s & 0xff) | flags | (aiopquic_cc_floor_sat32(media) << 32);
     *cc_param = aiopquic_cc_floor_sat32(p)
         | (aiopquic_cc_floor_sat32(f->floor_rate) << 32);
