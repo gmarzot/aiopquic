@@ -816,6 +816,7 @@ cdef extern from "c/cc_floor.h":
                                         uint64_t rtt, uint64_t now)
     uint64_t aiopquic_cc_floor_bin_len(int est_needed, int overhead_valid,
                                        uint64_t srtt)
+    int aiopquic_cc_floor_test_reset_rereads_options(const char* options)
     uint64_t AIOPQUIC_CC_FLOOR_SPAN_UNSET
 
 
@@ -5447,6 +5448,13 @@ def _cc_floor_bin_len(est_needed, overhead_valid, srtt):
     """The media bin length in microseconds (test only)."""
     return aiopquic_cc_floor_bin_len(1 if est_needed else 0,
                                      1 if overhead_valid else 0, srtt)
+
+
+def _cc_floor_reset_inner_state(options):
+    """bbr1-floor's inner bbr1 state after init with options, a reset
+    notify and one ack on a 100 ms path; -1 on setup failure (test only)."""
+    cdef bytes b = options.encode()
+    return aiopquic_cc_floor_test_reset_rereads_options(b)
 
 
 def _cc_floor_queue_guard(held, base, wmin, budget=0):

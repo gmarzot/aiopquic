@@ -14,7 +14,8 @@ from aiopquic._binding._transport import (
     _cc_floor_cap_agree, _cc_floor_cap_evidence, _cc_floor_clamp,
     _cc_floor_growth, _cc_floor_hold, _cc_floor_inner_options,
     _cc_floor_options, _cc_floor_overhead, _cc_floor_queue_guard,
-    _cc_floor_raise_min_rtt, _cc_floor_rate, _cc_floor_ride, _cc_floor_span)
+    _cc_floor_raise_min_rtt, _cc_floor_rate, _cc_floor_reset_inner_state,
+    _cc_floor_ride, _cc_floor_span)
 from aiopquic.asyncio import QuicConnectionProtocol, connect, serve
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import StreamDataReceived
@@ -284,6 +285,18 @@ def test_cap_needs_two_agreeing_windows(cand, cand_time, rate, now, expected):
 ])
 def test_clamp(pacing, floor, cap, expected):
     assert _cc_floor_clamp(pacing, floor, cap) == expected
+
+
+@pytest.mark.parametrize("opts,expected", [
+    # bbr1's H option: Startup on a long RTT (state 4) at a 100 ms min RTT.
+    ("H", 4),
+    ("K1.5R4000000L320O500H", 4),
+    ("", 0),
+    ("K1.5R4000000", 0),
+])
+def test_reset_rereads_the_inner_options(opts, expected):
+    # bbr1 re-reads its option string on a reset; the floor must keep it.
+    assert _cc_floor_reset_inner_state(opts) == expected
 
 
 @pytest.mark.parametrize("nbytes,app_bytes,duration,expected", [

@@ -78,8 +78,10 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <picoquic.h>
 #include "picoquic_internal.h"
+#include "picoquic_utils.h"
 #include "picoquic_newreno.h"
 #include "picoquic_cubic.h"
 #include "picoquic_bbr.h"
@@ -141,6 +143,7 @@ typedef struct {
 typedef struct {
     picoquic_congestion_algorithm_t const* inner;
     void* inner_state;
+    char inner_options[256];        /* the inner keeps a pointer to it */
     double k;                       /* 0 = headroom from loss */
     uint64_t pinned_rate;           /* bytes/s; 0 = estimate */
     uint64_t budget_us;             /* latency budget; 0 = none */
@@ -947,9 +950,8 @@ static void aiopquic_cc_floor_init(picoquic_path_t* path_x, char const* option_s
     if (f == NULL) {
         return;
     }
-    char inner_options[256];
-    aiopquic_cc_floor_inner_options(option_string, inner_options, sizeof(inner_options));
-    inner->alg_init(path_x, inner_options, current_time);
+    aiopquic_cc_floor_inner_options(option_string, f->inner_options, sizeof(f->inner_options));
+    inner->alg_init(path_x, f->inner_options, current_time);
     if (path_x->congestion_alg_state == NULL) {
         free(f);
         return;
@@ -1098,6 +1100,61 @@ static picoquic_congestion_algorithm_t aiopquic_cc_bbr_floor_algorithm_struct = 
     aiopquic_cc_floor_delete,
     aiopquic_cc_floor_observe
 };
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void aiopquic_cc_floor_test_scrub_stack(void) {
+    volatile char junk[4096];
+    for (size_t i = 0; i < sizeof(junk); i++) {
+        junk[i] = 0;
+    }
+}
+
+/* Test only: bbr1-floor on a fresh client connection with options, the
+ * stack scrubbed, a reset notify, then an ack on a 100 ms path. Returns
+ * the inner bbr1 state after the ack (4 = Startup on a long RTT, which
+ * needs bbr1's H option), or -1 on setup failure. */
+static int aiopquic_cc_floor_test_reset_rereads_options(const char* options) {
+    uint64_t now = 1000000;
+    picoquic_quic_t* quic = picoquic_create(4, NULL, NULL, NULL, "hq-interop", NULL, NULL,
+                                            NULL, NULL, NULL, now, &now, NULL, NULL, 0);
+    if (quic == NULL) {
+        return -1;
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(4433);
+    addr.sin_addr.s_addr = htonl(0x7f000001);
+    picoquic_cnx_t* cnx = picoquic_create_cnx(quic, picoquic_null_connection_id,
+                                              picoquic_null_connection_id,
+                                              (struct sockaddr*)&addr, now, 0, "test",
+                                              "hq-interop", 1);
+    int state = -1;
+    if (cnx != NULL && cnx->path != NULL && cnx->path[0] != NULL) {
+        picoquic_set_congestion_algorithm_ex(cnx, &aiopquic_cc_bbr1_floor_algorithm_struct,
+                                             options);
+        aiopquic_cc_floor_test_scrub_stack();
+        picoquic_path_t* path_x = cnx->path[0];
+        aiopquic_cc_floor_notify(cnx, path_x, picoquic_congestion_notification_reset, NULL,
+                                 now + 1000);
+        path_x->rtt_min = 100000;
+        path_x->smoothed_rtt = 100000;
+        picoquic_per_ack_state_t ack;
+        memset(&ack, 0, sizeof(ack));
+        ack.rtt_measurement = 100000;
+        ack.nb_bytes_acknowledged = 1000;
+        aiopquic_cc_floor_notify(cnx, path_x, picoquic_congestion_notification_acknowledgement,
+                                 &ack, now + 2000);
+        uint64_t s = 0;
+        uint64_t p = 0;
+        aiopquic_cc_floor_observe(path_x, &s, &p);
+        state = (int)(s & 0xff);
+    }
+    picoquic_free(quic);
+    return state;
+}
 
 /* picoquic keeps a pointer to this table: it must outlive every context. */
 static picoquic_congestion_algorithm_t const* aiopquic_cc_algorithms[10];
