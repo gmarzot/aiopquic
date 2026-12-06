@@ -9,7 +9,6 @@ import logging
 import os
 from collections import deque
 from enum import IntEnum
-from time import monotonic as _monotonic
 
 logger = logging.getLogger(__name__)
 
@@ -25,24 +24,20 @@ def route_batch(events, route) -> None:
             logger.exception("event type %s dropped by its handler", ev[0])
 
 
-# One RX wake drains batches until the ring is empty, this many batches
-# (256 events each), or this much time, whichever comes first: a loop that
-# runs few callbacks a second must still keep up with stream teardown.
-RX_DRAIN_MAX_BATCHES = 16
-RX_DRAIN_BUDGET_S = 0.050
+# One RX wake routes at most RX_DRAIN_WORK events that carry work; teardown
+# entries ride along uncounted, up to RX_DRAIN_MAX_ENTRIES in all, so stream
+# release keeps pace with a busy loop without widening each wake's work.
+RX_DRAIN_WORK = 256
+RX_DRAIN_MAX_ENTRIES = 8192
 
 
 def drain_and_route(transport, route) -> None:
-    """Drain and route batches in ring order. The stream contexts a batch
-    names stay alive until every event of it has been routed."""
-    deadline = _monotonic() + RX_DRAIN_BUDGET_S
-    for _ in range(RX_DRAIN_MAX_BATCHES):
-        try:
-            route_batch(transport.drain_rx(), route)
-        finally:
-            transport.release_batch()
-        if not transport.rx_backlog() or _monotonic() >= deadline:
-            return
+    """Drain one batch in ring order and route it. The stream contexts the
+    batch names stay alive until every event of it has been routed."""
+    try:
+        route_batch(transport.drain_rx(RX_DRAIN_WORK, RX_DRAIN_MAX_ENTRIES), route)
+    finally:
+        transport.release_batch()
 
 from .configuration import QuicConfiguration
 from .events import (
@@ -353,7 +348,8 @@ class QuicConnection:
         """
         if self._transport is None:
             return
-        self._transport.drain_rx_callback(self._handle_raw_event)
+        self._transport.drain_rx_callback(
+            self._handle_raw_event, RX_DRAIN_WORK, RX_DRAIN_MAX_ENTRIES)
 
     @property
     def peer_transport_parameters(self):

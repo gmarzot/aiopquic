@@ -1756,13 +1756,6 @@ cdef class TransportContext:
         """Number of events pending in the RX ring."""
         return spsc_ring_count(self._ctx.rx_event_ring)
 
-    def rx_backlog(self):
-        """RX events not yet drained, ring and overflow; 0 once stopped."""
-        if self._ctx is NULL or not self._started:
-            return 0
-        return (spsc_ring_count(self._ctx.rx_event_ring)
-                + self._ctx.rx_overflow.depth)
-
     @property
     def rx_clears(self):
         """clear_rx calls so far: advances once per drain."""
@@ -2470,7 +2463,7 @@ cdef class TransportContext:
         stop() also release them."""
         self._release_batch_refs()
 
-    def drain_rx(self, int max_events=256):
+    def drain_rx(self, int max_events=256, int max_entries=0):
         """
         Drain events from the RX ring.
 
@@ -2500,6 +2493,12 @@ cdef class TransportContext:
         then act on any stream of the batch, even one retired by a later
         event in it.
 
+        max_events bounds the events that carry work. Teardown entries that
+        only release a reference (STREAM_DESTROY, WT_STREAM_DESTROY,
+        LINK_RELEASE, and STREAM_DATA notifications whose bytes an earlier
+        entry already took) do not count against it; max_entries (at least
+        max_events) bounds every entry read. Entries are read in ring order.
+
         Order matters: drain entries FIRST, then call aiopquic_clear_rx
         which atomically (a) clears the producer-skip flag, (b) drains
         the wake-fd counter, (c) re-arms via a fresh wake-fd write if
@@ -2508,7 +2507,6 @@ cdef class TransportContext:
         partway through draining).
         """
         events = []
-        cdef int i
         cdef spsc_entry_t* entry
         cdef void* buf
         cdef Py_ssize_t length
@@ -2529,13 +2527,22 @@ cdef class TransportContext:
         spsc_ring_refill_from_overflow(self._ctx.rx_event_ring,
                                        &self._ctx.rx_overflow)
         cdef uint64_t consumed0 = aiopquic_rx_consumed(self._ctx)
-        for i in range(max_events):
+        cdef int work = 0
+        cdef int seen = 0
+        if max_entries < max_events:
+            max_entries = max_events
+        while work < max_events and seen < max_entries:
             entry = spsc_ring_peek(self._ctx.rx_event_ring)
             if entry is NULL:
                 if spsc_ring_refill_from_overflow(
                         self._ctx.rx_event_ring, &self._ctx.rx_overflow) == 0:
                     break
                 continue
+            seen += 1
+            if (entry.event_type != SPSC_EVT_WT_STREAM_LINK_RELEASE
+                    and entry.event_type != SPSC_EVT_WT_STREAM_DESTROY
+                    and entry.event_type != SPSC_EVT_STREAM_DESTROY):
+                work += 1
 
             # LINK_RELEASE is internal: free the link with the batch.
             if entry.event_type == SPSC_EVT_WT_STREAM_LINK_RELEASE:
@@ -2695,6 +2702,7 @@ cdef class TransportContext:
             if (data is None and
                 (entry.event_type == SPSC_EVT_STREAM_DATA or
                  entry.event_type == SPSC_EVT_WT_STREAM_DATA)):
+                work -= 1
                 aiopquic_rx_event_release(entry)
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 continue
@@ -2788,7 +2796,8 @@ cdef class TransportContext:
         aiopquic_stream_ctx_last_fc_push_consumed_store(sc, consumed)
         aiopquic_push_fc_credit(self._ctx, cnx, stream_id, <void*>sc)
 
-    def drain_rx_callback(self, handler, int max_events=256):
+    def drain_rx_callback(self, handler, int max_events=256,
+                          int max_entries=0):
         """Drain events and call handler() per entry — zero list/tuple
         allocation compared with drain_rx.
 
@@ -2805,13 +2814,16 @@ cdef class TransportContext:
         handler. SPSC FIFO ordering guarantees every preceding
         STREAM_DATA/FIN/RESET for that stream has been processed first.
 
+        max_events and max_entries bound the entries as in drain_rx.
+
         Returns the number of entries drained (LINK_RELEASE counted).
         Same per-entry semantics as drain_rx (StreamChunk memoryview
         construction, byte-ring pop, rx_consumed advance, no-data
         coalescing).
         """
-        cdef int i
         cdef int count = 0
+        cdef int work = 0
+        cdef int seen = 0
         cdef spsc_entry_t* entry
         cdef void* buf
         cdef Py_ssize_t length
@@ -2823,13 +2835,20 @@ cdef class TransportContext:
         self._begin_drain_cycle()
         spsc_ring_refill_from_overflow(self._ctx.rx_event_ring,
                                        &self._ctx.rx_overflow)
-        for i in range(max_events):
+        if max_entries < max_events:
+            max_entries = max_events
+        while work < max_events and seen < max_entries:
             entry = spsc_ring_peek(self._ctx.rx_event_ring)
             if entry is NULL:
                 if spsc_ring_refill_from_overflow(
                         self._ctx.rx_event_ring, &self._ctx.rx_overflow) == 0:
                     break
                 continue
+            seen += 1
+            if (entry.event_type != SPSC_EVT_WT_STREAM_LINK_RELEASE
+                    and entry.event_type != SPSC_EVT_WT_STREAM_DESTROY
+                    and entry.event_type != SPSC_EVT_STREAM_DESTROY):
+                work += 1
 
             if entry.event_type == SPSC_EVT_WT_STREAM_LINK_RELEASE:
                 if entry.data_buf is not NULL:
@@ -2963,6 +2982,7 @@ cdef class TransportContext:
             if (data is None and
                 (entry.event_type == SPSC_EVT_STREAM_DATA or
                  entry.event_type == SPSC_EVT_WT_STREAM_DATA)):
+                work -= 1
                 aiopquic_rx_event_release(entry)
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 continue

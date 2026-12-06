@@ -37,15 +37,12 @@ class _Transport:
         self.eventfd, self._wake_w = os.pipe()
         self._batch = batch
 
-    def drain_rx(self):
+    def drain_rx(self, *_budget):
         batch, self._batch = self._batch, []
         return batch
 
     def release_batch(self):
         pass
-
-    def rx_backlog(self):
-        return len(self._batch)
 
     def close(self):
         os.close(self.eventfd)

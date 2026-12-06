@@ -1,13 +1,13 @@
-"""One RX reader callback drains until the ring is empty or its budget is
-spent, so stream teardown keeps pace with a loop that is busy elsewhere,
-and a ring that never empties still hands the loop back."""
+"""One RX wake routes at most 256 events that carry work; teardown entries
+ride along uncounted. Stream release keeps pace with a busy loop, and a
+burst of real work is still spread over wakes."""
 import asyncio
 import os
+import threading
 import time
 
 import pytest
 
-import aiopquic.quic.connection as qc
 from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
@@ -26,9 +26,13 @@ KEY_FILE = os.path.join(CERTS_DIR, "key.pem")
 CA_FILE = os.path.join(CERTS_DIR, "test-ca.crt")
 SNI = "test.example.com"
 ALPN = "hq-interop"
+WORK = 256
 
-BURST = 400      # short streams opened per busy loop turn
-ROUNDS = 8
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(not os.path.exists(CA_FILE),
+                       reason="picoquic certs not found"),
+]
 
 
 class _Sink(QuicConnectionProtocol):
@@ -53,15 +57,14 @@ def _block_until(cond, limit=10.0) -> None:
         time.sleep(0.001)
 
 
-@pytest.mark.asyncio
-@pytest.mark.skipif(not os.path.exists(CA_FILE), reason="picoquic certs not found")
-async def test_teardown_keeps_pace_with_busy_loop(monkeypatch):
-    # Room for every turn's events in one callback; the time budget has
-    # its own test below.
-    monkeypatch.setattr(qc, "RX_DRAIN_BUDGET_S", 10.0, raising=False)
-    port = next_port()
-    sinks: list[_Sink] = []
+async def _one_reader_turn() -> None:
+    # The next turn's poll sees the wake; its reader runs once, after
+    # this task's step.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
+
+async def _pair(port, sinks):
     def make_sink(*args, **kwargs):
         sinks.append(_Sink(*args, **kwargs))
         return sinks[-1]
@@ -70,85 +73,119 @@ async def test_teardown_keeps_pace_with_busy_loop(monkeypatch):
     scfg.load_cert_chain(CERT_FILE, KEY_FILE)
     server = await serve("127.0.0.1", port, configuration=scfg,
                          create_protocol=make_sink)
-    try:
+    ccfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
+                             server_name=SNI, cafile=CA_FILE)
+    return server, ccfg
+
+
+def _peer_thread(port, role, ready, stop):
+    """The peer on its own loop and transport, so the sender's transport
+    carries only its own streams' teardown."""
+    async def main():
+        if role == "server":
+            scfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+            scfg.load_cert_chain(CERT_FILE, KEY_FILE)
+            server = await serve("127.0.0.1", port, configuration=scfg,
+                                 create_protocol=_Sink)
+            ready.set()
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+            server.close()
+            return
+        ready.wait(5)
         ccfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
                                  server_name=SNI, cafile=CA_FILE)
+        async with connect("127.0.0.1", port, configuration=ccfg,
+                           create_protocol=_Sink):
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+
+    asyncio.run(main())
+
+
+async def _flood_teardown(quic) -> None:
+    burst, rounds = 400, 8
+    t = quic._transport
+    worst = 0
+    for _ in range(rounds):
+        before = _backlog(t)
+        for _ in range(burst):
+            sid = quic.get_next_available_stream_id(is_unidirectional=True)
+            quic.send_stream_data(sid, b"x" * 32, end_stream=True)
+        _block_until(lambda: _backlog(t) >= before + burst)
+        await _one_reader_turn()
+        worst = max(worst, len(quic._stream_ctxs))
+    # Retired streams are released in the turn their teardown lands.
+    assert worst <= burst // 4, (worst, _backlog(t))
+    async with asyncio.timeout(10):
+        while quic._stream_ctxs or _backlog(t):
+            await asyncio.sleep(0.01)
+    assert not quic._sc_owned
+
+
+@pytest.mark.parametrize("sender", ["server", "client"])
+async def test_teardown_keeps_pace_with_busy_loop(sender):
+    """The sender's only RX events are its streams' STREAM_DESTROYs: the
+    server through its engine, the client through its own connection."""
+    port = next_port()
+    ready, stop = threading.Event(), threading.Event()
+    peer = "client" if sender == "server" else "server"
+    thread = threading.Thread(target=_peer_thread,
+                              args=(port, peer, ready, stop), daemon=True)
+    thread.start()
+    try:
+        if sender == "client":
+            assert ready.wait(5), "server thread did not start"
+            ccfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
+                                     server_name=SNI, cafile=CA_FILE)
+            async with connect("127.0.0.1", port, configuration=ccfg) as client:
+                await _flood_teardown(client._quic)
+            return
+        conns: list[QuicConnectionProtocol] = []
+
+        def make(*args, **kwargs):
+            conns.append(QuicConnectionProtocol(*args, **kwargs))
+            return conns[-1]
+
+        scfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+        scfg.load_cert_chain(CERT_FILE, KEY_FILE)
+        server = await serve("127.0.0.1", port, configuration=scfg,
+                             create_protocol=make)
+        try:
+            ready.set()
+            async with asyncio.timeout(10):
+                while not conns or not conns[0]._quic._connected:
+                    await asyncio.sleep(0.01)
+            await _flood_teardown(conns[0]._quic)
+        finally:
+            server.close()
+    finally:
+        stop.set()
+        thread.join(5)
+
+
+async def test_burst_of_work_spreads_over_wakes():
+    """FINs carry work: one wake routes at most WORK of them."""
+    burst = 600
+    port = next_port()
+    sinks: list[_Sink] = []
+    server, ccfg = await _pair(port, sinks)
+    try:
         async with connect("127.0.0.1", port, configuration=ccfg) as client:
             async with asyncio.timeout(10):
                 while not sinks:
                     await asyncio.sleep(0.01)
             sink = sinks[0]
-            sq = sink._quic
-            st = sq._transport
+            st = sink._quic._transport
             cq = client._quic
-            sent = lag = backlog = 0
-            for _ in range(ROUNDS):
-                before = _backlog(st)
-                for _ in range(BURST):
-                    sid = cq.get_next_available_stream_id(is_unidirectional=True)
-                    cq.send_stream_data(sid, b"x" * 32, end_stream=True)
-                sent += BURST
-                # Each stream lands as a FIN and a STREAM_DESTROY.
-                _block_until(lambda: _backlog(st) >= before + 2 * BURST)
-                # The next loop turn's poll sees the wake; its reader
-                # callback runs once, after this task's step.
-                await asyncio.sleep(0)
-                await asyncio.sleep(0)
-                lag = max(lag, sent - sink.fins)
-                backlog = max(backlog, _backlog(st))
-            # FINs and teardown are handled in the turn they arrive.
-            assert lag <= BURST // 4, (lag, backlog)
-            assert backlog <= BURST, (lag, backlog)
+            for _ in range(burst):
+                sid = cq.get_next_available_stream_id(is_unidirectional=True)
+                cq.send_stream_data(sid, b"x" * 32, end_stream=True)
+            _block_until(lambda: _backlog(st) >= 2 * burst)
+            await _one_reader_turn()
+            assert 0 < sink.fins <= WORK, sink.fins
             async with asyncio.timeout(10):
-                while sink.fins < sent or _backlog(st) or sq._stream_ctxs:
+                while sink.fins < burst:
                     await asyncio.sleep(0.01)
-            assert not sq._sc_owned
     finally:
         server.close()
-
-
-class _FullRing:
-    """A transport whose RX ring never empties."""
-
-    def __init__(self, per_batch: int = 256):
-        self.batches = 0
-        self.per_batch = per_batch
-
-    def drain_rx(self):
-        self.batches += 1
-        return [(0,)] * self.per_batch
-
-    def release_batch(self):
-        pass
-
-    def rx_backlog(self):
-        return 1
-
-
-def test_drain_stops_at_batch_cap():
-    t = _FullRing()
-    qc.drain_and_route(t, lambda ev: None)
-    assert t.batches == qc.RX_DRAIN_MAX_BATCHES
-
-
-def test_drain_stops_at_time_budget(monkeypatch):
-    clock = [0.0]
-    monkeypatch.setattr(qc, "_monotonic", lambda: clock[0])
-    t = _FullRing()
-
-    def route(ev):
-        # Each batch costs 40% of the budget.
-        clock[0] += qc.RX_DRAIN_BUDGET_S * 0.4 / t.per_batch
-
-    qc.drain_and_route(t, route)
-    assert t.batches == 3
-
-
-def test_drain_stops_when_ring_empties():
-    class _Two(_FullRing):
-        def rx_backlog(self):
-            return 0 if self.batches >= 2 else 1
-
-    t = _Two()
-    qc.drain_and_route(t, lambda ev: None)
-    assert t.batches == 2
