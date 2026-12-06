@@ -1756,6 +1756,13 @@ cdef class TransportContext:
         """Number of events pending in the RX ring."""
         return spsc_ring_count(self._ctx.rx_event_ring)
 
+    def rx_backlog(self):
+        """RX events not yet drained, ring and overflow; 0 once stopped."""
+        if self._ctx is NULL or not self._started:
+            return 0
+        return (spsc_ring_count(self._ctx.rx_event_ring)
+                + self._ctx.rx_overflow.depth)
+
     @property
     def rx_clears(self):
         """clear_rx calls so far: advances once per drain."""

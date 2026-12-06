@@ -1223,10 +1223,8 @@ class WebTransportSession:
             # Picoquic worker drained bytes from this stream's sc->tx
             # and the edge-trigger CAS won. Wake any blocked writer.
             event = self._stream_tx_drain_events.get(sid)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[sid] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_WT_SESSION_READY:
             if self._session_ready and not self._session_ready.done():
                 self._session_ready.set_result(None)

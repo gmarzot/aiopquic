@@ -44,6 +44,9 @@ class _Transport:
     def release_batch(self):
         pass
 
+    def rx_backlog(self):
+        return len(self._batch)
+
     def close(self):
         os.close(self.eventfd)
         os.close(self._wake_w)

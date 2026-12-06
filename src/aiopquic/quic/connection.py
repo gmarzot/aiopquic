@@ -9,6 +9,7 @@ import logging
 import os
 from collections import deque
 from enum import IntEnum
+from time import monotonic as _monotonic
 
 logger = logging.getLogger(__name__)
 
@@ -24,13 +25,24 @@ def route_batch(events, route) -> None:
             logger.exception("event type %s dropped by its handler", ev[0])
 
 
+# One RX wake drains batches until the ring is empty, this many batches
+# (256 events each), or this much time, whichever comes first: a loop that
+# runs few callbacks a second must still keep up with stream teardown.
+RX_DRAIN_MAX_BATCHES = 16
+RX_DRAIN_BUDGET_S = 0.050
+
+
 def drain_and_route(transport, route) -> None:
-    """Drain one batch and route it. The stream contexts the batch names
-    stay alive until every event of it has been routed."""
-    try:
-        route_batch(transport.drain_rx(), route)
-    finally:
-        transport.release_batch()
+    """Drain and route batches in ring order. The stream contexts a batch
+    names stay alive until every event of it has been routed."""
+    deadline = _monotonic() + RX_DRAIN_BUDGET_S
+    for _ in range(RX_DRAIN_MAX_BATCHES):
+        try:
+            route_batch(transport.drain_rx(), route)
+        finally:
+            transport.release_batch()
+        if not transport.rx_backlog() or _monotonic() >= deadline:
+            return
 
 from .configuration import QuicConfiguration
 from .events import (
@@ -180,6 +192,10 @@ class QuicConnection:
         # picoquic's context, so a stream can get a second one the map
         # above never names.
         self._sc_owned: set[int] = set()
+        # Streams _tx_backlog() sums: written and not yet FINed, and FINed
+        # with bytes still queued (pruned once empty).
+        self._tx_open: dict[int, int] = {}
+        self._tx_fin: dict[int, int] = {}
         # Set once _destroy_stream_ctxs ran: an sc named by a later event
         # is no longer ours to adopt.
         self._stream_ctxs_dropped = False
@@ -198,10 +214,8 @@ class QuicConnection:
         self._datagrams_acked: int = 0
         self._datagrams_lost: int = 0
         # Per-stream "sc->tx drained" events for event-driven TX
-        # backpressure. Set by _handle_raw_event when the picoquic
-        # worker fires SPSC_EVT_STREAM_TX_DRAINED for a stream;
-        # awaited by aiomoqt's stream_write_drain on BufferError.
-        # Lazy-created on first reference from either side.
+        # backpressure, created by get_tx_data_drain_event() and set on
+        # SPSC_EVT_STREAM_TX_DRAINED; a drain nobody waits on creates none.
         self._stream_tx_drain_events: dict[int, asyncio.Event] = {}
         # Set once the worker has answered connect() (ALMOST_READY);
         # _create_failed when it could not create the cnx.
@@ -511,10 +525,8 @@ class QuicConnection:
             # Picoquic worker drained sc->tx after Python had armed
             # tx_drain_pending. Wake the blocked writer.
             event = self._stream_tx_drain_events.get(stream_id)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[stream_id] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_DATAGRAM_TX_DRAINED:
             # Worker popped a record from a ring that had a blocked
             # writer (edge-triggered via db->drain_pending).
@@ -544,6 +556,8 @@ class QuicConnection:
                 ev.set()
             self._stream_ctxs.pop(stream_id, None)
             self._stream_tx_drain_events.pop(stream_id, None)
+            self._tx_open.pop(stream_id, None)
+            self._tx_fin.pop(stream_id, None)
 
     def get_tx_data_drain_event(self, stream_id: int) -> asyncio.Event:
         """Return the asyncio.Event signalling that the picoquic
@@ -596,7 +610,14 @@ class QuicConnection:
         t = self._transport
         if t is None:
             return 0
-        return sum(t.tx_data_ring_used(sc) for sc in list(self._stream_ctxs.values()))
+        total = sum(t.tx_data_ring_used(sc) for sc in self._tx_open.values())
+        for sid, sc in list(self._tx_fin.items()):
+            used = t.tx_data_ring_used(sc)
+            if used:
+                total += used
+            else:
+                del self._tx_fin[sid]
+        return total
 
     def tx_sent_bytes(self, stream_id: int) -> int:
         """Cumulative bytes of this stream picoquic has taken from its TX
@@ -793,10 +814,8 @@ class QuicConnection:
             # dropped the wake and producers parked in stream_write_drain
             # forever.
             event = self._stream_tx_drain_events.get(stream_id)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[stream_id] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_DATAGRAM_TX_DRAINED:
             # Worker popped a record from a ring that had a blocked
             # writer (edge-triggered via db->drain_pending).
@@ -819,6 +838,8 @@ class QuicConnection:
                 ev.set()
             self._stream_ctxs.pop(stream_id, None)
             self._stream_tx_drain_events.pop(stream_id, None)
+            self._tx_open.pop(stream_id, None)
+            self._tx_fin.pop(stream_id, None)
 
     def _get_or_create_stream_ctx(self, stream_id: int) -> int:
         """Lazy-allocate the per-stream wrapper. Both TX and RX paths
@@ -848,6 +869,8 @@ class QuicConnection:
         queued events and live StreamChunks hold their own. Idempotent."""
         self._stream_ctxs_dropped = True
         self._stream_ctxs.clear()
+        self._tx_open.clear()
+        self._tx_fin.clear()
         for sc in self._sc_owned:
             stream_ctx_mark_gone(sc)
             stream_ctx_destroy(sc)
@@ -906,6 +929,11 @@ class QuicConnection:
             raise MemoryError(
                 f"send_stream_data alloc failed (stream={stream_id})"
             )
+        if end_stream:
+            self._tx_open.pop(stream_id, None)
+            self._tx_fin[stream_id] = sc
+        else:
+            self._tx_open[stream_id] = sc
 
     async def send_stream_data_drained(self, stream_id: int, data: bytes,
                                          end_stream: bool = False,
@@ -983,7 +1011,9 @@ class QuicConnection:
             # stream (~600/s at full churn) services the drain and
             # any co-located consumer.
             await asyncio.sleep(0)
-        sc_event = self.get_tx_data_drain_event(stream_id)
+        # Created only on a full stream ring: STREAM_TX_DRAINED is routed
+        # on the loop, so none can arrive between BufferError and creation.
+        sc_event = self._stream_tx_drain_events.get(stream_id)
         ring_event = self._transport.tx_event_ring_drain_event
         while True:
             # Close-time guard: _EVT_CLOSE / _EVT_APP_CLOSE handlers
@@ -1003,7 +1033,8 @@ class QuicConnection:
             # STREAM_DESTROY retired the stream while we waited and took
             # its Event with it; a retry would allocate a fresh sc for a
             # stream picoquic no longer has.
-            if self._stream_tx_drain_events.get(stream_id) is not sc_event:
+            if (sc_event is not None
+                    and self._stream_tx_drain_events.get(stream_id) is not sc_event):
                 return
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
@@ -1021,7 +1052,8 @@ class QuicConnection:
             # Cython arming and us catching the exception), the set
             # will land AFTER our clear and be captured on the wait.
             # Clearing AFTER the BufferError loses that wakeup.
-            sc_event.clear()
+            if sc_event is not None:
+                sc_event.clear()
             ring_event.clear()
             try:
                 self.send_stream_data(stream_id, data, end_stream=end_stream,
@@ -1035,6 +1067,8 @@ class QuicConnection:
                 # - sc->tx full → per-stream sc->tx_drain_pending
                 # - TX event ring full → connection-global tx_event_ring_drain_pending
                 # Events were cleared BEFORE the call so no lost wakeup.
+                if sc_event is None:
+                    sc_event = self.get_tx_data_drain_event(stream_id)
                 sc_wait = asyncio.create_task(sc_event.wait())
                 ring_wait = asyncio.create_task(ring_event.wait())
                 try:
@@ -1177,11 +1211,15 @@ class QuicConnection:
         if size > cap:
             return FANOUT_TOO_LARGE
         sid = self.get_next_available_stream_id(is_unidirectional=True)
-        return (self._cnx_ptr, sid, self._get_or_create_stream_ctx(sid), cap)
+        sc = self._get_or_create_stream_ctx(sid)
+        if sc:
+            self._tx_open[sid] = sc
+        return (self._cnx_ptr, sid, sc, cap)
 
     def _fanout_open_undo(self, stream_id: int) -> None:
         """Take back a _fanout_open_dest() stream that took no bytes."""
         sc = self._stream_ctxs.pop(stream_id, None)
+        self._tx_open.pop(stream_id, None)
         if sc:
             self._sc_owned.discard(sc)
             stream_ctx_destroy(sc)
