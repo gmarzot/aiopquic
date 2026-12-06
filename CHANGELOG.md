@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Provisional: `TransportContext.fanout_open(conns, data, end_stream, priority=, chain=, order=, on_created=)` opens a new uni stream on each `QuicConnection` or `WebTransportSession` of one transport and writes the same bytes, priority and chain to each in one call: all or nothing per connection, `(i, FANOUT_*)` refusals, a rotated start, and one TX event for the raw QUIC streams. New counters `fanout_open_calls`, `fanout_open_writes`, `fanout_open_refusals`.
 - picoquic 27cd40d9: BBR detects cwin-limited sending correctly (picoquic #2407), amplification limits apply per address tuple (#2366), qlog follows the current qlog drafts (#2388), and c4 seeded with a window retreats to a quarter of the seed on a congestion signal while resuming (#2414, #2416, replacing the carried c4 patches).
 - Fix: `TransportContext.stop()` closes the wake fd (an eventfd; a pipe on macOS), so a stopped context no longer holds it while referenced; `eventfd` is -1 afterwards and `start()` raises. aiopquic removes the loop's reader before any stop it makes, and a `serve()` handle dropped without `close()` is released once its event loop closes.
 - Fix: qlog (`qlog_dir` or `AIOPQUIC_QLOG_DIR`) records every packet of a connection; it stopped after the first 100 sent.
