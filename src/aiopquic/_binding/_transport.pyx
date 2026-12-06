@@ -797,6 +797,26 @@ cdef extern from "c/cc_floor.h":
     int aiopquic_cc_floor_ride(int ack_engaged, uint64_t since, uint64_t now,
                                uint64_t pto, uint64_t span,
                                uint64_t recover_until)
+    uint64_t aiopquic_cc_floor_growth_limit(uint64_t base, uint64_t budget)
+    int aiopquic_cc_floor_growth(uint64_t base, uint64_t limit, uint64_t pp,
+                                 uint64_t prev, uint64_t sent,
+                                 uint64_t delivered)
+    double aiopquic_cc_floor_overhead(uint64_t sent, uint64_t lost,
+                                      uint64_t app, double prev)
+    int aiopquic_cc_floor_bin_limited(uint64_t bytes, uint64_t cwnd_bytes,
+                                      uint64_t media, uint64_t estimate,
+                                      uint64_t pacing_min)
+    int aiopquic_cc_floor_cap_evidence(uint64_t sent, uint64_t delivered,
+                                       uint64_t floor_sent, uint64_t rtt_max,
+                                       uint64_t base)
+    int aiopquic_cc_floor_cap_agree(uint64_t cand, uint64_t cand_time,
+                                    uint64_t rate, uint64_t now)
+    double aiopquic_cc_floor_clamp(double pacing, double floor, uint64_t cap)
+    int aiopquic_cc_floor_raise_min_rtt(uint64_t* min_rtt, uint64_t* stamp,
+                                        uint64_t rtt, uint64_t now)
+    uint64_t aiopquic_cc_floor_bin_len(int est_needed, int overhead_valid,
+                                       uint64_t srtt)
+    int aiopquic_cc_floor_test_reset_rereads_options(const char* options)
     uint64_t AIOPQUIC_CC_FLOOR_SPAN_UNSET
 
 
@@ -2363,7 +2383,10 @@ cdef class TransportContext:
         cubic: the state and W_max in packets. bbr1-floor and bbr-floor:
         cc_state holds the inner bbr1 or bbr state (bits 0-7), floor
         engaged (bit 8), released on RTT growth (bit 9) or on loss (bit
-        10), and the media-rate estimate (bits 32-63); cc_param holds the
+        10), riding an outage (bit 11), a capacity cap known (bit 12),
+        bbr1's min RTT reachable (bit 13), delay-step re-baselines (bits
+        16-23) and bbr1 min RTT raises (bits 24-31), and the wire media
+        rate (bits 32-63); cc_param holds the
         inner algorithm's bandwidth (bits 0-31) and the floor rate (bits
         32-63). Rates in bytes per second, saturating at 2**32 - 1.
 
@@ -5375,6 +5398,63 @@ def _cc_floor_ride(ack_engaged, since, now, pto, span, recover_until=0):
     only)."""
     return bool(aiopquic_cc_floor_ride(1 if ack_engaged else 0, since, now,
                                        pto, span, recover_until))
+
+
+def _cc_floor_growth(base, pp, prev, sent, delivered, budget=0):
+    """The queue guard's verdict on a closed RTT window: 0 none, 1 pending,
+    2 delay step, 3 queue growth; RTTs in microseconds (test only)."""
+    return aiopquic_cc_floor_growth(
+        base, aiopquic_cc_floor_growth_limit(base, budget), pp, prev, sent,
+        delivered)
+
+
+def _cc_floor_overhead(sent, lost, app, prev=1.0):
+    """Wire bytes per app byte over a bin (test only)."""
+    return aiopquic_cc_floor_overhead(sent, lost, app, prev)
+
+
+def _cc_floor_bin_limited(nbytes, cwnd_bytes, media, estimate, pacing_min):
+    """Whether a bin was sender-limited and must not count (test only)."""
+    return bool(aiopquic_cc_floor_bin_limited(nbytes, cwnd_bytes, media,
+                                              estimate, pacing_min))
+
+
+def _cc_floor_cap_evidence(sent, delivered, floor_sent, rtt_max, base):
+    """Whether a delivery-rate window shows a capacity cap (test only)."""
+    return bool(aiopquic_cc_floor_cap_evidence(sent, delivered, floor_sent,
+                                               rtt_max, base))
+
+
+def _cc_floor_cap_agree(cand, cand_time, rate, now):
+    """Whether cap evidence confirms the candidate (test only)."""
+    return bool(aiopquic_cc_floor_cap_agree(cand, cand_time, rate, now))
+
+
+def _cc_floor_clamp(pacing, floor, cap):
+    """Pacing held at or under max(floor, cap), bytes/s (test only)."""
+    return aiopquic_cc_floor_clamp(pacing, floor, cap)
+
+
+def _cc_floor_raise_min_rtt(min_rtt, stamp, rtt, now):
+    """(changed, min_rtt, stamp) after raising a min RTT to rtt (test
+    only)."""
+    cdef uint64_t m = min_rtt
+    cdef uint64_t st = stamp
+    changed = aiopquic_cc_floor_raise_min_rtt(&m, &st, rtt, now)
+    return bool(changed), m, st
+
+
+def _cc_floor_bin_len(est_needed, overhead_valid, srtt):
+    """The media bin length in microseconds (test only)."""
+    return aiopquic_cc_floor_bin_len(1 if est_needed else 0,
+                                     1 if overhead_valid else 0, srtt)
+
+
+def _cc_floor_reset_inner_state(options):
+    """bbr1-floor's inner bbr1 state after init with options, a reset
+    notify and one ack on a 100 ms path; -1 on setup failure (test only)."""
+    cdef bytes b = options.encode()
+    return aiopquic_cc_floor_test_reset_rereads_options(b)
 
 
 def _cc_floor_queue_guard(held, base, wmin, budget=0):
