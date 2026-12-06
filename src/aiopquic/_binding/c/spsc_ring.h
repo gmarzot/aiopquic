@@ -225,7 +225,8 @@ typedef enum {
     SPSC_EVT_TX_WT_SET_CC_ALGORITHM = 159,
 
     /* MARK_ACTIVE for each stream of an aiopquic_mark_batch_t in
-     * entry.stream_ctx (one fanout() call); the worker frees it. */
+     * entry.stream_ctx (one fanout() or fanout_open() call); the worker
+     * frees it. */
     SPSC_EVT_TX_MARK_ACTIVE_BATCH = 160,
 
     /* WebTransport (H3) — picoquic thread → asyncio thread. The

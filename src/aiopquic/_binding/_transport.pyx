@@ -22,7 +22,8 @@ import sys
 cimport cython
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
-from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t, int64_t, uintptr_t
+from libc.stdint cimport (uint8_t, uint16_t, uint32_t, uint64_t, int32_t, int64_t,
+                          uintptr_t)
 from libc.stdlib cimport free, malloc, realloc
 from libc.string cimport memcpy, memset, strcmp
 
@@ -1302,6 +1303,9 @@ cdef extern from "c/callback.h":
     ctypedef struct aiopquic_mark_batch_t:
         uint32_t n
         uint32_t cap
+        int32_t priority
+        uint32_t has_chain
+        aiopquic_stream_chain_arg_t chain
     aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap)
     void aiopquic_mark_batch_add(aiopquic_mark_batch_t* b, void* cnx,
                                  aiopquic_stream_ctx_t* sc,
@@ -1596,6 +1600,10 @@ cdef class TransportContext:
     cdef uint64_t _fanout_calls
     cdef uint64_t _fanout_writes
     cdef uint64_t _fanout_refusals
+    cdef uint64_t _fanout_open_calls
+    cdef uint64_t _fanout_open_writes
+    cdef uint64_t _fanout_open_refusals
+    cdef uint64_t _fanout_open_rot
     cdef uint64_t _fanout_dgram_calls
     cdef uint64_t _fanout_dgram_writes
     cdef uint64_t _fanout_dgram_refusals
@@ -1653,6 +1661,8 @@ cdef class TransportContext:
         self._send_busy_stream_ring = 0
         self._send_alloc_fail = 0
         self._fanout_calls = self._fanout_writes = self._fanout_refusals = 0
+        self._fanout_open_calls = self._fanout_open_writes = 0
+        self._fanout_open_refusals = self._fanout_open_rot = 0
         self._fanout_dgram_calls = self._fanout_dgram_writes = 0
         self._fanout_dgram_refusals = 0
         self._tx_event_ring_drain_event = None
@@ -3345,6 +3355,180 @@ cdef class TransportContext:
                 picoquic_wake_up_network_thread(self._thread_ctx)
         return refused
 
+    def fanout_open(self, conns, bytes data, bint end_stream=False, *,
+                    priority=None, chain=None, order=None, on_created=None):
+        """Open a new unidirectional stream on each QuicConnection or
+        WebTransportSession in conns and write data to it, with FIN when
+        end_stream. priority, and chain with order, apply ahead of the
+        bytes as in send_stream_data(). Provisional.
+
+        Each connection takes all of data or none of it. The first one
+        visited rotates per call. Raw QUIC streams are written here and
+        activated by one TX event; each WebTransport session then submits
+        a create.
+
+        on_created(i, stream_id), i the position in conns, runs for each
+        stream opened: raw QUIC before this returns, WebTransport when the
+        create's reply arrives (stream_id 0 if the session refused it).
+
+        Returns None when every connection took the write, else a list of
+        (i, code) for those that did not, code one of
+        FANOUT_EVENT_RING_FULL (TX event ring full, or the session would
+        have to wait), FANOUT_TOO_LARGE, FANOUT_GONE (closed or not open)
+        or FANOUT_NO_MEMORY. A refused connection has no stream opened.
+
+        Raises ValueError for a connection of another TransportContext,
+        an object that is neither kind, or order without chain;
+        OverflowError for a priority outside 0-255.
+        """
+        cdef list items = list(conns)
+        cdef Py_ssize_t n = len(items)
+        cdef Py_ssize_t i, k, start
+        cdef int prio = -1
+        cdef bint has_chain = False
+        cdef aiopquic_stream_chain_arg_t chain_arg
+        cdef const uint8_t* data_ptr = NULL
+        cdef uint32_t data_len = 0
+        cdef uint32_t ev_free = 0
+        cdef aiopquic_mark_batch_t* batch = NULL
+        cdef aiopquic_stream_ctx_t* sc
+        cdef uint64_t sid
+        cdef uint64_t written = 0
+        cdef int rc, code
+        cdef bint room = True
+        cdef bint room_checked = False
+        cdef bint marked = False
+        cdef list refused = None
+        cdef list created = None
+        cdef list wt = None
+
+        if priority is not None:
+            if not 0 <= priority <= 255:
+                raise OverflowError(f"stream priority out of range: {priority}")
+            prio = priority
+        if chain is not None:
+            chain_arg.chain_id = chain
+            chain_arg.chain_order = 0 if order is None else order
+            has_chain = True
+        elif order is not None:
+            raise ValueError("order without chain")
+        for c in items:
+            if getattr(c, "_fanout_dest", None) is None:
+                raise ValueError("not a QuicConnection or WebTransportSession")
+            if c.transport is not self:
+                raise ValueError("connection of another TransportContext")
+        self._fanout_open_calls += 1
+        if self._fanout_owed:
+            marked = self._fanout_repost()
+        if n == 0:
+            return None
+        if data is not None:
+            data_ptr = <const uint8_t*>data
+            data_len = <uint32_t>len(data)
+        start = <Py_ssize_t>(self._fanout_open_rot % <uint64_t>n)
+        self._fanout_open_rot = start + 1
+
+        for k in range(n):
+            i = start + k
+            if i >= n:
+                i -= n
+            c = items[i]
+            opener = getattr(c, "_fanout_open_dest", None)
+            if opener is None:
+                if wt is None:
+                    wt = []
+                wt.append(i)
+                continue
+            if not room_checked:
+                room_checked = True
+                # One event for the call: WT creates follow the batch.
+                room = self._fanout_event_room(&ev_free)
+                if room:
+                    batch = aiopquic_mark_batch_new(<uint32_t>n)
+                    if batch is not NULL:
+                        batch.priority = prio
+                        batch.has_chain = has_chain
+                        if has_chain:
+                            batch.chain = chain_arg
+            if not room:
+                code = _FO_EVENT_RING_FULL
+            elif batch is NULL:
+                code = _FO_NO_MEMORY
+            else:
+                dest = opener(data_len)
+                if dest.__class__ is int:
+                    code = dest
+                else:
+                    sid = dest[1]
+                    sc = <aiopquic_stream_ctx_t*><uintptr_t>dest[2]
+                    rc = aiopquic_stream_ctx_send_data(
+                        sc, data_ptr, data_len, <uint32_t>dest[3], end_stream)
+                    if rc > 0:
+                        code = 0
+                        if aiopquic_stream_ctx_tx_arm(sc):
+                            aiopquic_mark_batch_add(
+                                batch, <void*><uintptr_t>dest[0], sc, sid, 0)
+                        else:
+                            self._ctx.cnt_tx_mark_active_skipped += 1
+                        if created is None:
+                            created = []
+                        created.append((i, sid))
+                        written += 1
+                    else:
+                        code = (_FO_TOO_LARGE if rc == -2 else
+                                _FO_RING_FULL if rc == 0 else _FO_NO_MEMORY)
+                        c._fanout_open_undo(sid)
+            if code:
+                if refused is None:
+                    refused = []
+                refused.append((i, code))
+
+        if batch is not NULL:
+            if batch.n == 0:
+                aiopquic_mark_batch_free(batch)
+            elif self._fanout_push_batch(batch) == 0:
+                marked = True
+            else:
+                # The streams stay armed, so no other writer posts a mark.
+                self._fanout_owed.append(<uintptr_t>batch)
+                aiopquic_arm_tx_event_ring_drain_pending(self._ctx)
+        if written and data_len:
+            aiopquic_tx_data_bytes_pushed_add(written * data_len)
+        if marked and self._thread_ctx is not NULL:
+            if aiopquic_tx_wake_needed(self._ctx):
+                picoquic_wake_up_network_thread(self._thread_ctx)
+
+        if wt is not None:
+            for i in wt:
+                c = items[i]
+                if c.session_closed or not c.session_ready:
+                    code = _FO_GONE
+                elif data_len > c.stream_ring_cap:
+                    code = _FO_TOO_LARGE
+                elif c.create_stream_nowait(
+                        False, initial=data if data is not None else b"",
+                        end_stream=end_stream, priority=priority, chain=chain,
+                        order=order,
+                        on_created=(None if on_created is None else
+                                    lambda s, i=i: on_created(i, s))):
+                    code = 0
+                    written += 1
+                else:
+                    code = _FO_EVENT_RING_FULL
+                if code:
+                    if refused is None:
+                        refused = []
+                    refused.append((i, code))
+
+        self._fanout_open_writes += written
+        if refused is not None:
+            self._fanout_open_refusals += len(refused)
+            refused.sort()
+        if created is not None and on_created is not None:
+            for i, sid in created:
+                on_created(i, sid)
+        return refused
+
     def fanout_datagram(self, DestSet dests not None, bytes data):
         """Queue one datagram to every connection or WT session in dests.
 
@@ -3884,6 +4068,21 @@ cdef class TransportContext:
     def fanout_refusals(self):
         """Destinations fanout() refused."""
         return self._fanout_refusals
+
+    @property
+    def fanout_open_calls(self):
+        """fanout_open() calls."""
+        return self._fanout_open_calls
+
+    @property
+    def fanout_open_writes(self):
+        """Streams fanout_open() opened and wrote to."""
+        return self._fanout_open_writes
+
+    @property
+    def fanout_open_refusals(self):
+        """Connections fanout_open() refused."""
+        return self._fanout_open_refusals
 
     @property
     def fanout_datagram_calls(self):

@@ -1132,10 +1132,15 @@ typedef struct {
     uint32_t               reserved;
 } aiopquic_mark_t;
 
-/* Payload of SPSC_EVT_TX_MARK_ACTIVE_BATCH. */
+/* Payload of SPSC_EVT_TX_MARK_ACTIVE_BATCH. fanout_open() sets priority
+ * (-1: none) and the chain (has_chain), applied to each raw QUIC stream
+ * ahead of its mark; fanout() leaves them unset. */
 typedef struct {
     uint32_t        n;
     uint32_t        cap;
+    int32_t         priority;
+    uint32_t        has_chain;
+    aiopquic_stream_chain_arg_t chain;
     aiopquic_mark_t marks[];
 } aiopquic_mark_batch_t;
 
@@ -1145,6 +1150,8 @@ static inline aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap) {
     if (b != NULL) {
         b->n = 0;
         b->cap = cap;
+        b->priority = -1;
+        b->has_chain = 0;
     }
     return b;
 }
@@ -2659,6 +2666,14 @@ static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic
                     ? aiopquic_wt_sc_of_stream(cnx, m->stream_id) : NULL);
             ctx->worker_mark_active_processed++;
         } else {
+            if (b->priority >= 0) {
+                aiopquic_apply_stream_priority(ctx, cnx, m->stream_id,
+                                               (uint8_t)b->priority);
+            }
+            if (b->has_chain) {
+                aiopquic_apply_stream_chain(ctx, cnx, m->stream_id, m->sc, 0,
+                                            &b->chain);
+            }
             aiopquic_mark_stream_active(ctx, cnx, m->stream_id, m->sc, m->sc);
             ctx->worker_mark_active_processed++;
         }

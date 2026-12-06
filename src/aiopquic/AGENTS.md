@@ -126,6 +126,12 @@ TransportContext (shard) a connection or session runs on: key per-shard sets by 
 This API (`aiopquic.fanout`, `DestSet.add/add_datagram/remove`, `fanout()`, `fanout_datagram()`, the
 `FANOUT_*` codes and the semantics above) is stable for 0.8.x: one TransportContext per `DestSet`,
 used from the asyncio thread only. A None return means admitted, not delivered.
+`fanout_open(conns, data, end_stream, priority=, chain=, order=, on_created=)` is provisional, outside that
+promise: it opens a new uni stream on each connection or session of a list (one transport) and writes the
+same bytes, priority and chain to each, all or nothing per connection; the return is None or `[(i, code)]`,
+`i` the position in the list, and a refused connection has no stream. `on_created(i, stream_id)` reports
+each stream: raw QUIC before the call returns, WebTransport when the create's reply arrives (0: refused).
+Its streams can then join a `DestSet` for the writes after the first.
 
 ## Layout
 

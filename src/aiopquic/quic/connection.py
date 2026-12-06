@@ -40,7 +40,7 @@ from .events import (
 )
 from aiopquic._binding._transport import (
     TransportContext,
-    FANOUT_QUIC_DATAGRAM, FANOUT_QUIC_STREAM,
+    FANOUT_GONE, FANOUT_QUIC_DATAGRAM, FANOUT_QUIC_STREAM, FANOUT_TOO_LARGE,
     dgram_ring_mark_closed, stream_ctx_mark_gone,
     tx_data_bytes_queued,
     stream_buf_create, stream_buf_destroy,
@@ -1165,6 +1165,28 @@ class QuicConnection:
                 getattr(self._configuration, 'stream_ring_cap',
                         _STREAM_RING_CAP),
                 None)
+
+    def _fanout_open_dest(self, size: int):
+        """A new local uni stream for TransportContext.fanout_open():
+        (cnx_ptr, stream_id, sc, ring_cap), or FANOUT_GONE when closed,
+        FANOUT_TOO_LARGE when size is over the stream ring."""
+        if self._closed or self._cnx_ptr == 0:
+            return FANOUT_GONE
+        cap = getattr(self._configuration, 'stream_ring_cap',
+                      _STREAM_RING_CAP)
+        if size > cap:
+            return FANOUT_TOO_LARGE
+        sid = self.get_next_available_stream_id(is_unidirectional=True)
+        return (self._cnx_ptr, sid, self._get_or_create_stream_ctx(sid), cap)
+
+    def _fanout_open_undo(self, stream_id: int) -> None:
+        """Take back a _fanout_open_dest() stream that took no bytes."""
+        sc = self._stream_ctxs.pop(stream_id, None)
+        if sc:
+            self._sc_owned.discard(sc)
+            stream_ctx_destroy(sc)
+        if self._next_uni_id == stream_id + 4:
+            self._next_uni_id = stream_id
 
     def _fanout_datagram_dest(self):
         """This connection as a DestSet.add_datagram() entry. None when not
