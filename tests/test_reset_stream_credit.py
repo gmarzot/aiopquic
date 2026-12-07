@@ -105,8 +105,7 @@ class Pair:
 
     def open(self, *, uni=True, fin=False):
         sid = self.quic.get_next_available_stream_id(is_unidirectional=uni)
-        # Priority 0: a lost packet of a deleted stream cannot hold it back.
-        self.quic.send_stream_data(sid, PART, end_stream=fin, priority=0)
+        self.quic.send_stream_data(sid, PART, end_stream=fin)
         return sid
 
     async def sent(self, sids, size):
