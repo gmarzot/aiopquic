@@ -57,8 +57,9 @@ class Link(asyncio.DatagramProtocol):
         self.server = ("127.0.0.1", server_port)
         self.client = None
         self.to_server = self.to_client = True
-        # The client's datagrams passed on, and dropped.
-        self.forwarded = self.dropped = 0
+        self.one = False         # close to_server behind the next datagram
+        # The client's datagrams passed on and dropped, the server's passed.
+        self.forwarded = self.dropped = self.returned = 0
 
     def connection_made(self, transport):
         self.transport = transport
@@ -66,12 +67,15 @@ class Link(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         if addr[1] == self.server[1]:
             if self.to_client and self.client is not None:
+                self.returned += 1
                 self.transport.sendto(data, self.client)
             return
         self.client = addr
         if self.to_server:
             self.forwarded += 1
             self.transport.sendto(data, self.server)
+            if self.one:
+                self.one = self.to_server = False
         else:
             self.dropped += 1
 
@@ -254,11 +258,13 @@ async def test_bidi_credit_waits_for_our_side(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path):
+@pytest.mark.parametrize("uni", [True, False], ids=["uni", "bidi"])
+async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path, uni):
     async with _pair(tmp_path) as p:
+        link = p.link
         assert await _until(p.quic.reset_stream_at_negotiated)
-        p.link.to_server = False
-        sids = [p.open() for _ in range(LIMIT)]
+        link.to_server = False
+        sids = [p.open(uni=uni) for _ in range(LIMIT)]
         # In frames of their own, the last parts are not sent again.
         for n in (1, 2):
             assert await p.sent(sids, n * len(PART))
@@ -266,25 +272,38 @@ async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path):
                 p.quic.send_stream_data(s, PART)
         assert await p.sent(sids, 3 * len(PART))
         await p.quiet()
-        p.link.to_server = True
+        link.to_server, link.one = True, not uni
         for s in sids:
             p.quic.reset_stream(s, CODE, reliable_size=len(PART))
+        if not uni:
+            # Our side ends between the reset and its reliable part.
+            assert await _until(lambda: not link.one)
+            passed = link.returned
+            for s in sids:
+                p.server._quic.send_stream_data(s, b"", end_stream=True)
+            assert await _until(lambda: link.returned > passed)
+            await p.quiet()
+            link.to_server = True
         assert await _until(lambda: all(s in p.server.resets for s in sids))
-        sid = p.open(fin=True)
+        sid = p.open(uni=uni, fin=True)
         assert await _until(lambda: sid in p.server.fins)
     reset, read, early = set(), set(), 0
     for name, fr in _all_frames(tmp_path):
+        kind, stream = fr["frame_type"], fr.get("stream_id")
         if name == "quic:packet_received":
-            if fr["frame_type"] == "reset_stream_at":
-                reset.add(fr["stream_id"])
-            elif fr["frame_type"] == "stream" and fr["stream_id"] in sids:
-                read.add(fr["stream_id"])
-            early = max(early, len(reset - read))
-        elif fr["frame_type"] == "max_streams":
+            if kind == "reset_stream_at":
+                reset.add(stream)
+            elif kind == "stream" and stream in sids:
+                read.add(stream)
+            if uni:
+                early = max(early, len(reset - read))
+        elif kind == "stream" and stream in reset - read:
+            early += 1
+        elif kind == "max_streams":
             assert int(fr["maximum"]) <= _earned(len(reset & read))
             break
-    assert early, "no reset came ahead of its reliable part"
-    assert _advertised(tmp_path, True) == _earned(LIMIT + 1)
+    assert early > LIMIT // 2, "the resets did not come first"
+    assert _advertised(tmp_path, uni) == _earned(LIMIT + uni)
 
 
 @pytest.mark.asyncio
