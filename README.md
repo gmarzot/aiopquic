@@ -28,7 +28,7 @@
 - QUIC and WebTransport datagrams, TX + RX
 - Stream and datagram priority on one scale: `set_stream_priority`, `set_datagram_priority`
 - Congestion control by name: `bbr` (v3, default), `bbr1`, `cubic`, `dcubic`, `newreno`, `fast`,
-  `prague`, `c4`, and the prototypes `bbr1-floor` and `bbr-floor` (bbr1 or bbr with a media-rate
+  `prague`, `c4`, and the prototypes `bbr1-floor`, `bbr-floor` and `c4-floor` (with a media-rate
   floor); per connection at runtime with `set_congestion_control_algorithm`
 - Address validation with Retry (`serve(..., retry=True)`), QUIC v2 by compatible version
   negotiation (`supported_versions`), session resumption and 0-RTT (`session_ticket_file`)

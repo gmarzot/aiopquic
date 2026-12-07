@@ -1,5 +1,5 @@
-"""bbr1-floor and bbr-floor: bbr1 or bbr with a floor above the media rate,
-capped below the bottleneck, released on RTT growth or an outage longer
+"""bbr1-floor, bbr-floor and c4-floor: bbr1, bbr or c4 with a floor above
+the media rate, capped below the bottleneck, released on RTT growth or an outage longer
 than the outage span. Rates in path_quality() are bytes per second."""
 import asyncio
 import os
@@ -24,7 +24,7 @@ CERTS_DIR = os.path.join(
 CERT_FILE = os.path.join(CERTS_DIR, "cert.pem")
 KEY_FILE = os.path.join(CERTS_DIR, "key.pem")
 ALPN = "hq-interop"
-ALGOS = ["bbr1-floor", "bbr-floor"]
+ALGOS = ["bbr1-floor", "bbr-floor", "c4-floor"]
 
 MEDIA_BPS = 4_000_000
 TICK = 0.01
@@ -341,8 +341,10 @@ async def _send_media(quic, seconds, on_tick=None):
 @pytest.mark.parametrize("algo,opts", [
     ("bbr1-floor", None),
     ("bbr-floor", None),
+    ("c4-floor", None),
     ("bbr1-floor", "K1.5R8000000"),
     ("bbr-floor", "K1.5R8000000"),
+    ("c4-floor", "K1.5R8000000"),
 ])
 async def test_loopback_transfer_reports_inner_state(algo, opts):
     server, relay, port, ccfg, sinks = await _session(algo, opts)

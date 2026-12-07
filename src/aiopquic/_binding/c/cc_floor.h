@@ -1,7 +1,7 @@
 /*
- * cc_floor.h — "bbr1-floor" and "bbr-floor": picoquic's bbr1 or bbr (v3)
- * with a media-rate floor, and the process-wide congestion-control table
- * that registers them.
+ * cc_floor.h — "bbr1-floor", "bbr-floor" and "c4-floor": picoquic's bbr1,
+ * bbr (v3) or c4 with a media-rate floor, and the process-wide
+ * congestion-control table that registers them.
  *
  * Every callback delegates to the inner algorithm on its own state. After
  * each notify, while the floor is engaged, pacing is raised to at least the
@@ -67,8 +67,10 @@
 
 #define AIOPQUIC_CC_BBR1_FLOOR_ID "bbr1-floor"
 #define AIOPQUIC_CC_BBR_FLOOR_ID "bbr-floor"
+#define AIOPQUIC_CC_C4_FLOOR_ID "c4-floor"
 #define AIOPQUIC_CC_ALGO_NUMBER_BBR1_FLOOR 64
 #define AIOPQUIC_CC_ALGO_NUMBER_BBR_FLOOR 65
+#define AIOPQUIC_CC_ALGO_NUMBER_C4_FLOOR 66
 #define AIOPQUIC_CC_FLOOR_K_MAX 16.0
 #define AIOPQUIC_CC_FLOOR_R_MAX 1000000000000ull  /* bits/s */
 #define AIOPQUIC_CC_FLOOR_MARGIN 0.05
@@ -104,6 +106,7 @@ typedef struct {
 typedef struct {
     picoquic_congestion_algorithm_t const* inner;
     void* inner_state;
+    char inner_options[256];        /* the inner algorithm keeps a pointer */
     double k;                       /* 0 = headroom from loss */
     uint64_t pinned_rate;           /* bytes/s; 0 = estimate */
     uint64_t budget_us;             /* latency budget; 0 = none */
@@ -606,9 +609,8 @@ static void aiopquic_cc_floor_init(picoquic_path_t* path_x, char const* option_s
     if (f == NULL) {
         return;
     }
-    char inner_options[256];
-    aiopquic_cc_floor_inner_options(option_string, inner_options, sizeof(inner_options));
-    inner->alg_init(path_x, inner_options, current_time);
+    aiopquic_cc_floor_inner_options(option_string, f->inner_options, sizeof(f->inner_options));
+    inner->alg_init(path_x, f->inner_options, current_time);
     if (path_x->congestion_alg_state == NULL) {
         free(f);
         return;
@@ -635,6 +637,11 @@ static void aiopquic_cc_bbr1_floor_init(picoquic_path_t* path_x, char const* opt
 static void aiopquic_cc_bbr_floor_init(picoquic_path_t* path_x, char const* option_string,
                                        uint64_t current_time) {
     aiopquic_cc_floor_init(path_x, option_string, current_time, picoquic_bbr_algorithm);
+}
+
+static void aiopquic_cc_c4_floor_init(picoquic_path_t* path_x, char const* option_string,
+                                      uint64_t current_time) {
+    aiopquic_cc_floor_init(path_x, option_string, current_time, c4_algorithm);
 }
 
 static void aiopquic_cc_floor_notify(picoquic_cnx_t* cnx, picoquic_path_t* path_x,
@@ -732,10 +739,18 @@ static picoquic_congestion_algorithm_t aiopquic_cc_bbr_floor_algorithm_struct = 
     aiopquic_cc_floor_observe
 };
 
-/* picoquic keeps a pointer to this table: it must outlive every context. */
-static picoquic_congestion_algorithm_t const* aiopquic_cc_algorithms[10];
+static picoquic_congestion_algorithm_t aiopquic_cc_c4_floor_algorithm_struct = {
+    AIOPQUIC_CC_C4_FLOOR_ID, AIOPQUIC_CC_ALGO_NUMBER_C4_FLOOR, PICOQUIC_ECN_ECT_1,
+    aiopquic_cc_c4_floor_init,
+    aiopquic_cc_floor_notify,
+    aiopquic_cc_floor_delete,
+    aiopquic_cc_floor_observe
+};
 
-/* picoquic's eight algorithms plus bbr1-floor and bbr-floor. Call once per
+/* picoquic keeps a pointer to this table: it must outlive every context. */
+static picoquic_congestion_algorithm_t const* aiopquic_cc_algorithms[11];
+
+/* picoquic's eight algorithms plus the three floor ones. Call once per
  * process, before any network thread starts: those threads read the table. */
 static void aiopquic_register_cc_algorithms(void) {
     size_t n = 0;
@@ -749,6 +764,7 @@ static void aiopquic_register_cc_algorithms(void) {
     aiopquic_cc_algorithms[n++] = c4_algorithm;
     aiopquic_cc_algorithms[n++] = &aiopquic_cc_bbr1_floor_algorithm_struct;
     aiopquic_cc_algorithms[n++] = &aiopquic_cc_bbr_floor_algorithm_struct;
+    aiopquic_cc_algorithms[n++] = &aiopquic_cc_c4_floor_algorithm_struct;
     picoquic_register_congestion_control_algorithms(aiopquic_cc_algorithms, n);
 }
 
