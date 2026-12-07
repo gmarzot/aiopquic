@@ -29,6 +29,21 @@ def _config(**kw):
     return QuicConfiguration(**kw)
 
 
+class DelayLink(credit.Link):
+    """Keeps the client's datagrams in `held` while that is a list."""
+    held = None
+
+    def datagram_received(self, data, addr):
+        if self.held is not None and addr[1] != self.server[1]:
+            self.held.append(data)
+        else:
+            super().datagram_received(data, addr)
+
+    def deliver(self, held):
+        for data in held:
+            self.transport.sendto(data, self.server)
+
+
 class Stream:
     """What the server must have counted of one stream."""
 
@@ -119,17 +134,21 @@ async def test_lost_bytes_return_to_the_window(tmp_path, pair, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_late_data_is_not_counted_again(tmp_path, pair):
-    """On bidirectional streams the lost first part comes after the reset,
+async def test_late_data_is_not_counted_again(tmp_path, pair, monkeypatch):
+    """On bidirectional streams the delayed first part comes after the reset,
     and releases the part queued behind it."""
+    monkeypatch.setattr(credit, "Link", DelayLink)
     async with pair(tmp_path) as p:
         link = p.link
         for _ in range(10):
             await p.round_trip()
-            link.to_server = False
+            # Without acks the client cannot tell the loss and repair it.
+            link.to_client = False
+            link.held = held = []
             sids = [p.open(uni=False) for _ in range(BATCH)]
             assert await p.sent(sids, len(PART))
-            link.to_client, link.to_server = False, True
+            assert await _until(lambda: held)
+            link.held = None
             before = link.forwarded
             for s in sids:
                 p.quic.send_stream_data(s, PART)
@@ -139,6 +158,8 @@ async def test_late_data_is_not_counted_again(tmp_path, pair):
                 p.quic.reset_stream(s, CODE)
             link.to_client = True
             assert await _until(lambda: all(s in p.server.resets for s in sids))
+            link.deliver(held)
+            await p.round_trip()
             await _end_our_side(p, sids)
         for _ in range(WINDOW // len(PART)):
             await p.round_trip()
@@ -148,7 +169,7 @@ async def test_late_data_is_not_counted_again(tmp_path, pair):
             reset.add(fr["stream_id"])
         elif fr["frame_type"] == "stream" and fr["stream_id"] in reset:
             late.add(fr["stream_id"])
-    assert late, "no data came after its reset"
+    assert len(late) > BATCH, "too little data came after its reset"
 
 
 @pytest.mark.asyncio
