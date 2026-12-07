@@ -136,7 +136,7 @@ async def test_lost_bytes_return_to_the_window(tmp_path, pair, monkeypatch,
 @pytest.mark.asyncio
 async def test_late_data_is_not_counted_again(tmp_path, pair, monkeypatch):
     """On bidirectional streams the delayed first part comes after the reset,
-    and releases the part queued behind it."""
+    and releases the part queued behind it. The last part never comes."""
     monkeypatch.setattr(credit, "Link", DelayLink)
     async with pair(tmp_path) as p:
         link = p.link
@@ -154,9 +154,13 @@ async def test_late_data_is_not_counted_again(tmp_path, pair, monkeypatch):
                 p.quic.send_stream_data(s, PART)
             assert await p.sent(sids, 2 * len(PART))
             assert await _until(lambda: link.forwarded > before)
+            link.to_server = False
+            for s in sids:
+                p.quic.send_stream_data(s, PART)
+            assert await p.sent(sids, 3 * len(PART))
             for s in sids:
                 p.quic.reset_stream(s, CODE)
-            link.to_client = True
+            link.to_client = link.to_server = True
             assert await _until(lambda: all(s in p.server.resets for s in sids))
             link.deliver(held)
             await p.round_trip()
