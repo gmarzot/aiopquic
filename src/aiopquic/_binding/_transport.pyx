@@ -801,7 +801,7 @@ cdef extern from "c/cc_floor.h":
 
 
 _CC_NAMES = ("newreno", "reno", "cubic", "dcubic", "fast", "bbr", "bbr1",
-             "prague", "c4", "bbr1-floor", "bbr-floor")
+             "prague", "c4", "bbr1-floor", "bbr-floor", "c4-floor")
 
 
 def check_congestion_control_algorithm(name):
@@ -2360,8 +2360,8 @@ cdef class TransportContext:
         ProbeRTT), then the ack phase (bits 8-15) and the filled-pipe,
         recovery, PTO-recovery, packet-conservation and idle-restart
         flags (bits 16-20); the model bandwidth in bytes per second.
-        cubic: the state and W_max in packets. bbr1-floor and bbr-floor:
-        cc_state holds the inner bbr1 or bbr state (bits 0-7), floor
+        cubic: the state and W_max in packets. bbr1-floor, bbr-floor and
+        c4-floor: cc_state holds the inner state (bits 0-7), floor
         engaged (bit 8), released on RTT growth (bit 9) or on loss (bit
         10), and the media-rate estimate (bits 32-63); cc_param holds the
         inner algorithm's bandwidth (bits 0-31) and the floor rate (bits

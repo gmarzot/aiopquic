@@ -75,7 +75,7 @@ CA: `QuicConfiguration.cafile` or `connect_webtransport(ca_file=)`. Accept anyth
 
 **Congestion control.** Default `"bbr"` (v3); `None` is picoquic's `newreno`. Names, matched exactly:
 `newreno` (alias `reno`), `cubic`, `dcubic`, `fast`, `bbr` (v3), `bbr1`, `prague`, `c4`, and
-`bbr1-floor` and `bbr-floor` (prototypes: bbr1 or bbr that keeps pacing above the measured
+`bbr1-floor`, `bbr-floor` and `c4-floor` (prototypes: the algorithm keeps pacing above the measured
 app-limited rate through loss, by the loss rate and below the bottleneck; options `K<ratio>` fixes
 the ratio, `R<bits/s>` pins the rate). An unknown name (`"BBR1"` among them) raises
 `ValueError` from `QuicConfiguration` and at transport start.
