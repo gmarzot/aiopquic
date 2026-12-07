@@ -58,8 +58,8 @@ class Link(asyncio.DatagramProtocol):
         self.client = None
         self.to_server = self.to_client = True
         self.one = False         # close to_server behind the next datagram
-        # The client's datagrams passed on and dropped, the server's passed.
-        self.forwarded = self.dropped = self.returned = 0
+        # The client's datagrams passed on, and dropped.
+        self.forwarded = self.dropped = 0
 
     def connection_made(self, transport):
         self.transport = transport
@@ -67,7 +67,6 @@ class Link(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         if addr[1] == self.server[1]:
             if self.to_client and self.client is not None:
-                self.returned += 1
                 self.transport.sendto(data, self.client)
             return
         self.client = addr
@@ -80,7 +79,7 @@ class Link(asyncio.DatagramProtocol):
             self.dropped += 1
 
 
-class Server(QuicConnectionProtocol):
+class Recorder(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.data, self.fins = {}, set()
@@ -101,7 +100,8 @@ class Pair:
     """A connected client and server with `link` between them."""
 
     def __init__(self, client, server, link):
-        self.quic, self.server, self.link = client._quic, server, link
+        self.client, self.server, self.link = client, server, link
+        self.quic = client._quic
 
     def open(self, *, uni=True, fin=False):
         sid = self.quic.get_next_available_stream_id(is_unidirectional=uni)
@@ -131,7 +131,7 @@ async def _pair(qlog_dir):
     servers = []
 
     def protocol(*args, **kwargs):
-        servers.append(Server(*args, **kwargs))
+        servers.append(Recorder(*args, **kwargs))
         return servers[-1]
 
     cfg = QuicConfiguration(
@@ -146,6 +146,7 @@ async def _pair(qlog_dir):
     try:
         async with connect(
                 "127.0.0.1", transport.get_extra_info("sockname")[1],
+                create_protocol=Recorder,
                 configuration=QuicConfiguration(
                     is_client=True, alpn_protocols=["hq-interop"],
                     server_name=SNI, cafile=CA_FILE,
@@ -257,10 +258,11 @@ async def test_bidi_credit_waits_for_our_side(tmp_path):
     assert _advertised(tmp_path, False) == _earned(LIMIT)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("uni", [True, False], ids=["uni", "bidi"])
-async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path, uni):
-    async with _pair(tmp_path) as p:
+async def _reliable_resets(qlog_dir, uni):
+    """LIMIT streams whose reliable resets arrive before their data. On
+    bidirectional streams our side ends in between; None if the one
+    datagram let through for that did not hold every reset."""
+    async with _pair(qlog_dir) as p:
         link = p.link
         assert await _until(p.quic.reset_stream_at_negotiated)
         link.to_server = False
@@ -276,19 +278,23 @@ async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path, uni):
         for s in sids:
             p.quic.reset_stream(s, CODE, reliable_size=len(PART))
         if not uni:
-            # Our side ends between the reset and its reliable part.
             assert await _until(lambda: not link.one)
-            passed = link.returned
             for s in sids:
                 p.server._quic.send_stream_data(s, b"", end_stream=True)
-            assert await _until(lambda: link.returned > passed)
-            await p.quiet()
+            if not await _until(lambda: p.client.fins >= set(sids), 1.0):
+                return None
             link.to_server = True
         assert await _until(lambda: all(s in p.server.resets for s in sids))
         sid = p.open(uni=uni, fin=True)
         assert await _until(lambda: sid in p.server.fins)
+    return sids
+
+
+def _early_resets(qlog_dir, uni, sids):
+    """Streams whose reset (on bidirectional streams, our FIN too) came
+    before their data; the limit must not have counted them by then."""
     reset, read, early = set(), set(), 0
-    for name, fr in _all_frames(tmp_path):
+    for name, fr in _all_frames(qlog_dir):
         kind, stream = fr["frame_type"], fr.get("stream_id")
         if name == "quic:packet_received":
             if kind == "reset_stream_at":
@@ -302,8 +308,25 @@ async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path, uni):
         elif kind == "max_streams":
             assert int(fr["maximum"]) <= _earned(len(reset & read))
             break
-    assert early > LIMIT // 2, "the resets did not come first"
-    assert _advertised(tmp_path, uni) == _earned(LIMIT + uni)
+    return early
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uni", [True, False], ids=["uni", "bidi"])
+async def test_reliable_reset_credit_waits_for_the_reliable_part(tmp_path, uni):
+    early = 0
+    for attempt in range(10):
+        qlog_dir = tmp_path / str(attempt)
+        qlog_dir.mkdir()
+        sids = await _reliable_resets(qlog_dir, uni)
+        if sids is None:
+            continue
+        early = _early_resets(qlog_dir, uni, sids)
+        assert _advertised(qlog_dir, uni) == _earned(LIMIT + uni)
+        # A probe can carry the data ahead of the resets.
+        if early > LIMIT // 2:
+            break
+    assert early > LIMIT // 2, "the resets never came first"
 
 
 @pytest.mark.asyncio
