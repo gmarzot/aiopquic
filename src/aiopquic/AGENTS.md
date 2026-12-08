@@ -290,7 +290,8 @@ applies nor reverse-applies stops the build: drop or regenerate it.
   `"::"` keep the wildcards, `"0.0.0.0"` is the IPv4 wildcard only, an IP literal binds just that
   address, and a hostname at most one address per family. A server returns with its sockets bound;
   a bind failure, such as a port in use in either family, raises `OSError`.
-  Clients take IPv4 or IPv6 literals and prefer a name's IPv4 address.
+  Clients take IPv4 or IPv6 literals and prefer a name's IPv4 address; one that cannot bind its
+  local port raises `OSError`.
   `QuicConfiguration.pmtud="delayed"` keeps a mostly-receiving client from probing.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set

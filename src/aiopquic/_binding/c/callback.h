@@ -570,7 +570,7 @@ typedef struct {
     uint64_t        cnt_chain_promotes;
     uint64_t        cnt_chain_preempts;
     uint64_t        cnt_chain_drops;
-    /* Outcome of a server loop's start: start_done is set once, with
+    /* Outcome of a loop's start: start_done is set once per start, with
      * start_errno 0 when its sockets are bound. Guarded by start_lock. */
     pthread_mutex_t start_lock;
     pthread_cond_t  start_cond;
@@ -3178,36 +3178,38 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
 
 #include "client_loop.h"
 
-static void aiopquic_server_loop_exit(void* v_ctx) {
+static void aiopquic_loop_exit(void* v_ctx) {
     int err = errno;
     aiopquic_start_report((aiopquic_ctx_t*)v_ctx, err != 0 ? err : EIO);
 }
 
 /* picoquic's loop makes no callback when it cannot open its sockets, and
  * ends in pthread_exit: a cleanup handler reports the failure. */
-static void* aiopquic_server_loop(void* v_ctx) {
+static void* aiopquic_loop(void* v_ctx) {
     picoquic_network_thread_ctx_t* thread_ctx = (picoquic_network_thread_ctx_t*)v_ctx;
-    pthread_cleanup_push(aiopquic_server_loop_exit, thread_ctx->loop_callback_ctx);
+    pthread_cleanup_push(aiopquic_loop_exit, thread_ctx->loop_callback_ctx);
     errno = 0;
     (void)picoquic_packet_loop_v3(v_ctx);
     pthread_cleanup_pop(1);
     return NULL;
 }
 
-static int aiopquic_server_loop_thread_create(void** thread_id, picoquic_thread_fn thread_fn, void* arg) {
+static int aiopquic_loop_thread_create(void** thread_id, picoquic_thread_fn thread_fn, void* arg) {
     (void)thread_fn;
-    return picoquic_internal_thread_create(thread_id, aiopquic_server_loop, arg);
+    return picoquic_internal_thread_create(thread_id, aiopquic_loop, arg);
 }
 
-static picoquic_network_thread_ctx_t* aiopquic_start_server_loop(picoquic_quic_t* quic,
+/* Start picoquic's loop; again after a failed start, once its thread is deleted. */
+static picoquic_network_thread_ctx_t* aiopquic_start_loop(picoquic_quic_t* quic,
     picoquic_packet_loop_param_t* param, aiopquic_ctx_t* ctx, int* ret)
 {
-    return picoquic_start_custom_network_thread(quic, param, aiopquic_server_loop_thread_create,
+    ctx->start_done = 0;
+    return picoquic_start_custom_network_thread(quic, param, aiopquic_loop_thread_create,
         NULL, NULL, NULL, aiopquic_loop_cb, ctx, ret);
 }
 
-/* Wait until the server loop has bound its sockets (0) or failed (errno). */
-static int aiopquic_wait_server_loop(aiopquic_ctx_t* ctx) {
+/* Wait until the loop has bound its sockets (0) or failed (errno). */
+static int aiopquic_wait_loop(aiopquic_ctx_t* ctx) {
     int err;
     pthread_mutex_lock(&ctx->start_lock);
     while (!ctx->start_done) {

@@ -502,10 +502,10 @@ cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
         picoquic_quic_t* quic, picoquic_packet_loop_param_t* param,
         aiopquic_ctx_t* ctx, uint32_t nb_sockets, int* ret)
-    picoquic_network_thread_ctx_t* aiopquic_start_server_loop(
+    picoquic_network_thread_ctx_t* aiopquic_start_loop(
         picoquic_quic_t* quic, picoquic_packet_loop_param_t* param,
         aiopquic_ctx_t* ctx, int* ret)
-    int aiopquic_wait_server_loop(aiopquic_ctx_t* ctx) nogil
+    int aiopquic_wait_loop(aiopquic_ctx_t* ctx) nogil
 
 cdef extern from "c/stream_buf.h":
     ctypedef struct aiopquic_stream_buf_t:
@@ -1284,6 +1284,10 @@ def _bind_addresses(host, int ip_family):
     addrs = [(family, address, scope_id)
              for family, (address, scope_id) in found.items()]
     return (addrs[0][0] if len(addrs) == 1 else 0), addrs
+
+
+# Local ports to try before a start fails.
+_PORT_TRIES = 10
 
 
 def _bind_error(int err, address, int port):
@@ -4248,8 +4252,9 @@ cdef class TransportContext:
               reset_seed=None,
               ticket_key=None):
         """
-        Create the picoquic context and start the network thread. A server
-        returns once its sockets are bound.
+        Create the picoquic context and start the network thread. Returns
+        once its sockets are bound; a client with `client_sockets` above 1
+        opens them as it needs them.
 
         Args:
             port: Local UDP port (0 = ephemeral for clients).
@@ -4719,34 +4724,43 @@ cdef class TransportContext:
 
         # Start the network thread
         cdef int ret = 0
-        if not is_client:
-            self._thread_ctx = aiopquic_start_server_loop(
-                self._quic, &self._param, self._ctx, &ret)
-        elif client_sockets > 1 and port == 0 and host is None:
-            self._thread_ctx = aiopquic_start_client_loop(
-                self._quic, &self._param, self._ctx, client_sockets, &ret)
-        else:
-            self._thread_ctx = picoquic_start_network_thread(
-                self._quic, &self._param,
-                aiopquic_loop_cb, <void*>self._ctx,
-                &ret)
-
-        if self._thread_ctx is NULL or ret != 0:
-            self._shutdown()
-            raise RuntimeError(f"Failed to start network thread (ret={ret})")
-        if not is_client:
-            # The port can be taken between the checks above and this bind.
-            with nogil:
-                ret = aiopquic_wait_server_loop(self._ctx)
-            if ret != 0:
+        cdef int tries = 0
+        cdef bint many_sockets = (client_sockets > 1 and is_client
+                                  and port == 0 and host is None)
+        while True:
+            if many_sockets:
+                self._thread_ctx = aiopquic_start_client_loop(
+                    self._quic, &self._param, self._ctx, client_sockets, &ret)
+            else:
+                self._thread_ctx = aiopquic_start_loop(
+                    self._quic, &self._param, self._ctx, &ret)
+            if self._thread_ctx is NULL or ret != 0:
                 self._shutdown()
+                raise RuntimeError(f"Failed to start network thread (ret={ret})")
+            if many_sockets:
+                break
+            with nogil:
+                ret = aiopquic_wait_loop(self._ctx)
+            if ret == 0:
+                break
+            tries += 1
+            try:
                 if port:
                     _bind_preflight(bind_addrs or _wildcard_addrs(ip_family),
                                     port, is_port_shared)
-                # The checks pass: the exiting thread's errno is all there is.
-                raise _bind_error(
-                    ret, host or ("0.0.0.0" if ip_family == AF_INET else "::"),
-                    port)
+                if self._param.local_port != 0 or ret != _errno.EADDRINUSE:
+                    # The checks pass: the exiting thread's errno is all there is.
+                    raise _bind_error(
+                        ret, host or ("0.0.0.0" if ip_family == AF_INET else "::"),
+                        port)
+                # picoquic takes a free IPv4 port, then needs it on IPv6 too.
+                if tries == _PORT_TRIES:
+                    raise OSError(ret, f"no free local port in {tries} tries")
+            except BaseException:
+                self._shutdown()
+                raise
+            picoquic_delete_network_thread(self._thread_ctx)
+            self._thread_ctx = NULL
 
         # Mirror the thread_ctx into the C-level ctx so C-side helpers
         # (aiopquic_push_fc_credit etc.) can wake the worker without
