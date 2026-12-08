@@ -177,7 +177,7 @@ class QuicConfiguration:
     # send 0-RTT data written before its handshake completes.
     session_ticket_file: str | None = None
     # Socket family: socket.AF_INET or socket.AF_INET6 only; None binds both
-    # when IPv6 can bind the port, else IPv4.
+    # when the host has usable IPv6, else IPv4.
     ip_family: int | None = None
     # picoquic path MTU discovery policy: "basic" probes opportunistically,
     # "delayed" only once there is a lot to send, "blocked" never.
