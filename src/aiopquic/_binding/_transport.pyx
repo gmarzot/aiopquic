@@ -1286,9 +1286,9 @@ def _bind_addresses(host, int ip_family):
     return (addrs[0][0] if len(addrs) == 1 else 0), addrs
 
 
-def _listen_error(int err, address, int port):
+def _bind_error(int err, address, int port):
     where = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
-    return OSError(err, f"cannot listen on {where}: {os.strerror(err)}")
+    return OSError(err, f"cannot bind {where}: {os.strerror(err)}")
 
 
 def _bind_preflight(addrs, int port, bint shared=False):
@@ -1304,7 +1304,7 @@ def _bind_preflight(addrs, int port, bint shared=False):
         except OSError as exc:
             if exc.errno is None:
                 raise
-            raise _listen_error(exc.errno, address, port) from exc
+            raise _bind_error(exc.errno, address, port) from exc
 
 
 def _wildcard_addrs(int local_af):
@@ -4744,7 +4744,7 @@ cdef class TransportContext:
                     _bind_preflight(bind_addrs or _wildcard_addrs(ip_family),
                                     port, is_port_shared)
                 # The checks pass: the exiting thread's errno is all there is.
-                raise _listen_error(
+                raise _bind_error(
                     ret, host or ("0.0.0.0" if ip_family == AF_INET else "::"),
                     port)
 

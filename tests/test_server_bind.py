@@ -142,7 +142,7 @@ async def test_busy_port_raises(kind, host, held, named, caplog):
         with pytest.raises(OSError) as e:
             (await _serve(kind, host, port)).close()
     assert e.value.errno == errno.EADDRINUSE
-    assert f"{named}:{port}" in str(e.value)
+    assert f"cannot bind {named}:{port}: " in str(e.value)
     assert not caplog.records
 
 
@@ -193,7 +193,7 @@ async def test_port_taken_after_the_check_raises(kind, held, named, monkeypatch)
         with pytest.raises(OSError) as e:
             (await _serve(kind, "::", port)).close()
     assert e.value.errno == errno.EADDRINUSE
-    assert f"{named}:{port}" in str(e.value)
+    assert f"cannot bind {named}:{port}: " in str(e.value)
     assert _threads() == threads
 
 
@@ -201,7 +201,7 @@ async def test_thread_failure_the_checks_cannot_explain_raises(monkeypatch):
     monkeypatch.setattr(_transport, "_bind_preflight", lambda *a: None)
     port = next_port()
     with _hold("127.0.0.1", port):
-        with pytest.raises(OSError, match=f":{port}") as e:
+        with pytest.raises(OSError, match=f"cannot bind .*:{port}: ") as e:
             (await _serve("quic", "::", port)).close()
     assert e.value.errno
 
