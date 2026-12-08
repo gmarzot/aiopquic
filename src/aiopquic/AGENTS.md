@@ -42,11 +42,12 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
   negotiation), `session_ticket_file` (resumption; with `connect(wait_connected=False)` writes
   before the handshake go out as 0-RTT). `serve_webtransport(web_folder=)` serves files over HTTP/3.
 - `serve`, `serve_dispatch` and `serve_webtransport(..., workers=N)` (Linux, fixed port) run N
-  picoquic contexts on one port with SO_REUSEPORT; the kernel spreads connections by 4-tuple and
-  each stays on its worker. Workers share the reset seed and ticket key, so tickets, NEW_TOKEN
-  and Retry tokens verify on any worker. A client whose 4-tuple changes (NAT rebinding,
-  migration) may land on another worker and is closed by its stateless reset. `.transports`
-  lists the workers.
+  picoquic contexts on one port with SO_REUSEPORT; the kernel spreads new connections by 4-tuple
+  and each stays on its worker, also when the client's address changes (NAT rebinding,
+  migration): a socket filter delivers by connection ID. If the kernel refuses the filter, a
+  warning says so, and a client that moves may land on another worker and be closed by its
+  stateless reset. Workers share the reset seed and ticket key, so tickets, NEW_TOKEN and Retry
+  tokens verify on any worker. `.transports` lists the workers.
 - `serve_dispatch(...)` serves both on one UDP port by ALPN (`h3` is added to `alpn_protocols`).
   WebTransport subprotocols: `wt_available_protocols=` / `wt_supported_protocols=`. The server
   picks the client's first offer on its allowlist; an offer with no match is refused with HTTP 400.

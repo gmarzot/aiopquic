@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased, after v0.8.0
+
+- `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
+
 ## v0.8.0 (unreleased)
 
 - Fix: bytes of a stream the peer reset that never arrived return their connection flow control credit (MAX_DATA); each kept it, until the peer could send no more. `bytes_received` includes them.

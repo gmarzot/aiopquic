@@ -19,7 +19,7 @@ from aiopquic.quic.connection import (
 )
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio._rxwatch import clear_reader, set_reader
-from aiopquic.asyncio._workers import shared_port_args, worker_count
+from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.asyncio.webtransport import (
     serve_webtransport, _EVT_WT_SESSION_READY,
 )
@@ -110,11 +110,11 @@ async def serve_dispatch(host: str, port: int, *,
                 conn, stream_handler=stream_handler))
 
     workers = worker_count(workers, port)
-    shared = shared_port_args(workers)
+    shared = SharedPort(workers, host, port, cfg.ip_family)
     loop = asyncio.get_event_loop()
     parts = []
     try:
-        for _ in range(workers):
+        for i in range(workers):
             engine = QuicEngine(configuration=cfg,
                                 create_protocol=create_protocol)
             engine._start_transport(
@@ -128,10 +128,11 @@ async def serve_dispatch(host: str, port: int, *,
                                         if wt_supported_protocols else None),
                 max_datagram_frame_size=(cfg.max_datagram_frame_size
                                          or 64 * 1024),
-                **shared,
+                **shared.start_args(i),
             )
             transport = engine._transport
             parts.append((engine, None, transport, None))
+            await shared.bound(transport)
             wt_server = await serve_webtransport(
                 host, port, wt_path,
                 handler=wt_handler,
@@ -143,6 +144,7 @@ async def serve_dispatch(host: str, port: int, *,
             )
             router = _DualRouter(loop, transport, engine, wt_server._dispatcher)
             parts[-1] = (engine, wt_server, transport, router)
+        shared.steer()
     except BaseException:
         for engine, wt_server, transport, router in parts:
             if router is not None:

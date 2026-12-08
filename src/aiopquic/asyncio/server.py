@@ -14,7 +14,7 @@ from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import QuicEngine
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio._rxwatch import clear_reader, set_reader
-from aiopquic.asyncio._workers import shared_port_args, worker_count
+from aiopquic.asyncio._workers import SharedPort, worker_count
 
 
 class QuicServer:
@@ -72,17 +72,20 @@ async def serve(
                 conn, stream_handler=stream_handler))
 
     workers = worker_count(workers, port)
-    shared = shared_port_args(workers)
+    shared = SharedPort(workers, host, port, configuration.ip_family)
     engines = []
     try:
-        for _ in range(workers):
+        for i in range(workers):
             engine = QuicEngine(
                 configuration=configuration,
                 create_protocol=create_protocol,
                 stream_handler=stream_handler,
             )
-            engine._start_transport(port=port, retry=retry, host=host, **shared)
+            engine._start_transport(port=port, retry=retry, host=host,
+                                    **shared.start_args(i))
             engines.append(engine)
+            await shared.bound(engine._transport)
+        shared.steer()
     except BaseException:
         for engine in engines:
             engine.close()
