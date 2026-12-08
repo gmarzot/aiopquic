@@ -502,6 +502,10 @@ cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
         picoquic_quic_t* quic, picoquic_packet_loop_param_t* param,
         aiopquic_ctx_t* ctx, uint32_t nb_sockets, int* ret)
+    picoquic_network_thread_ctx_t* aiopquic_start_server_loop(
+        picoquic_quic_t* quic, picoquic_packet_loop_param_t* param,
+        aiopquic_ctx_t* ctx, int* ret)
+    int aiopquic_wait_server_loop(aiopquic_ctx_t* ctx) nogil
 
 cdef extern from "c/stream_buf.h":
     ctypedef struct aiopquic_stream_buf_t:
@@ -1242,9 +1246,7 @@ def _ipv6_bind_error(int port=0, bint shared=False):
     if not _socket.has_ipv6:
         return OSError(_errno.EAFNOSUPPORT, "IPv6 not available")
     try:
-        with _shared_port_socket(_socket.AF_INET6, shared) as s:
-            s.setsockopt(_socket.IPPROTO_IPV6, _socket.IPV6_V6ONLY, 1)
-            s.bind(("::", port))
+        _bind_preflight(_wildcard_addrs(AF_INET6), port, shared)
         return None
     except OSError as exc:
         return exc
@@ -1284,15 +1286,54 @@ def _bind_addresses(host, int ip_family):
     return (addrs[0][0] if len(addrs) == 1 else 0), addrs
 
 
+def _listen_error(int err, address, int port):
+    where = f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+    return OSError(err, f"cannot listen on {where}: {os.strerror(err)}")
+
+
 def _bind_preflight(addrs, int port, bint shared=False):
     """Raise the OSError picoquic's own bind would hit in its thread."""
     for family, address, scope_id in addrs:
-        with _shared_port_socket(family, shared) as s:
-            if family == _socket.AF_INET6:
-                s.setsockopt(_socket.IPPROTO_IPV6, _socket.IPV6_V6ONLY, 1)
-                s.bind((address, port, 0, scope_id))
-            else:
-                s.bind((address, port))
+        try:
+            with _shared_port_socket(family, shared) as s:
+                if family == _socket.AF_INET6:
+                    s.setsockopt(_socket.IPPROTO_IPV6, _socket.IPV6_V6ONLY, 1)
+                    s.bind((address, port, 0, scope_id))
+                else:
+                    s.bind((address, port))
+        except OSError as exc:
+            if exc.errno is None:
+                raise
+            raise _listen_error(exc.errno, address, port) from exc
+
+
+def _wildcard_addrs(int local_af):
+    """The wildcard addresses local_af opens, as _bind_preflight takes them."""
+    return [(family, address, 0)
+            for family, address in ((_socket.AF_INET, "0.0.0.0"),
+                                    (_socket.AF_INET6, "::"))
+            if local_af in (0, family)]
+
+
+def _wildcard_family(int ip_family, int port, bint shared, bint is_client):
+    """local_af for wildcard sockets; -1 becomes 0 (both) or AF_INET. A
+    server whose port is taken in a family it would use raises OSError."""
+    cdef bint check = port != 0 and not is_client
+    if ip_family < 0:
+        if check:
+            _bind_preflight(_wildcard_addrs(AF_INET), port, shared)
+        v6_error = _ipv6_bind_error(port, shared)
+        if v6_error is None:
+            return 0
+        if v6_error.errno == _errno.EADDRINUSE and not is_client:
+            raise v6_error
+        if v6_error.errno != _errno.EAFNOSUPPORT:
+            _log.warning("IPv6 bind on port %d failed (%s); using IPv4 only",
+                         port, v6_error)
+        return AF_INET
+    if check:
+        _bind_preflight(_wildcard_addrs(ip_family), port, shared)
+    return ip_family
 
 
 # ---------------------------------------------------------------------------
@@ -4207,7 +4248,8 @@ cdef class TransportContext:
               reset_seed=None,
               ticket_key=None):
         """
-        Create the picoquic context and start the network thread.
+        Create the picoquic context and start the network thread. A server
+        returns once its sockets are bound.
 
         Args:
             port: Local UDP port (0 = ephemeral for clients).
@@ -4246,12 +4288,13 @@ cdef class TransportContext:
                 "blocked"; None keeps picoquic's default (basic).
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
-                warning unless the host has no IPv6).
+                warning unless the host has no IPv6). A server whose port
+                is in use in either family raises OSError.
             host: Listener address. None, "" or "::" bind the wildcard of
                 the families ip_family selects; "0.0.0.0" the IPv4
                 wildcard; an IP literal (IPv6 may carry a scope) only that
                 address; a hostname at most one address per family. A
-                bind failure raises OSError.
+                bind failure raises OSError and stops the context.
             is_port_shared: Bind with SO_REUSEPORT so several contexts
                 (workers) share the port; the kernel spreads connections
                 across them by 4-tuple.
@@ -4610,22 +4653,19 @@ cdef class TransportContext:
 
         # Configure packet loop parameters (must persist — picoquic stores a pointer)
         self._param.local_port = <unsigned short>port
-        ip_family, bind_addrs = _bind_addresses(host, ip_family)
-        if bind_addrs:
-            if port:
+        try:
+            ip_family, bind_addrs = _bind_addresses(host, ip_family)
+            if not bind_addrs:
+                ip_family = _wildcard_family(ip_family, port, is_port_shared,
+                                             is_client)
+            elif port:
                 _bind_preflight(bind_addrs, port, is_port_shared)
             for i, (family, address, scope_id) in enumerate(bind_addrs):
                 _fill_sockaddr(address, port, &self._param.local_addr[i],
                                scope_id)
-        elif ip_family < 0:
-            v6_error = _ipv6_bind_error(port, is_port_shared)
-            if v6_error is None:
-                ip_family = 0
-            else:
-                ip_family = AF_INET
-                if v6_error.errno != _errno.EAFNOSUPPORT:
-                    _log.warning("IPv6 bind on port %d failed (%s); using IPv4 only",
-                                 port, v6_error)
+        except BaseException:
+            self._shutdown()
+            raise
         self._param.local_af = ip_family
         self._param.dest_if = 0
         if is_port_shared:
@@ -4679,7 +4719,10 @@ cdef class TransportContext:
 
         # Start the network thread
         cdef int ret = 0
-        if client_sockets > 1 and is_client and port == 0 and host is None:
+        if not is_client:
+            self._thread_ctx = aiopquic_start_server_loop(
+                self._quic, &self._param, self._ctx, &ret)
+        elif client_sockets > 1 and port == 0 and host is None:
             self._thread_ctx = aiopquic_start_client_loop(
                 self._quic, &self._param, self._ctx, client_sockets, &ret)
         else:
@@ -4689,9 +4732,21 @@ cdef class TransportContext:
                 &ret)
 
         if self._thread_ctx is NULL or ret != 0:
-            picoquic_free(self._quic)
-            self._quic = NULL
+            self._shutdown()
             raise RuntimeError(f"Failed to start network thread (ret={ret})")
+        if not is_client:
+            # The port can be taken between the checks above and this bind.
+            with nogil:
+                ret = aiopquic_wait_server_loop(self._ctx)
+            if ret != 0:
+                self._shutdown()
+                if port:
+                    _bind_preflight(bind_addrs or _wildcard_addrs(ip_family),
+                                    port, is_port_shared)
+                # The checks pass: the exiting thread's errno is all there is.
+                raise _listen_error(
+                    ret, host or ("0.0.0.0" if ip_family == AF_INET else "::"),
+                    port)
 
         # Mirror the thread_ctx into the C-level ctx so C-side helpers
         # (aiopquic_push_fc_credit etc.) can wake the worker without
