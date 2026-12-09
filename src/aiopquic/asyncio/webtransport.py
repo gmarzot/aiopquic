@@ -30,7 +30,7 @@ from typing import AsyncGenerator
 
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
-from aiopquic.asyncio._workers import shared_port_args, worker_count
+from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.quic.connection import drain_and_route
 from aiopquic._binding._transport import (
     TransportContext, WebTransportSessionState,
@@ -1843,17 +1843,19 @@ async def serve_webtransport(
                              "its transports")
         workers = worker_count(workers, port)
     if workers > 1:
-        shared = shared_port_args(workers)
+        shared = SharedPort(workers, host, port,
+                            configuration and configuration.ip_family)
         servers = []
         try:
-            for _ in range(workers):
+            for i in range(workers):
                 servers.append(await serve_webtransport(
                     host, port, path, handler=handler,
                     cert_file=cert_file, key_file=key_file,
                     session_factory=session_factory,
                     configuration=configuration,
                     wt_supported_protocols=wt_supported_protocols,
-                    web_folder=web_folder, _start_extra=shared))
+                    web_folder=web_folder, _start_extra=shared.start_args(i)))
+            shared.steer()
         except BaseException:
             for server in servers:
                 server.close()

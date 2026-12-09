@@ -313,6 +313,16 @@ cdef extern from "c/spsc_ring.h":
     uint32_t spsc_ring_refill_from_overflow(spsc_ring_t* ring,
                                             spsc_overflow_t* ovf)
 
+cdef extern from "c/cid_steer.h":
+    ctypedef struct aiopquic_cid_steer_t:
+        uint32_t key[3]
+        uint32_t workers
+        uint32_t worker
+    void aiopquic_cid_steer_cb(
+        picoquic_quic_t* quic, picoquic_connection_id_t cnx_id_local,
+        picoquic_connection_id_t cnx_id_remote, void* cb_ctx,
+        picoquic_connection_id_t* cnx_id_returned) noexcept nogil
+
 cdef extern from "c/callback.h":
     ctypedef struct aiopquic_connect_params_t:
         sockaddr_storage addr
@@ -1629,6 +1639,7 @@ cdef class TransportContext:
     cdef bytes _reset_seed
     cdef bytes _ticket_key
     cdef bytes _web_folder
+    cdef aiopquic_cid_steer_t _cid_steer
     cdef bytes _cc_options
     # Per-connection option strings, freed after picoquic in __dealloc__.
     cdef char** _cnx_cc_opts
@@ -4250,7 +4261,8 @@ cdef class TransportContext:
               bint packet_train_mode=False,
               bint is_port_shared=False,
               reset_seed=None,
-              ticket_key=None):
+              ticket_key=None,
+              cid_steer=None):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4301,13 +4313,16 @@ cdef class TransportContext:
                 address; a hostname at most one address per family. A
                 bind failure raises OSError and stops the context.
             is_port_shared: Bind with SO_REUSEPORT so several contexts
-                (workers) share the port; the kernel spreads connections
-                across them by 4-tuple.
+                (workers) share the port; the kernel spreads new
+                connections across them by 4-tuple.
             reset_seed: 16 bytes for stateless-reset tokens; workers
                 sharing a port share it. None draws one per context.
             ticket_key: Secret protecting TLS tickets, NEW_TOKEN and
                 Retry tokens; workers sharing a port share it. None draws
                 one per context.
+            cid_steer: (worker, workers, (k0, k1, k2)), k1 and k2 odd:
+                issue connection IDs whose keyed hash is `worker`, for the
+                filter that steers a shared port. None issues random IDs.
             rx_data_ring_cap: Per-stream RX byte ring, in bytes, and the
                 advertised stream window. 0: a 4 MiB ring and picoquic's
                 default window.
@@ -4462,6 +4477,19 @@ cdef class TransportContext:
             c_tkey = <const uint8_t*><const char*>self._ticket_key
             c_tkey_len = len(self._ticket_key)
 
+        cdef picoquic_connection_id_cb_fn cid_cb = NULL
+        if cid_steer is not None:
+            worker, worker_total, steer_key = cid_steer
+            if not 0 <= worker < worker_total:
+                raise ValueError("cid_steer worker out of range")
+            if not (steer_key[1] & 1 and steer_key[2] & 1):
+                raise ValueError("cid_steer k1 and k2 must be odd")
+            self._cid_steer.worker = worker
+            self._cid_steer.workers = worker_total
+            for i in range(3):
+                self._cid_steer.key[i] = steer_key[i]
+            cid_cb = <picoquic_connection_id_cb_fn>aiopquic_cid_steer_cb
+
         cdef const char* c_ticket = NULL
         if ticket_file is not None:
             self._ticket_file = (ticket_file.encode() if isinstance(ticket_file, str)
@@ -4476,7 +4504,7 @@ cdef class TransportContext:
             c_alpn,
             default_cb_fn,
             default_cb_ctx,
-            NULL, NULL,     # no cnx_id callback
+            cid_cb, <void*>&self._cid_steer,
             c_seed,         # NULL: picoquic draws one
             picoquic_current_time(),
             NULL,           # not simulated time
