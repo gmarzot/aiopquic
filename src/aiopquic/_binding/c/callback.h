@@ -19,6 +19,8 @@
 #include "stream_buf.h"
 #include "stream_ctx.h"
 #include "datagram_buf.h"
+#include <errno.h>
+#include <pthread.h>
 #include <picoquic.h>
 #include <picoquic_packet_loop.h>
 #include "picoquic_internal.h"
@@ -568,6 +570,12 @@ typedef struct {
     uint64_t        cnt_chain_promotes;
     uint64_t        cnt_chain_preempts;
     uint64_t        cnt_chain_drops;
+    /* Outcome of a loop's start: start_done is set once per start, with
+     * start_errno 0 when its sockets are bound. Guarded by start_lock. */
+    pthread_mutex_t start_lock;
+    pthread_cond_t  start_cond;
+    int             start_done;
+    int             start_errno;
 } aiopquic_ctx_t;
 
 static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx);
@@ -784,6 +792,8 @@ static inline aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
     ctx->eventfd = p[0];
     ctx->wake_write_fd = p[1];
 #endif
+    pthread_mutex_init(&ctx->start_lock, NULL);
+    pthread_cond_init(&ctx->start_cond, NULL);
 
     return ctx;
 }
@@ -802,6 +812,8 @@ static inline void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx) {
 static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     if (ctx) {
         aiopquic_ctx_close_wake(ctx);
+        pthread_cond_destroy(&ctx->start_cond);
+        pthread_mutex_destroy(&ctx->start_lock);
         spsc_overflow_destroy(&ctx->rx_overflow);
         spsc_ring_destroy(ctx->rx_event_ring);
         spsc_ring_destroy(ctx->tx_event_ring);
@@ -2683,6 +2695,17 @@ static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic
     ctx->worker_mark_batch_processed++;
 }
 
+/* The first report stands: a loop that was ready also reports its exit. */
+static void aiopquic_start_report(aiopquic_ctx_t* ctx, int err) {
+    pthread_mutex_lock(&ctx->start_lock);
+    if (!ctx->start_done) {
+        ctx->start_done = 1;
+        ctx->start_errno = err;
+        pthread_cond_signal(&ctx->start_cond);
+    }
+    pthread_mutex_unlock(&ctx->start_lock);
+}
+
 static int aiopquic_loop_cb(picoquic_quic_t* quic,
                              picoquic_packet_loop_cb_enum cb_mode,
                              void* callback_ctx,
@@ -2722,6 +2745,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 ready.event_type = SPSC_EVT_READY;
                 (void)aiopquic_rx_push(ctx, &ready, NULL, 0);
             }
+            aiopquic_start_report(ctx, 0);
             break;
 
         case picoquic_packet_loop_time_check: {
@@ -3153,6 +3177,48 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
 }
 
 #include "client_loop.h"
+
+static void aiopquic_loop_exit(void* v_ctx) {
+    int err = errno;
+    aiopquic_start_report((aiopquic_ctx_t*)v_ctx, err != 0 ? err : EIO);
+}
+
+/* picoquic's loop makes no callback when it cannot open its sockets, and
+ * ends in pthread_exit: a cleanup handler reports the failure. */
+static void* aiopquic_loop(void* v_ctx) {
+    picoquic_network_thread_ctx_t* thread_ctx = (picoquic_network_thread_ctx_t*)v_ctx;
+    pthread_cleanup_push(aiopquic_loop_exit, thread_ctx->loop_callback_ctx);
+    errno = 0;
+    (void)picoquic_packet_loop_v3(v_ctx);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+static int aiopquic_loop_thread_create(void** thread_id, picoquic_thread_fn thread_fn, void* arg) {
+    (void)thread_fn;
+    return picoquic_internal_thread_create(thread_id, aiopquic_loop, arg);
+}
+
+/* Start picoquic's loop; again after a failed start, once its thread is deleted. */
+static picoquic_network_thread_ctx_t* aiopquic_start_loop(picoquic_quic_t* quic,
+    picoquic_packet_loop_param_t* param, aiopquic_ctx_t* ctx, int* ret)
+{
+    ctx->start_done = 0;
+    return picoquic_start_custom_network_thread(quic, param, aiopquic_loop_thread_create,
+        NULL, NULL, NULL, aiopquic_loop_cb, ctx, ret);
+}
+
+/* Wait until the loop has bound its sockets (0) or failed (errno). */
+static int aiopquic_wait_loop(aiopquic_ctx_t* ctx) {
+    int err;
+    pthread_mutex_lock(&ctx->start_lock);
+    while (!ctx->start_done) {
+        pthread_cond_wait(&ctx->start_cond, &ctx->start_lock);
+    }
+    err = ctx->start_errno;
+    pthread_mutex_unlock(&ctx->start_lock);
+    return err;
+}
 
 #ifdef __cplusplus
 }

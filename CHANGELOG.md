@@ -6,6 +6,8 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: `connect()` no longer waits forever when the local port picked for it is in use on IPv6, and a server on all addresses no longer comes up without a worker for the same reason: another port is tried, and `OSError` raised if none is free. `connect()` from a `local_port` in use raises it too.
+- Fix: a server on a port that is already in use fails to start with `OSError`, also when it listens on all addresses. If the port is taken only on IPv6 it no longer starts with IPv4 alone; `ip_family=AF_INET` or host `"0.0.0.0"` asks for IPv4 only.
 - Fix: bytes of a stream the peer reset that never arrived return their connection flow control credit (MAX_DATA); each kept it, until the peer could send no more. `bytes_received` includes them.
 - Fix: a stream the peer resets after some of its bytes were lost returns its stream credit (MAX_STREAMS); each kept it, until the peer could open no more streams.
 - Fix: an RX wake still routes at most 256 events that carry work, but teardown entries that only release a stream context (STREAM_DESTROY, WebTransport stream destroy and link release, and data notifications whose bytes were already taken) no longer count against it, up to 8,192 entries a wake, so stream release keeps pace with a busy event loop. `drain_rx()` and `drain_rx_callback()` take `max_entries`. A raw QUIC stream that never waits on its TX ring no longer keeps a drain `asyncio.Event` until it is retired, and the `tx_max_queued_bytes` gate skips FINed streams whose ring is empty.
