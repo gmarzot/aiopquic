@@ -1,11 +1,8 @@
 # Changelog
 
-## Unreleased, after v0.8.0
-
-- `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
-
 ## v0.8.0 (unreleased)
 
+- `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
 - Fix: `connect()` no longer waits forever when the local port picked for it is in use on IPv6, and a server on all addresses no longer comes up without a worker for the same reason: another port is tried, and `OSError` raised if none is free. `connect()` from a `local_port` in use raises it too.
 - Fix: a server on a port that is already in use fails to start with `OSError`, also when it listens on all addresses. If the port is taken only on IPv6 it no longer starts with IPv4 alone; `ip_family=AF_INET` or host `"0.0.0.0"` asks for IPv4 only.
 - Fix: bytes of a stream the peer reset that never arrived return their connection flow control credit (MAX_DATA); each kept it, until the peer could send no more. `bytes_received` includes them.
