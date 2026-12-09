@@ -1,5 +1,4 @@
 """Several picoquic contexts (workers) serving one port."""
-import asyncio
 import ctypes
 import logging
 import os
@@ -12,7 +11,6 @@ from aiopquic._binding._transport import _bind_addresses, _ipv6_bind_error
 _log = logging.getLogger("aiopquic")
 
 _SO_ATTACH_REUSEPORT_CBPF = 51
-_BIND_TIMEOUT = 5.0
 
 
 def worker_count(workers: int, port: int) -> int:
@@ -88,14 +86,15 @@ class SharedPort:
     worker when the client's address changes. Without the filter it may reach
     another worker, whose stateless reset closes it.
 
-    Start the workers in order: start(**start_args(i)), then await bound();
-    steer() once all are up. With one worker all three do nothing.
+    Start the workers in order, with start(**start_args(i)), then steer(): the
+    kernel numbers a port's sockets in bind order, start() returns once its
+    own are bound, and the filter returns that number. With one worker
+    neither does anything.
     """
 
     def __init__(self, workers: int, host, port: int, ip_family=None):
         self._workers = workers
         self._bind = host, port, -1 if ip_family is None else ip_family
-        self._ordered = True
         if workers > 1:
             a, b, c = struct.unpack("3I", os.urandom(12))
             self._key = a, b | 1, c | 1
@@ -109,25 +108,9 @@ class SharedPort:
         return dict(self._shared,
                     cid_steer=(worker, self._workers, self._key))
 
-    async def bound(self, transport) -> None:
-        """Wait for `transport` to bind: the kernel numbers a port's sockets
-        in bind order, and the filter returns that number."""
-        if self._workers == 1:
-            return
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _BIND_TIMEOUT
-        while not transport.thread_ready:
-            if loop.time() > deadline:
-                self._ordered = False
-                return
-            await asyncio.sleep(0.001)
-
     def steer(self) -> None:
         """Deliver by connection ID from now on, where the kernel allows it."""
         if self._workers == 1:
-            return
-        if not self._ordered:
-            self._not_steered("a worker was slow to bind")
             return
         program = _steering_filter(self._workers, self._key)
         for family, address in self._addresses():

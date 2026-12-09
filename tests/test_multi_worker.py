@@ -455,20 +455,6 @@ async def test_without_the_filter_a_moved_client_survives_or_closes_fast(
         server.close()
 
 
-async def test_a_worker_slow_to_bind_leaves_the_port_unsteered(
-        monkeypatch, caplog):
-    class Slow:
-        thread_ready = False
-
-    monkeypatch.setattr(_workers, "_BIND_TIMEOUT", 0.01)
-    monkeypatch.setattr(_workers, "_attach_filter",
-                        lambda *args: pytest.fail("filter attached"))
-    shared = _workers.SharedPort(2, "127.0.0.1", next_port())
-    await shared.bound(Slow())
-    shared.steer()
-    assert "slow to bind" in caplog.text
-
-
 async def _wt_session(port):
     async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI,
                                     ca_file=CA_FILE) as wt:

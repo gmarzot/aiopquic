@@ -84,7 +84,6 @@ async def serve(
             engine._start_transport(port=port, retry=retry, host=host,
                                     **shared.start_args(i))
             engines.append(engine)
-            await shared.bound(engine._transport)
         shared.steer()
     except BaseException:
         for engine in engines:

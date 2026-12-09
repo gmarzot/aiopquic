@@ -132,7 +132,6 @@ async def serve_dispatch(host: str, port: int, *,
             )
             transport = engine._transport
             parts.append((engine, None, transport, None))
-            await shared.bound(transport)
             wt_server = await serve_webtransport(
                 host, port, wt_path,
                 handler=wt_handler,

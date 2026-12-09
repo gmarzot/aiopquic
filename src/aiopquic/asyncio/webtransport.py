@@ -1855,7 +1855,6 @@ async def serve_webtransport(
                     configuration=configuration,
                     wt_supported_protocols=wt_supported_protocols,
                     web_folder=web_folder, _start_extra=shared.start_args(i)))
-                await shared.bound(servers[-1]._transport)
             shared.steer()
         except BaseException:
             for server in servers:
