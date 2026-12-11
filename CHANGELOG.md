@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Cubic on a path with packet loss: about 20% less throughput than 0.7.x, and a higher p99 latency, since picoquic e0e540dc. BBR is not affected.
 - `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
 - Fix: `connect()` no longer waits forever when the local port picked for it is in use on IPv6, and a server on all addresses no longer comes up without a worker for the same reason: another port is tried, and `OSError` raised if none is free. `connect()` from a `local_port` in use raises it too.
 - Fix: a server on a port that is already in use fails to start with `OSError`, also when it listens on all addresses. If the port is taken only on IPv6 it no longer starts with IPv4 alone; `ip_family=AF_INET` or host `"0.0.0.0"` asks for IPv4 only.
