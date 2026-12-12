@@ -51,7 +51,9 @@ class QuicConfiguration:
     # consumer drains bytes the picoquic worker thread extends the
     # cap via picoquic_open_flow_control. Higher caps tolerate larger
     # peer bursts before backpressure kicks in; lower caps reduce
-    # per-stream memory and bufferbloat.
+    # per-stream memory and bufferbloat. max_data stays a fixed window
+    # past bytes received (picoquic_set_max_data_control), so it caps
+    # inbound at ~max_data per RTT and out-of-order memory at ~6x.
     max_data: int = 16 * 1024 * 1024
     max_stream_data: int = 16 * 1024 * 1024
     # 65535: the QUIC max for the DATAGRAM frame extension (RFC 9221).
@@ -92,8 +94,9 @@ class QuicConfiguration:
     secrets_log_file: str | None = None
     # Directory for picoquic qlog traces (one JSON file per connection,
     # named by initial CID: CC state, RTT, FC frames). Directory must
-    # already exist. The AIOPQUIC_QLOG_DIR env var serves as a
-    # shell-level fallback when this is None.
+    # already exist. Every packet is recorded, so files grow with the
+    # traffic. The AIOPQUIC_QLOG_DIR env var serves as a shell-level
+    # fallback when this is None.
     qlog_dir: str | None = None
     # Congestion-control algorithm for picoquic to use on this transport.
     # Default "bbr" (v3): holds its rate under random loss and jitter,
@@ -108,6 +111,9 @@ class QuicConfiguration:
     # Option string for that algorithm, passed to picoquic as is. bbr:
     # "Q0.02" sends bursts of 20 ms of pacing rate (default 1 ms).
     congestion_control_options: str | None = None
+    # When pacing holds a connection back, wait for up to 10 packets of
+    # credit and send them in one train: fewer sends, burstier pacing.
+    packet_train_mode: bool = False
     # SPSC TX/RX event ring capacity (entries — must be a power of 2).
     # Each event is an ~64 B notification between the picoquic worker
     # thread and the asyncio drain. None defers to the compile-time
@@ -171,7 +177,7 @@ class QuicConfiguration:
     # send 0-RTT data written before its handshake completes.
     session_ticket_file: str | None = None
     # Socket family: socket.AF_INET or socket.AF_INET6 only; None binds both
-    # when IPv6 can bind the port, else IPv4.
+    # when the host has usable IPv6, else IPv4.
     ip_family: int | None = None
     # picoquic path MTU discovery policy: "basic" probes opportunistically,
     # "delayed" only once there is a lot to send, "blocked" never.

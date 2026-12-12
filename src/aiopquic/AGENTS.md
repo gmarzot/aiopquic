@@ -21,11 +21,14 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
 
 - Raw QUIC: `async with connect(host, port, configuration=cfg, create_protocol=P) as p:`;
   `await serve(host, port, configuration=cfg, create_protocol=P)`. `P` subclasses
-  `QuicConnectionProtocol` and overrides `quic_event_received`.
+  `QuicConnectionProtocol` and overrides `quic_event_received`. `connect(..., engine=e)` with one
+  `QuicClientEngine(sockets=N)` shares one network thread and RX ring across connections, each sending from
+  one of N sockets on Linux (without `sockets`, or elsewhere, they share one); `e.close()` stops it.
 - WebTransport: `async with connect_webtransport(host, port, path, sni=..., configuration=cfg) as
   wt:`, then `create_stream()`, `send_stream_data()`, `receive_stream_data(sid)`, `events()`.
   Once `receive_stream_data(sid)` has yielded a stream's FIN or reset, the stream's inbox is freed
-  and a later call returns at once; a reader closed earlier can be resumed by calling it again.
+  and a later call returns at once, but only until the native stream is destroyed; after that a
+  later call waits forever. A reader closed earlier can be resumed by calling it again.
   `serve_webtransport(host, port, path, handler=h, cert_file=..., key_file=..., configuration=cfg)`
   calls `h(session)` per CONNECT. `WebTransportError` is a `ConnectionError`. The CONNECT sends
   `:protocol webtransport`, then `webtransport-h3` once on the same connection if a server that
@@ -38,17 +41,26 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
   `cipher_suite`, `key_update_interval`, `supported_versions` (QUIC v2 by compatible version
   negotiation), `session_ticket_file` (resumption; with `connect(wait_connected=False)` writes
   before the handshake go out as 0-RTT). `serve_webtransport(web_folder=)` serves files over HTTP/3.
+- `serve`, `serve_dispatch` and `serve_webtransport(..., workers=N)` (Linux, fixed port) run N
+  picoquic contexts on one port with SO_REUSEPORT; the kernel spreads new connections by 4-tuple
+  and each stays on its worker, also when the client's address changes (NAT rebinding,
+  migration): a socket filter delivers by connection ID. If the kernel refuses the filter, a
+  warning says so, and a client that moves may land on another worker and be closed by its
+  stateless reset. Workers share the reset seed and ticket key, so tickets, NEW_TOKEN and Retry
+  tokens verify on any worker. `.transports` lists the workers.
 - `serve_dispatch(...)` serves both on one UDP port by ALPN (`h3` is added to `alpn_protocols`).
   WebTransport subprotocols: `wt_available_protocols=` / `wt_supported_protocols=`. The server
   picks the client's first offer on its allowlist; an offer with no match is refused with HTTP 400.
 
 **Lifecycle.** `TransportContext.start()` creates picoquic and its thread, once. `stop()` drains
-the TX ring to picoquic (up to 50 ms) and joins the thread; it does not wait for the wire, so
-`aclose()` first when the peer must see the close. `connect()` and `connect_webtransport()` own the
-transport they create and exit through `aclose()`; with `transport=t` the caller owns `t`. A
+the TX ring to picoquic (up to 50 ms), joins the thread and closes the wake fd (`eventfd` is then
+-1; a later `start()` raises); it does not wait for the wire, so `aclose()` first when the peer
+must see the close. `connect()` and `connect_webtransport()` own the transport they create and
+exit through `aclose()`; with `transport=t` the caller owns `t`. A
 WebTransport session built directly instead of through `connect_webtransport()` must
 `await session.detach()` after `aclose()` and before `transport.stop()`, or its transport's
-event dispatcher (and the wake fd) is held for the life of the process.
+event dispatcher (and the transport's rings) is held for the life of the process, and its loop
+reader outlives the fd.
 
 **Close events.** One `ConnectionTerminated` per connection; `frame_type` None = peer application
 close, 0 = transport close; `reason_phrase` is the peer's. `WebTransportSessionClosed.connection_closed`
@@ -79,7 +91,13 @@ TX event ring was full and nothing applied. `set_datagram_priority(p)` (on `Quic
 `WebTransportSession`, per connection) places datagrams on the same scale: higher-priority streams go
 first, lower ones only when no datagram waits, equal ones take turns. Defaults:
 `set_default_stream_priority` / `set_default_datagram_priority`, for connections or streams created
-after the call.
+after the call. `set_stream_chain(sid, chain, order)` (`QuicConnection`, `WebTransportSession`; also
+`chain=`/`order=` on `send_stream_data` and `create_stream`) sends the streams of a chain one at a
+time by (order, stream id): only the chain's lowest stream with data is active, and the next takes
+over when it drains, ends or resets, so the chain shares its priority level as one stream. A chain is
+its id on one connection; chain 0 takes a stream out. Same return as `set_stream_priority`.
+`set_congestion_control_algorithm(name, options=None)` (`QuicConnection`, `WebTransportSession`, per
+connection) switches congestion control, seeding the new algorithm with each path's previous window.
 
 **Addresses.** `peer_address()` / `local_address()` on `QuicConnection` and
 `WebTransportSession` return `(host, port)` (IPv4-mapped IPv6 as IPv4), or None before the
@@ -92,6 +110,30 @@ resend the same buffer; `ValueError` means one write exceeds `stream_ring_cap` (
 `tx_sent_bytes(sid)` is the stream's cumulative bytes picoquic has taken into packets: an offset
 has left the ring once it is exceeded.
 
+**Fanout.** `from aiopquic.fanout import DestSet, FANOUT_*`. `TransportContext.fanout(dests, data,
+end_stream)` writes the same bytes to every stream of a `DestSet(transport)` in one call;
+`fanout_datagram(dests, data)` queues one datagram per entry of a `DestSet(transport, datagram=True)`.
+`add(conn, sid)` (after the stream's first write) or `add_datagram(conn)` takes a `QuicConnection` or
+`WebTransportSession` of that transport and returns an index, or None for a closed session or an
+unknown or ended stream; a conn of another transport or the wrong set kind raises `ValueError`. An
+index names one add: `remove(index)` returns False, and changes nothing, once its slot was reused.
+Each destination takes all of a write or none; the return is None or `[(index, code)]` with
+`FANOUT_EVENT_RING_FULL`, `FANOUT_RING_FULL`, `FANOUT_TOO_LARGE`, `FANOUT_GONE` (FIN'd by any writer,
+reset, stopped, or closed) or `FANOUT_NO_MEMORY`. One TX event per call carries the streams it
+re-arms, so a set may hold more streams than the TX event ring has entries. A refused destination
+must be served another way or removed; the set never drops one itself. `conn.transport` is the
+TransportContext (shard) a connection or session runs on: key per-shard sets by it,
+`DestSet(conn.transport)`.
+This API (`aiopquic.fanout`, `DestSet.add/add_datagram/remove`, `fanout()`, `fanout_datagram()`, the
+`FANOUT_*` codes and the semantics above) is stable for 0.8.x: one TransportContext per `DestSet`,
+used from the asyncio thread only. A None return means admitted, not delivered.
+`fanout_open(conns, data, end_stream, priority=, chain=, order=, on_created=)` is provisional, outside that
+promise: it opens a new uni stream on each connection or session of a list (one transport) and writes the
+same bytes, priority and chain to each, all or nothing per connection; the return is None or `[(i, code)]`,
+`i` the position in the list, and a refused connection has no stream. `on_created(i, stream_id)` reports
+each stream: raw QUIC before the call returns, WebTransport when the create's reply arrives (0: refused).
+Its streams can then join a `DestSet` for the writes after the first.
+
 ## Layout
 
 | Path | What |
@@ -100,7 +142,7 @@ has left the ring once it is exceeded.
 | `src/aiopquic/asyncio/` | `connect`, `serve`, the protocol class, `dispatch.py` (one-port dual stack), `webtransport.py` |
 | `src/aiopquic/buffer.py`, `streamchain.py` | re-exports of the Cython codecs: varint, draft-18 vi64, MoQT subgroup objects |
 | `src/aiopquic/_binding/_transport.pyx` | `TransportContext`, `StreamChunk`, `WebTransportSessionState`, the RX drain loops |
-| `src/aiopquic/_binding/c/` | worker-thread C: `callback.h` (raw callback, TX dispatch), `h3wt_callback.h` (WebTransport), ring and stream-context headers |
+| `src/aiopquic/_binding/c/` | worker-thread C: `client_loop.h` (client loop with many sockets), `callback.h` (raw callback, TX dispatch), `h3wt_callback.h` (WebTransport), ring and stream-context headers |
 | `third_party/`, `patches/` | submodules picoquic, picotls, liburing; picoquic patches |
 | `tests/` | pytest suite; `interop/` peer stacks; `bench/` opt-in |
 | `DATAFLOW.md`, `PERFORMANCE.md` | TX/RX/flow-control model, counters; numbers, build flags, tuning |
@@ -121,7 +163,8 @@ has left the ring once it is exceeded.
   (CI, wheels).
 - The Cython extensions add `-O3` after `$CFLAGS`, because setuptools replaces Python's CFLAGS
   with the environment's; `AIOPQUIC_PERF=0` leaves the caller's flags alone.
-- OpenSSL is the main performance variable. Linux wheels bundle 3.5; for parity build with
+- AES-GCM is the main performance variable. x86_64 builds and wheels use picotls Fusion (CPUID-gated);
+  elsewhere it is the linked OpenSSL. Linux wheels bundle 3.5; for parity build with
   `OPENSSL_ROOT_DIR=<3.5 prefix> ./build.sh`.
 - Submodules are `ignore = dirty` because the build patches picoquic in place.
   `./update_submodules.sh` reports drift; `--advance` moves picoquic behind a rebuild and tests.
@@ -183,7 +226,10 @@ has left the ring once it is exceeded.
   one owner per transport, removals by others refused, fd-number reuse detected. Its timer drains
   a ring that held events through two checks without a drain and logs a "rx wake lost" report:
   `wake_trace()` (notify flips, drains, clears, ages in ms), wake counters, the reader history,
-  whether the eventfd was readable and which callback the loop held.
+  whether the eventfd was readable and which callback the loop held. The watch holds its owner
+  weakly; `release()` removes the reader before aiopquic stops a transport.
+- Several contexts (workers) share nothing but read-only keys and the port. Each ring keeps one
+  producer and one consumer. The CC table is registered once per process: workers read it.
 - asyncio alone produces `tx_event_ring`, each `sc->tx` and each datagram ring, and alone consumes
   `rx_event_ring` and `sc->rx`. Stream bytes never ride the event rings: TX posts MARK_ACTIVE and
   the worker pulls `sc->tx`; RX fills `sc->rx`. A full RX event ring spills to an order-preserving
@@ -224,7 +270,11 @@ applies nor reverse-applies stops the build: drop or regenerate it.
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
 | `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Upstream candidate |
+| `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Local |
 | `picoquic-reset-at-ack-delete` | The ack of a RESET_STREAM_AT retires a stream we only sent on; picoquic gated it on the receive-side `consumed_offset`, so the stream stayed until the connection closed | Local |
+| `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Local |
+| `picoquic-reset-stream-credit` | A peer's reset stream returns its stream credit once what the reset guarantees is read; picoquic waited for the final size, so lost bytes kept the credit until the connection could open no more streams | Merged upstream: drop at the next sync |
+| `picoquic-stale-repeat` | Lost data that no longer needs repeating does not end the send round before a ready stream is served; picoquic stopped there with no wake set, so the stream waited for the next event | Local |
 | `picoquic-stop-sending-error-getter` | `picoquic_get_remote_stop_sending_error()` returns the code of a received STOP_SENDING | Local |
 
 ## Known traps
@@ -235,16 +285,18 @@ applies nor reverse-applies stops the build: drop or regenerate it.
 - `connect_webtransport()` / `serve_webtransport()` without `configuration=` run picoquic's
   defaults, not `QuicConfiguration`'s.
 - The key-exchange order is process-wide: the last `start()` wins. ML-KEM shares need OpenSSL 3.5.
-- Servers bind the IPv4 and IPv6 wildcards when an IPv6 socket can bind `[::]:port`, else IPv4
-  only (with a warning unless the host has no IPv6); `QuicConfiguration.ip_family` pins one family.
+- Servers bind the IPv4 and IPv6 wildcards, or IPv4 only on a host without usable IPv6 (with a
+  warning unless it has none); `QuicConfiguration.ip_family` pins one family.
   The `host` of `serve`, `serve_dispatch` and `serve_webtransport` narrows that: `None`, `""` or
   `"::"` keep the wildcards, `"0.0.0.0"` is the IPv4 wildcard only, an IP literal binds just that
-  address, and a hostname at most one address per family. A bind failure raises `OSError`.
-  Clients take IPv4 or IPv6 literals and prefer a name's IPv4 address.
+  address, and a hostname at most one address per family. A server returns with its sockets bound;
+  a bind failure, such as a port in use in either family, raises `OSError`.
+  Clients take IPv4 or IPv6 literals and prefer a name's IPv4 address; one that cannot bind its
+  local port raises `OSError`.
   `QuicConfiguration.pmtud="delayed"` keeps a mostly-receiving client from probing.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;
   check `quic.closed`.
-- qlog roughly halves multi-Gbps throughput.
+- qlog writes an event for every packet: it costs a large share of multi-Gbps throughput.
 - macOS: no GSO; `AIOPQUIC_SEND_LENGTH_MAX` above `net.inet.udp.maxdgram` fails with EMSGSIZE.

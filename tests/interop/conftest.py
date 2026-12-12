@@ -1,4 +1,5 @@
 """Shared interop fixtures: cert paths, port allocator, payload generator."""
+import errno
 import os
 import socket
 import zlib
@@ -24,9 +25,19 @@ def cert_paths():
 
 
 def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A UDP port free on every address, IPv4 and IPv6."""
+    while True:
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as v4:
+            v4.bind(("0.0.0.0", 0))
+            port = v4.getsockname()[1]
+            try:
+                with closing(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)) as v6:
+                    v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    v6.bind(("::", port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    continue
+            return port
 
 
 @pytest.fixture

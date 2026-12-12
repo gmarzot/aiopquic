@@ -167,6 +167,9 @@ reconcile_submodules() {
     if [ -n "${drift}" ]; then
         warn "submodule drift (working tree != recorded commit): ${drift}"
         say "reconciling picoquic + picotls to the checked-out commit..."
+        if [[ " ${drift}" == *" third_party/picoquic "* ]]; then
+            unapply_patches
+        fi
         git -C "${SCRIPT_DIR}" submodule update --init --recursive \
             third_party/picoquic third_party/picotls
         if [ "${AIOPQUIC_IO_URING:-0}" = "1" ]; then
@@ -269,6 +272,10 @@ try:
     lib.OpenSSL_version.restype = ctypes.c_char_p
     ver = lib.OpenSSL_version(0).decode()
     print("  openssl    : %s%s" % (ver, (" (%s)" % ossl_path) if ossl_path else ""))
+    lib.OpenSSL_version_num.restype = ctypes.c_ulong
+    if lib.OpenSSL_version_num() < 0x30500000:
+        print("  openssl    : WARNING - older than 3.5: per-packet AES-GCM calls cost ~8% more"
+              " relay CPU; set OPENSSL_ROOT_DIR to a 3.5+ build")
 except Exception:
     pass
 sys.exit(0 if ok else 4)
@@ -285,20 +292,47 @@ apply_patches() {
         return 0
     fi
     [ -d "${PATCH_DIR}" ] || return 0
+    local applied
+    applied="$(applied_dir)" && mkdir -p "${applied}"
     shopt -s nullglob
     for patch in "${PATCH_DIR}"/*.patch; do
         name="$(basename "${patch}")"
         if git -C "${PICOQUIC_DIR}" apply --check "${patch}" >/dev/null 2>&1; then
             echo -e "${COLOR_GREEN}applying ${name}${COLOR_OFF}"
             git -C "${PICOQUIC_DIR}" apply "${patch}"
+            [ -n "${applied}" ] && cp "${patch}" "${applied}/"
         elif git -C "${PICOQUIC_DIR}" apply --check --reverse "${patch}" >/dev/null 2>&1; then
             echo -e "${COLOR_GREEN}${name}: already applied (skipping)${COLOR_OFF}"
+            [ -n "${applied}" ] && cp "${patch}" "${applied}/"
         else
             echo -e "${COLOR_RED}${name}: cannot apply cleanly AND not already applied — likely upstream-merged or conflicts; remove the patch if so${COLOR_OFF}" >&2
             exit 1
         fi
     done
     shopt -u nullglob
+}
+
+# Copies of the patches applied to picoquic, kept in its git dir.
+applied_dir() {
+    local gitdir
+    gitdir="$(git -C "${PICOQUIC_DIR}" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+    printf '%s/aiopquic-applied' "${gitdir}"
+}
+
+# Takes the applied patches back out of picoquic, last first, so the
+# submodule can move to another commit; files a patch added go too. Other
+# local changes stay, and the move then stops on them.
+unapply_patches() {
+    local dir patch
+    dir="$(applied_dir)" || return 0
+    ls "${dir}"/*.patch >/dev/null 2>&1 || dir="${PATCH_DIR}"
+    while IFS= read -r patch; do
+        if git -C "${PICOQUIC_DIR}" apply --check --reverse "${patch}" >/dev/null 2>&1; then
+            say "taking out $(basename "${patch}") before the submodule moves"
+            git -C "${PICOQUIC_DIR}" apply --reverse "${patch}"
+        fi
+    done < <(ls -1 "${dir}"/*.patch 2>/dev/null | sort -r)
+    [ "${dir}" = "${PATCH_DIR}" ] || rm -rf "${dir}"
 }
 
 # --- Native build (picotls + picoquic) ----------------------------------
@@ -319,7 +353,9 @@ build_native() {
 
     apply_patches
 
-    CMAKE_OPENSSL_ARGS=()
+    # A cached OpenSSL from an earlier configure would outlive a change of
+    # OPENSSL_ROOT_DIR: search again each time.
+    CMAKE_OPENSSL_ARGS=("-UOPENSSL_*")
     if [ -n "${OPENSSL_ROOT_DIR:-}" ]; then
         echo -e "${COLOR_GREEN}Using OPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}${COLOR_OFF}"
         CMAKE_OPENSSL_ARGS+=("-DOPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}")
@@ -415,6 +451,14 @@ build_native() {
     PICOTLS_PERF_ARGS=()
     if [ "${AIOPQUIC_WHEEL_BUILD:-0}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_WHEEL_BUILD=1: portable build, host-tuned flags suppressed (caller drives PICOQUIC_C_FLAGS / CMAKE_ARGS)${COLOR_OFF}"
+        # Fusion is CPUID-dispatched, so portable x86_64 wheels carry it too.
+        case "$(uname -m)" in
+            x86_64|amd64)
+                PICOQUIC_PERF_ARGS+=("-DPTLS_WITH_FUSION=ON")
+                PICOTLS_PERF_ARGS+=("-DWITH_FUSION=ON")
+                WANT_FUSION=1
+                ;;
+        esac
     elif [ "${AIOPQUIC_PERF:-1}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_PERF=1 (default): host-tuned perf flags enabled (Fusion if x86_64, DISABLE_DEBUG_PRINTF, -O3 -march=native -flto)${COLOR_OFF}"
         PICOQUIC_PERF_ARGS+=("-DDISABLE_DEBUG_PRINTF=ON")
