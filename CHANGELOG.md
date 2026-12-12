@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- A reset below the bytes already received, data past a reset's final size, a FIN that differs from it, and a FIN below the bytes already received close the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5) (picoquic #2412).
 - WebTransport: a peer can hold at most 1 MiB of partly received HTTP/3 frames per connection; past that the connection closes with H3_EXCESSIVE_LOAD. A stream reset frees its partial frame (picoquic #2418).
 - Cubic on a path with packet loss: about 20% less throughput than 0.7.x, and a higher p99 latency, since picoquic e0e540dc. BBR is not affected.
 - `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
