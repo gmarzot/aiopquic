@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: once a peer's reset of a stream reaches the application, no data or FIN of that stream follows it, and a FIN that arrives after the reset lets the stream close (picoquic #2444).
 - Fix: a RESET_STREAM_AT whose reliable size exceeds its final size closes the connection with FRAME_ENCODING_ERROR instead of leaving the stream open, holding its stream credit (picoquic #2443).
 - Fix: a stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN, not a reset (picoquic #2440).
 - A reset below the bytes already received, data past a reset's final size, a FIN that differs from it, and a FIN below the bytes already received close the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5) (picoquic #2412).
