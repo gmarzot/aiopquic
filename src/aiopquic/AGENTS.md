@@ -259,8 +259,12 @@ Its streams can then join a `DestSet` for the writes after the first.
 
 ## picoquic patches
 
-`build.sh --native` applies `patches/*.patch`, skipping any already applied. A patch that neither
-applies nor reverse-applies stops the build: drop or regenerate it.
+`build.sh --native` applies `patches/*.patch` in name order and stamps the set it applied in
+`third_party/picoquic/.aiopquic-patches`. When the set, the submodule commit or the patched files
+change, the files the patches touch are restored to the submodule's HEAD and the whole set applied
+again, so a patch may rewrite an earlier one's lines; uncommitted edits to those files are lost
+(the restored files are listed). A patch that reverse-applies is in upstream and skipped; one that
+does neither stops the build: drop or regenerate it.
 
 | Patch | What it does | Fate |
 |---|---|---|

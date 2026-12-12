@@ -280,9 +280,50 @@ PY
 }
 
 # --- Local picoquic patches (PRs not merged upstream yet) ---------------
-# Applies patches/*.patch to the vendored submodule. Idempotent: a patch
-# that reverse-applies is already in and is skipped. AIOPQUIC_SKIP_PATCHES=1
-# skips them all.
+# Applies patches/*.patch to the vendored submodule, in name order. A patch
+# that reverse-applies is already in (merged upstream) and is skipped. The
+# set applied and the files it left are stamped in the submodule; when
+# either changes, the files the old and new sets touch are restored to the
+# submodule's HEAD first, so patches may rewrite each other's lines.
+# AIOPQUIC_SKIP_PATCHES=1 skips them.
+PATCH_STAMP="${PICOQUIC_DIR}/.aiopquic-patches"
+
+# Paths the patches name, one per line (binary patches have no ---/+++).
+_patch_paths() {
+    sed -n -e 's#^diff --git a/\(.*\) b/.*#\1#p' -e 's#^--- a/##p' -e 's#^+++ b/##p' "$@" | sort -u
+}
+
+# Hash of the paths on stdin as they are now (absent ones included).
+_paths_hash() {
+    local f
+    while IFS= read -r f; do
+        echo "${f}"
+        [ ! -f "${PICOQUIC_DIR}/${f}" ] || cat "${PICOQUIC_DIR}/${f}"
+    done | _sha256
+}
+
+# Restore the paths on stdin to the submodule's HEAD; remove those a patch
+# created. Bash 3.2 (macOS) safe.
+_restore_patched() {
+    local f changed=""
+    while IFS= read -r f; do
+        [ -n "${f}" ] || continue
+        if git -C "${PICOQUIC_DIR}" cat-file -e "HEAD:${f}" 2>/dev/null; then
+            if ! git -C "${PICOQUIC_DIR}" diff --quiet HEAD -- "${f}"; then
+                changed="${changed}  ${f}\n"
+                git -C "${PICOQUIC_DIR}" checkout -q HEAD -- "${f}"
+            fi
+        elif [ -e "${PICOQUIC_DIR}/${f}" ]; then
+            changed="${changed}  ${f} (removed)\n"
+            rm -f "${PICOQUIC_DIR}/${f}"
+        fi
+    done
+    if [ -n "${changed}" ]; then
+        warn "restored patched picoquic files to HEAD before applying the patch set:"
+        printf "%b" "${changed}" >&2
+    fi
+}
+
 apply_patches() {
     if [ "${AIOPQUIC_SKIP_PATCHES:-0}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_SKIP_PATCHES=1: skipping patch application${COLOR_OFF}"
@@ -290,7 +331,18 @@ apply_patches() {
     fi
     [ -d "${PATCH_DIR}" ] || return 0
     shopt -s nullglob
-    for patch in "${PATCH_DIR}"/*.patch; do
+    local patches=("${PATCH_DIR}"/*.patch)
+    shopt -u nullglob
+    [ ${#patches[@]} -gt 0 ] || return 0
+    local want
+    want="$( { git -C "${PICOQUIC_DIR}" rev-parse HEAD; for patch in "${patches[@]}"; do basename "${patch}"; cat "${patch}"; done; } | _sha256)"
+    if [ -f "${PATCH_STAMP}" ] && [ "$(sed -n 1p "${PATCH_STAMP}")" = "${want}" ] \
+        && [ "$(sed -n 2p "${PATCH_STAMP}")" = "$(tail -n +3 "${PATCH_STAMP}" | _paths_hash)" ]; then
+        echo -e "${COLOR_GREEN}patches: set already applied (${#patches[@]} patches)${COLOR_OFF}"
+        return 0
+    fi
+    { _patch_paths "${patches[@]}"; [ ! -f "${PATCH_STAMP}" ] || tail -n +3 "${PATCH_STAMP}"; } | sort -u | _restore_patched
+    for patch in "${patches[@]}"; do
         name="$(basename "${patch}")"
         if git -C "${PICOQUIC_DIR}" apply --check "${patch}" >/dev/null 2>&1; then
             echo -e "${COLOR_GREEN}applying ${name}${COLOR_OFF}"
@@ -302,7 +354,7 @@ apply_patches() {
             exit 1
         fi
     done
-    shopt -u nullglob
+    { echo "${want}"; _patch_paths "${patches[@]}" | _paths_hash; _patch_paths "${patches[@]}"; } > "${PATCH_STAMP}"
 }
 
 # --- Native build (picotls + picoquic) ----------------------------------
