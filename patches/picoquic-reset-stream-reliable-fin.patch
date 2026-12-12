@@ -1,0 +1,340 @@
+diff --git a/UnitTest1/unittest1.cpp b/UnitTest1/unittest1.cpp
+index c2457716..db0519cb 100644
+--- a/UnitTest1/unittest1.cpp
++++ b/UnitTest1/unittest1.cpp
+@@ -3218,6 +3218,18 @@ namespace UnitTest1
+             Assert::AreEqual(ret, 0);
+         }
+ 
++        TEST_METHOD(reset_stream_at_early) {
++            int ret = reset_stream_at_early_test();
++
++            Assert::AreEqual(ret, 0);
++        }
++
++        TEST_METHOD(reset_stream_at_fin) {
++            int ret = reset_stream_at_fin_test();
++
++            Assert::AreEqual(ret, 0);
++        }
++
+         TEST_METHOD(stream_data_nodes) {
+             int ret = stream_data_nodes_test();
+ 
+diff --git a/picoquic/frames.c b/picoquic/frames.c
+index f95c6a16..670e13fd 100644
+--- a/picoquic/frames.c
++++ b/picoquic/frames.c
+@@ -1303,24 +1303,18 @@ static void picoquic_stream_data_chunk_callback(picoquic_cnx_t* cnx, picoquic_st
+         cnx->data_received += data_length;
+     }
+ 
++    if (stream->consumed_offset >= stream->fin_offset && stream->fin_received && !stream->fin_signalled) {
++        fin_now = picoquic_callback_stream_fin;
++        stream->fin_signalled = 1;
++        call_back_needed = 1;
++    }
++    /* A chunk that completes the reliable part goes before the reset; if it ends the stream, the reset is processed but not passed to the application. */
++    if (call_back_needed) {
++        picoquic_stream_data_deliver(cnx, stream, bytes, data_length, fin_now);
++    }
+     if (stream->reset_received && !stream->reset_signalled && stream->consumed_offset >= stream->reset_offset) {
+-        /* This chunk completes the reliable part: it goes before the reset. */
+-        if (call_back_needed) {
+-            picoquic_stream_data_deliver(cnx, stream, bytes, data_length, fin_now);
+-        }
+         picoquic_signal_stream_reset(cnx, stream);
+     }
+-    else {
+-        if (stream->consumed_offset >= stream->fin_offset && stream->fin_received && !stream->fin_signalled) {
+-            fin_now = picoquic_callback_stream_fin;
+-            stream->fin_signalled = 1;
+-            call_back_needed = 1;
+-        }
+-
+-        if (call_back_needed) {
+-            picoquic_stream_data_deliver(cnx, stream, bytes, data_length, fin_now);
+-        }
+-    }
+ }
+ 
+ void picoquic_stream_data_callback(picoquic_cnx_t* cnx, picoquic_stream_head_t* stream)
+diff --git a/picoquic_t/picoquic_t.c b/picoquic_t/picoquic_t.c
+index 87824348..5d8d9a9d 100644
+--- a/picoquic_t/picoquic_t.c
++++ b/picoquic_t/picoquic_t.c
+@@ -590,6 +590,8 @@ static const picoquic_test_def_t test_table[] = {
+     { "reset_stream_at_basic", reset_stream_at_basic_test },
+     { "reset_stream_at_limit_test", reset_stream_at_limit_test },
+     { "reset_stream_at_loss", reset_stream_at_loss_test },
++    { "reset_stream_at_early", reset_stream_at_early_test },
++    { "reset_stream_at_fin", reset_stream_at_fin_test },
+     { "stream_data_nodes", stream_data_nodes_test },
+     { "stream_data_nodes_attack", stream_data_nodes_attack_test },
+     { "stream_data_nodes_window", stream_data_nodes_window_test },
+diff --git a/picoquictest/edge_cases.c b/picoquictest/edge_cases.c
+index 432e0308..23a6d4ef 100644
+--- a/picoquictest/edge_cases.c
++++ b/picoquictest/edge_cases.c
+@@ -3162,3 +3162,248 @@ int reset_after_fin_received_test(void)
+     }
+     return ret;
+ }
++
++/* RESET_STREAM_AT received before the reliable part of the stream: the application must get all the
++ * reliable bytes, in order, and then a single reset. Each byte holds its offset in the stream. */
++#define RELIABLE_RESET_FINAL_SIZE 40
++#define RELIABLE_RESET_MAX_CHUNKS 3
++
++typedef struct st_reliable_reset_chunk_t {
++    uint64_t offset;
++    size_t length;
++} reliable_reset_chunk_t;
++
++typedef struct st_reliable_reset_case_t {
++    char const* name;
++    uint64_t reliable_size;
++    reliable_reset_chunk_t before[RELIABLE_RESET_MAX_CHUNKS]; /* received before the reset */
++    reliable_reset_chunk_t after[RELIABLE_RESET_MAX_CHUNKS]; /* received after the reset */
++} reliable_reset_case_t;
++
++static const reliable_reset_case_t reliable_reset_cases[] = {
++    { "One chunk", 10, { { 0, 0 } }, { { 0, 10 } } },
++    { "Several chunks", 10, { { 0, 0 } }, { { 0, 3 }, { 3, 3 }, { 6, 4 } } },
++    { "Chunks out of order", 10, { { 0, 0 } }, { { 6, 4 }, { 3, 3 }, { 0, 3 } } },
++    { "Gap, reliable data behind it", 20, { { 0, 5 }, { 10, 10 } }, { { 5, 5 } } },
++    { "Gap, other data behind it", 10, { { 0, 5 }, { 10, 10 } }, { { 5, 5 } } },
++    { "Ends inside a chunk", 10, { { 0, 0 } }, { { 0, 5 }, { 5, 10 } } }
++};
++
++typedef struct st_reliable_reset_ctx_t {
++    uint64_t nb_bytes;
++    uint64_t nb_bytes_at_reset;
++    int nb_reset;
++    int is_out_of_order;
++} reliable_reset_ctx_t;
++
++static int reliable_reset_callback(picoquic_cnx_t* UNUSED(cnx),
++    uint64_t UNUSED(stream_id), uint8_t* bytes, size_t length,
++    picoquic_call_back_event_t fin_or_event, void* callback_ctx, void* UNUSED(v_stream_ctx))
++{
++    reliable_reset_ctx_t* ctx = (reliable_reset_ctx_t*)callback_ctx;
++
++    if (fin_or_event == picoquic_callback_stream_data) {
++        for (size_t i = 0; i < length; i++) {
++            ctx->is_out_of_order |= (bytes[i] != (uint8_t)ctx->nb_bytes);
++            ctx->nb_bytes++;
++        }
++    }
++    else if (fin_or_event == picoquic_callback_stream_reset) {
++        ctx->nb_bytes_at_reset = ctx->nb_bytes;
++        ctx->nb_reset++;
++    }
++    return 0;
++}
++
++static int reliable_reset_receive(picoquic_cnx_t* cnx, uint64_t stream_id, reliable_reset_chunk_t const* chunks, uint64_t simulated_time)
++{
++    int ret = 0;
++
++    for (int i = 0; ret == 0 && i < RELIABLE_RESET_MAX_CHUNKS && chunks[i].length > 0; i++) {
++        uint8_t frame[64];
++        uint8_t* bytes = frame;
++        uint8_t* bytes_max = frame + sizeof(frame);
++
++        *bytes++ = picoquic_frame_type_stream_range_min | 0x04 | 0x02;
++        if ((bytes = picoquic_frames_varint_encode(bytes, bytes_max, stream_id)) == NULL ||
++            (bytes = picoquic_frames_varint_encode(bytes, bytes_max, chunks[i].offset)) == NULL ||
++            (bytes = picoquic_frames_varint_encode(bytes, bytes_max, chunks[i].length)) == NULL ||
++            bytes + chunks[i].length > bytes_max) {
++            ret = -1;
++        }
++        else {
++            for (size_t j = 0; j < chunks[i].length; j++) {
++                *bytes++ = (uint8_t)(chunks[i].offset + j);
++            }
++            ret = reset_after_fin_decode(cnx, frame, bytes - frame, simulated_time);
++        }
++    }
++    return ret;
++}
++
++static int reset_credit_reset_at(picoquic_cnx_t* cnx, uint64_t stream_id, uint64_t final_size, uint64_t reliable_size, uint64_t simulated_time);
++
++int reset_stream_at_early_test(void)
++{
++    uint64_t simulated_time = 0;
++    uint64_t loss_mask = 0;
++    picoquic_test_tls_api_ctx_t* test_ctx = NULL;
++    picoquic_cnx_t* cnx = NULL;
++    const size_t nb_cases = sizeof(reliable_reset_cases) / sizeof(reliable_reset_case_t);
++    int ret = tls_api_init_ctx(&test_ctx, PICOQUIC_INTERNAL_TEST_VERSION_1,
++        PICOQUIC_TEST_SNI, PICOQUIC_TEST_ALPN, &simulated_time, NULL, NULL, 0, 0, 0);
++
++    if (ret == 0) {
++        ret = tls_api_connection_loop(test_ctx, &loss_mask, 0, &simulated_time);
++    }
++    if (ret == 0 && (cnx = test_ctx->cnx_server) == NULL) {
++        ret = -1;
++    }
++    if (ret == 0) {
++        cnx->is_reset_stream_at_enabled = 1;
++    }
++    /* Each case on a bidirectional and on a unidirectional stream. */
++    for (size_t i = 0; ret == 0 && i < 2 * nb_cases; i++) {
++        reliable_reset_case_t const* c = &reliable_reset_cases[i / 2];
++        uint64_t stream_id = 4 * (uint64_t)(i / 2) + 2 * (i % 2);
++        reliable_reset_ctx_t ctx = { 0 };
++
++        picoquic_set_callback(cnx, reliable_reset_callback, &ctx);
++        if ((ret = reliable_reset_receive(cnx, stream_id, c->before, simulated_time)) == 0 &&
++            (ret = reset_credit_reset_at(cnx, stream_id, RELIABLE_RESET_FINAL_SIZE, c->reliable_size, simulated_time)) == 0) {
++            if (ctx.nb_reset != 0) {
++                DBG_PRINTF("%s, stream %" PRIu64 ": reset before the reliable data", c->name, stream_id);
++                ret = -1;
++            }
++            else {
++                ret = reliable_reset_receive(cnx, stream_id, c->after, simulated_time);
++            }
++        }
++        if (ret == 0 && (ctx.nb_reset != 1 || ctx.is_out_of_order || ctx.nb_bytes_at_reset < c->reliable_size)) {
++            DBG_PRINTF("%s, stream %" PRIu64 ": %d resets, %" PRIu64 " bytes before the reset, expected %" PRIu64 "%s", c->name, stream_id,
++                ctx.nb_reset, ctx.nb_bytes_at_reset, c->reliable_size, (ctx.is_out_of_order) ? ", bytes missing" : "");
++            ret = -1;
++        }
++    }
++
++    if (test_ctx != NULL) {
++        tls_api_delete_ctx(test_ctx);
++    }
++    return ret;
++}
++
++/* RESET_STREAM_AT whose reliable size is the final size, with the FIN already received: once all
++ * the data is delivered, the stream ends with the FIN, and the reset is not signalled (RFC 9000 3.2). */
++typedef struct st_reliable_fin_ctx_t {
++    uint64_t nb_bytes;
++    int nb_fin;
++    int nb_reset;
++    int is_out_of_order;
++} reliable_fin_ctx_t;
++
++static int reliable_fin_callback(picoquic_cnx_t* UNUSED(cnx),
++    uint64_t UNUSED(stream_id), uint8_t* bytes, size_t length,
++    picoquic_call_back_event_t fin_or_event, void* callback_ctx, void* UNUSED(v_stream_ctx))
++{
++    reliable_fin_ctx_t* ctx = (reliable_fin_ctx_t*)callback_ctx;
++
++    if (fin_or_event == picoquic_callback_stream_data || fin_or_event == picoquic_callback_stream_fin) {
++        for (size_t i = 0; i < length; i++) {
++            ctx->is_out_of_order |= (bytes[i] != (uint8_t)ctx->nb_bytes);
++            ctx->nb_bytes++;
++        }
++        ctx->nb_fin += (fin_or_event == picoquic_callback_stream_fin);
++    }
++    else if (fin_or_event == picoquic_callback_stream_reset) {
++        ctx->nb_reset++;
++    }
++    return 0;
++}
++
++/* Receive a STREAM frame in which each byte holds its offset, with the FIN bit if requested. */
++static int reliable_fin_receive(picoquic_cnx_t* cnx, uint64_t stream_id, uint64_t offset, size_t length, int fin, uint64_t simulated_time)
++{
++    int ret = 0;
++    uint8_t frame[64];
++    uint8_t* bytes = frame;
++    uint8_t* bytes_max = frame + sizeof(frame);
++
++    *bytes++ = picoquic_frame_type_stream_range_min | 0x04 | 0x02 | ((fin) ? 0x01 : 0);
++    if ((bytes = picoquic_frames_varint_encode(bytes, bytes_max, stream_id)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, offset)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, length)) == NULL ||
++        bytes + length > bytes_max) {
++        ret = -1;
++    }
++    else {
++        for (size_t j = 0; j < length; j++) {
++            *bytes++ = (uint8_t)(offset + j);
++        }
++        ret = reset_after_fin_decode(cnx, frame, bytes - frame, simulated_time);
++    }
++    return ret;
++}
++
++int reset_stream_at_fin_test(void)
++{
++    uint64_t simulated_time = 0;
++    uint64_t loss_mask = 0;
++    picoquic_test_tls_api_ctx_t* test_ctx = NULL;
++    picoquic_cnx_t* cnx = NULL;
++    int ret = tls_api_init_ctx(&test_ctx, PICOQUIC_INTERNAL_TEST_VERSION_1,
++        PICOQUIC_TEST_SNI, PICOQUIC_TEST_ALPN, &simulated_time, NULL, NULL, 0, 0, 0);
++
++    if (ret == 0) {
++        ret = tls_api_connection_loop(test_ctx, &loss_mask, 0, &simulated_time);
++    }
++    if (ret == 0 && (cnx = test_ctx->cnx_server) == NULL) {
++        ret = -1;
++    }
++    if (ret == 0) {
++        cnx->is_reset_stream_at_enabled = 1;
++    }
++    /* With and without the FIN, on a bidirectional and on a unidirectional stream: bytes 4 to 8 arrive
++     * first, then RESET_STREAM_AT with final and reliable size 8, then bytes 0 to 4. */
++    for (int i = 0; ret == 0 && i < 4; i++) {
++        int has_fin = i / 2;
++        uint64_t stream_id = 4 * (uint64_t)(i / 2) + 2 * (uint64_t)(i % 2);
++        reliable_fin_ctx_t ctx = { 0 };
++
++        picoquic_set_callback(cnx, reliable_fin_callback, &ctx);
++        if ((ret = reliable_fin_receive(cnx, stream_id, 4, 4, has_fin, simulated_time)) == 0 &&
++            (ret = reset_credit_reset_at(cnx, stream_id, 8, 8, simulated_time)) == 0) {
++            ret = reliable_fin_receive(cnx, stream_id, 0, 4, 0, simulated_time);
++        }
++        if (ret == 0 && (ctx.nb_bytes != 8 || ctx.is_out_of_order || ctx.nb_fin != has_fin || ctx.nb_reset != 1 - has_fin)) {
++            DBG_PRINTF("Stream %" PRIu64 ", FIN %d: %" PRIu64 " bytes%s, %d FIN, %d resets", stream_id, has_fin,
++                ctx.nb_bytes, (ctx.is_out_of_order) ? " out of order" : "", ctx.nb_fin, ctx.nb_reset);
++            ret = -1;
++        }
++    }
++
++    if (test_ctx != NULL) {
++        tls_api_delete_ctx(test_ctx);
++    }
++    return ret;
++}
++
++/* Receive RESET_STREAM_AT with the given final and reliable sizes. */
++static int reset_credit_reset_at(picoquic_cnx_t* cnx, uint64_t stream_id, uint64_t final_size, uint64_t reliable_size, uint64_t simulated_time)
++{
++    int ret = 0;
++    uint8_t frame[32];
++    uint8_t* bytes = frame;
++    uint8_t* bytes_max = frame + sizeof(frame);
++
++    if ((bytes = picoquic_frames_varint_encode(bytes, bytes_max, picoquic_frame_type_reset_stream_at)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, stream_id)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, 0x17)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, final_size)) == NULL ||
++        (bytes = picoquic_frames_varint_encode(bytes, bytes_max, reliable_size)) == NULL) {
++        ret = -1;
++    }
++    else {
++        ret = reset_after_fin_decode(cnx, frame, bytes - frame, simulated_time);
++    }
++    return ret;
++}
+diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
+index 058956bb..e2569a14 100644
+--- a/picoquictest/picoquictest.h
++++ b/picoquictest/picoquictest.h
+@@ -450,6 +450,8 @@ int reset_loop_test(void);
+ int reset_stream_at_basic_test(void);
+ int reset_stream_at_limit_test(void);
+ int reset_stream_at_loss_test(void);
++int reset_stream_at_early_test(void);
++int reset_stream_at_fin_test(void);
+ int stream_data_nodes_test(void);
+ int stream_data_nodes_attack_test(void);
+ int stream_data_nodes_window_test(void);

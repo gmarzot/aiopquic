@@ -2,6 +2,11 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: once a peer's reset of a stream reaches the application, no data or FIN of that stream follows it, and a FIN that arrives after the reset lets the stream close (picoquic #2444).
+- Fix: a RESET_STREAM_AT whose reliable size exceeds its final size closes the connection with FRAME_ENCODING_ERROR instead of leaving the stream open, holding its stream credit (picoquic #2443).
+- Fix: a stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN, not a reset (picoquic #2440).
+- A reset below the bytes already received, data past a reset's final size, a FIN that differs from it, and a FIN below the bytes already received close the connection with FINAL_SIZE_ERROR (RFC 9000 §4.5) (picoquic #2412).
+- WebTransport: a peer can hold at most 1 MiB of partly received HTTP/3 frames per connection; past that the connection closes with H3_EXCESSIVE_LOAD. A stream reset frees its partial frame (picoquic #2418).
 - Cubic on a path with packet loss: about 20% less throughput than 0.7.x, and a higher p99 latency, since picoquic e0e540dc. BBR is not affected.
 - `workers=N` servers: a connection stays on its worker when the client's address changes (NAT rebinding, migration); with N workers about (N-1)/N of them were closed by another worker's stateless reset. Workers issue connection IDs that a socket filter on the port maps to them.
 - Fix: `connect()` no longer waits forever when the local port picked for it is in use on IPv6, and a server on all addresses no longer comes up without a worker for the same reason: another port is tried, and `OSError` raised if none is free. `connect()` from a `local_port` in use raises it too.
