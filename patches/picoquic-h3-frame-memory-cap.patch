@@ -1,0 +1,341 @@
+diff --git a/UnitTest1/unittest1.cpp b/UnitTest1/unittest1.cpp
+index 56d48129..c7d2ef2a 100644
+--- a/UnitTest1/unittest1.cpp
++++ b/UnitTest1/unittest1.cpp
+@@ -5209,6 +5209,12 @@ namespace UnitTest1
+             Assert::AreEqual(ret, 0);
+         }
+ 
++        TEST_METHOD(h3zero_frame_budget) {
++            int ret = h3zero_frame_budget_test();
++
++            Assert::AreEqual(ret, 0);
++        }
++
+         TEST_METHOD(h3zero_uri) {
+             int ret = h3zero_uri_test();
+ 
+diff --git a/doc/memory.md b/doc/memory.md
+index db8f4441..904372a2 100644
+--- a/doc/memory.md
++++ b/doc/memory.md
+@@ -171,7 +171,14 @@ the stransmission of the frame. That will force the server to hold on
+ 64KB of data for each stream, and that memory could be held until the
+ server decides to close the connection.
+ 
+-This attack can be mitigated by limiting the number of streams that the
++h3zero bounds this attack with a per connection budget,
++`H3ZERO_MAX_FRAME_BYTES_HELD` (1048576 bytes): the sum of the buffers allocated for frames
++not yet fully received. A frame that would exceed the budget causes the connection
++to close with the error H3_EXCESSIVE_LOAD. The buffer is released when the frame
++is complete, or when the peer resets the stream. An attacker can thus hold at
++most 1048576 bytes per connection, but could still open many connections.
++
++The attack can also be mitigated by limiting the number of streams that the
+ pear can open, using the `initial_max_streams_bidi` and `initial_max_streams_uni`
+ transport pararameters during the connection setup. These two parameters
+ are set by default to 512, and the attacker can cause at most the allocation of 32MB per
+diff --git a/picohttp/h3zero.h b/picohttp/h3zero.h
+index 9e40bccf..615310aa 100644
+--- a/picohttp/h3zero.h
++++ b/picohttp/h3zero.h
+@@ -56,6 +56,7 @@ extern "C" {
+ #define H3ZERO_USER_AGENT_STRING "H3Zero/1.0"
+ 
+ #define H3ZERO_MAX_FIELD_SECTION_SIZE 0x10000
++#define H3ZERO_MAX_FRAME_BYTES_HELD 0x100000 /* per connection, buffers of frames not yet fully received */
+ #define H3ZERO_WEBTRANSPORT_H3_PROTOCOL "webtransport-h3"
+ #define H3ZERO_WEBTRANSPORT_H3_PROTOCOL_OLD "webtransport"
+ 
+@@ -304,6 +305,7 @@ typedef struct st_h3zero_data_stream_state_t {
+     h3zero_header_parts_t trailer;
+     uint64_t stream_type;
+     uint8_t * current_frame;
++    size_t current_frame_size; /* bytes allocated for current_frame, counted in h3_ctx->frame_bytes_held */
+     uint64_t current_frame_type;
+     uint64_t current_frame_length;
+     uint64_t current_frame_read;
+diff --git a/picohttp/h3zero_common.c b/picohttp/h3zero_common.c
+index 19fbcacc..103d510b 100644
+--- a/picohttp/h3zero_common.c
++++ b/picohttp/h3zero_common.c
+@@ -89,6 +89,7 @@ static void picohttp_clear_stream_ctx(h3zero_stream_ctx_t* stream_ctx)
+ 	}
+ 
+ 	if (stream_ctx->is_h3) {
++		h3zero_free_current_frame(&stream_ctx->ps.stream_state);
+ 		h3zero_delete_data_stream_state(&stream_ctx->ps.stream_state);
+ 	}
+ 	else {
+@@ -344,23 +345,47 @@ int h3zero_protocol_init_safe(picoquic_cnx_t* cnx, h3zero_callback_ctx_t* ctx)
+ 	return ret;
+ }
+ 
+-const uint8_t* h3zero_load_frame_content(const uint8_t* bytes, const uint8_t* bytes_max,
+-	h3zero_data_stream_state_t* stream_state, uint64_t* error_found)
++/* Allocate the buffer of the current frame, within the size limit and the connection budget */
++int h3zero_alloc_current_frame(h3zero_data_stream_state_t* stream_state, uint64_t* error_found)
+ {
+-	size_t available = bytes_max - bytes;
++	int ret = -1;
++	h3zero_callback_ctx_t* h3_ctx = stream_state->h3_ctx;
+ 
+-	if (stream_state->current_frame_length > H3ZERO_MAX_FIELD_SECTION_SIZE) {
+-		/* error, excessive load */
++	if (stream_state->current_frame_length > H3ZERO_MAX_FIELD_SECTION_SIZE ||
++		(h3_ctx != NULL && h3_ctx->frame_bytes_held + stream_state->current_frame_length > H3ZERO_MAX_FRAME_BYTES_HELD)) {
+ 		*error_found = H3ZERO_EXCESSIVE_LOAD;
+-		return NULL;
+ 	}
+-	else if (stream_state->current_frame == NULL) {
+-		stream_state->current_frame = (uint8_t*)malloc((size_t)stream_state->current_frame_length);
++	else if ((stream_state->current_frame = (uint8_t*)malloc((size_t)stream_state->current_frame_length)) == NULL) {
++		*error_found = H3ZERO_INTERNAL_ERROR;
++	}
++	else {
++		stream_state->current_frame_size = (size_t)stream_state->current_frame_length;
++		if (h3_ctx != NULL) {
++			h3_ctx->frame_bytes_held += stream_state->current_frame_size;
++		}
++		ret = 0;
+ 	}
++	return ret;
++}
+ 
+-	if (stream_state->current_frame == NULL) {
+-		/* error, internal error */
+-		*error_found = H3ZERO_INTERNAL_ERROR;
++void h3zero_free_current_frame(h3zero_data_stream_state_t* stream_state)
++{
++	if (stream_state->current_frame != NULL) {
++		free(stream_state->current_frame);
++		stream_state->current_frame = NULL;
++		if (stream_state->h3_ctx != NULL) {
++			stream_state->h3_ctx->frame_bytes_held -= stream_state->current_frame_size;
++		}
++		stream_state->current_frame_size = 0;
++	}
++}
++
++const uint8_t* h3zero_load_frame_content(const uint8_t* bytes, const uint8_t* bytes_max,
++	h3zero_data_stream_state_t* stream_state, uint64_t* error_found)
++{
++	size_t available = bytes_max - bytes;
++
++	if (stream_state->current_frame == NULL && h3zero_alloc_current_frame(stream_state, error_found) != 0) {
+ 		return NULL;
+ 	}
+ 	if (stream_state->current_frame_read + available > stream_state->current_frame_length) {
+@@ -395,10 +420,7 @@ static void h3zero_reset_control_stream_state(h3zero_data_stream_state_t* stream
+ 	stream_state->current_frame_type = UINT64_MAX;
+ 	stream_state->current_frame_length = UINT64_MAX;
+ 	stream_state->current_frame_read = 0;
+-	if (stream_state->current_frame != NULL) {
+-		free(stream_state->current_frame);
+-		stream_state->current_frame = NULL;
+-	}
++	h3zero_free_current_frame(stream_state);
+ }
+ 
+ static int h3zero_on_settings_received(h3zero_callback_ctx_t* ctx, uint64_t* error_found,
+@@ -804,16 +826,7 @@ static uint8_t* h3zero_parse_frame_prefix(uint8_t* bytes, uint8_t* bytes_max,
+ uint8_t* h3zero_parse_header_frame(uint8_t* bytes, size_t available,
+ 	h3zero_data_stream_state_t* stream_state, uint64_t* error_found)
+ {
+-	if (stream_state->current_frame == NULL) {
+-        if (stream_state->current_frame_length > H3ZERO_MAX_FIELD_SECTION_SIZE) {
+-            /* error, excessive load */
+-            *error_found = H3ZERO_EXCESSIVE_LOAD;
+-            return NULL;
+-        }
+-		stream_state->current_frame = (uint8_t*)malloc((size_t)stream_state->current_frame_length);
+-	}
+-	if (stream_state->current_frame == NULL) {
+-		*error_found = H3ZERO_INTERNAL_ERROR;
++	if (stream_state->current_frame == NULL && h3zero_alloc_current_frame(stream_state, error_found) != 0) {
+ 		bytes = NULL;
+ 	}
+ 	else {
+@@ -838,8 +851,7 @@ uint8_t* h3zero_parse_header_frame(uint8_t* bytes, size_t available,
+ 			/* free resource */
+ 			stream_state->frame_prefix_parsed = 0;
+ 			stream_state->frame_header_read = 0;
+-			free(stream_state->current_frame);
+-			stream_state->current_frame = NULL;
++			h3zero_free_current_frame(stream_state);
+ 		}
+ 	}
+ 	return bytes;
+@@ -2071,6 +2083,10 @@ int h3zero_callback(picoquic_cnx_t* cnx,
+ 				stream_ctx = h3zero_find_stream(ctx, stream_id);
+ 			}
+ 			if (stream_ctx != NULL) {
++				if (stream_ctx->is_h3 && fin_or_event == picoquic_callback_stream_reset) {
++					/* No more bytes will arrive: release the buffer of a partial frame */
++					h3zero_free_current_frame(&stream_ctx->ps.stream_state);
++				}
+ 				if (stream_ctx->path_callback != NULL) {
+ 					/* reset post callback. */
+ 					ret = stream_ctx->path_callback(cnx, NULL, 0, (fin_or_event == picoquic_callback_stream_reset)?
+diff --git a/picohttp/h3zero_common.h b/picohttp/h3zero_common.h
+index adc3a271..1f525ab9 100644
+--- a/picohttp/h3zero_common.h
++++ b/picohttp/h3zero_common.h
+@@ -165,6 +165,8 @@ extern "C" {
+         h3zero_data_stream_state_t * stream_state, size_t * available_data, uint64_t * error_found);
+ 
+     void h3zero_delete_data_stream_state(h3zero_data_stream_state_t * stream_state);
++    int h3zero_alloc_current_frame(h3zero_data_stream_state_t* stream_state, uint64_t* error_found);
++    void h3zero_free_current_frame(h3zero_data_stream_state_t* stream_state);
+ 
+     void* picohttp_stream_node_value(picosplay_node_t* node);
+     void h3zero_init_stream_tree(picosplay_tree_t* h3_stream_tree);
+@@ -240,6 +242,8 @@ extern "C" {
+         uint64_t remote_control_stream_id;
+         /* Number of concurrent WT connections for the connection */
+         int nb_wt_connections;
++        /* Bytes held in buffers of frames not yet fully received, see H3ZERO_MAX_FRAME_BYTES_HELD */
++        uint64_t frame_bytes_held;
+         /* Flag  and variables used by clients*/
+         unsigned int no_disk : 1;
+         unsigned int no_print : 1;
+diff --git a/picohttp_t/picohttp_t.c b/picohttp_t/picohttp_t.c
+index e9712f01..5a7cd4e8 100644
+--- a/picohttp_t/picohttp_t.c
++++ b/picohttp_t/picohttp_t.c
+@@ -137,6 +137,7 @@ static const picoquic_test_def_t test_table[] = {
+     { "h3zero_parse_qpack", h3zero_parse_qpack_test },
+     { "h3zero_prepare_qpack", h3zero_prepare_qpack_test },
+     { "h3zero_user_agent", h3zero_user_agent_test },
++    { "h3zero_frame_budget", h3zero_frame_budget_test },
+     { "h3zero_wt_protocol_response", h3zero_wt_protocol_response_test },
+     { "h3zero_uri", h3zero_uri_test },
+     { "h3zero_url_template", h3zero_url_template_test },
+diff --git a/picoquictest/h3zerotest.c b/picoquictest/h3zerotest.c
+index dadf4382..87d7d871 100644
+--- a/picoquictest/h3zerotest.c
++++ b/picoquictest/h3zerotest.c
+@@ -5718,3 +5718,111 @@ int h3zero_wt_protocol_response_test(void)
+     h3zero_release_header_parts(&parts);
+     return ret;
+ }
++
++/* Partial HEADERS frames hold buffers of their declared length (issue 2303).
++ * Check that the server counts them, releases them when the client resets the
++ * streams, and closes the connection with H3_EXCESSIVE_LOAD past the budget. */
++static int h3zero_frame_budget_send_partial(picoquic_cnx_t* cnx, uint64_t first_stream, int nb_streams)
++{
++    /* HEADERS frame of declared length 0x10000, and a single byte of content */
++    uint8_t partial_header[] = { h3zero_frame_header, 0x80, 0x01, 0x00, 0x00, 0x00 };
++    int ret = 0;
++
++    for (int i = 0; ret == 0 && i < nb_streams; i++) {
++        ret = picoquic_add_to_stream(cnx, first_stream + 4 * (uint64_t)i, partial_header, sizeof(partial_header), 0);
++    }
++    return ret;
++}
++
++static int h3zero_frame_budget_wait(picoquic_test_tls_api_ctx_t* test_ctx, uint64_t* simulated_time,
++    uint64_t expected_held, int wait_for_close)
++{
++    int ret = 0;
++    int nb_trials = 0;
++    int is_done = 0;
++
++    while (ret == 0 && !is_done) {
++        int was_active = 0;
++        h3zero_callback_ctx_t* h3_ctx = (test_ctx->cnx_server == NULL) ? NULL :
++            (h3zero_callback_ctx_t*)picoquic_get_callback_context(test_ctx->cnx_server);
++
++        if (wait_for_close) {
++            is_done = picoquic_get_cnx_state(test_ctx->cnx_client) == picoquic_state_disconnected;
++        }
++        else {
++            is_done = h3_ctx != NULL && h3_ctx->frame_bytes_held == expected_held;
++        }
++        if (!is_done) {
++            if (++nb_trials > 10000) {
++                ret = -1;
++            }
++            else {
++                ret = tls_api_one_sim_round(test_ctx, simulated_time, 0, &was_active);
++            }
++        }
++    }
++    return ret;
++}
++
++int h3zero_frame_budget_test(void)
++{
++    uint64_t simulated_time = 0;
++    uint64_t loss_mask = 0;
++    picoquic_test_tls_api_ctx_t* test_ctx = NULL;
++    picoquic_demo_callback_ctx_t callback_ctx;
++    picoquic_connection_id_t initial_cid = { {0x68, 0xb0, 0xd9, 0xe7, 0, 0, 0, 0}, 8 };
++    int nb_within = (int)(H3ZERO_MAX_FRAME_BYTES_HELD / H3ZERO_MAX_FIELD_SECTION_SIZE);
++    int ret = picoquic_demo_client_initialize_context(&callback_ctx, NULL, 0, PICOHTTP_ALPN_H3_LATEST, 0, 0);
++
++    callback_ctx.out_dir = NULL;
++    callback_ctx.no_print = 1;
++    if (ret == 0) {
++        ret = tls_api_init_ctx_ex(&test_ctx, PICOQUIC_INTERNAL_TEST_VERSION_1,
++            PICOQUIC_TEST_SNI, PICOHTTP_ALPN_H3_LATEST, &simulated_time, NULL, NULL, 0, 1, 0, &initial_cid);
++    }
++    if (ret == 0 && (test_ctx == NULL || test_ctx->cnx_client == NULL || test_ctx->qserver == NULL)) {
++        ret = -1;
++    }
++    if (ret == 0) {
++        picoquic_set_alpn_select_fn_v2(test_ctx->qserver, picoquic_demo_server_callback_select_alpn);
++        picoquic_set_default_callback(test_ctx->qserver, h3zero_callback, NULL);
++        picoquic_set_callback(test_ctx->cnx_client, picoquic_demo_client_callback, &callback_ctx);
++        ret = picoquic_start_client_cnx(test_ctx->cnx_client);
++    }
++    if (ret == 0) {
++        ret = tls_api_connection_loop(test_ctx, &loss_mask, 0, &simulated_time);
++    }
++    /* Exactly the budget: the server holds it all, and keeps the connection */
++    if (ret == 0) {
++        ret = h3zero_frame_budget_send_partial(test_ctx->cnx_client, 0, nb_within);
++    }
++    if (ret == 0 && h3zero_frame_budget_wait(test_ctx, &simulated_time, H3ZERO_MAX_FRAME_BYTES_HELD, 0) != 0) {
++        DBG_PRINTF("%s", "Server does not hold the expected frame bytes");
++        ret = -1;
++    }
++    /* Reset by the client: the buffers are released */
++    for (int i = 0; ret == 0 && i < nb_within; i++) {
++        ret = picoquic_reset_stream(test_ctx->cnx_client, 4 * (uint64_t)i, 0);
++    }
++    if (ret == 0 && h3zero_frame_budget_wait(test_ctx, &simulated_time, 0, 0) != 0) {
++        DBG_PRINTF("%s", "Frame bytes not released after stream reset");
++        ret = -1;
++    }
++    /* One more than the budget: the server closes the connection */
++    if (ret == 0) {
++        ret = h3zero_frame_budget_send_partial(test_ctx->cnx_client, 4 * (uint64_t)nb_within, nb_within + 1);
++    }
++    if (ret == 0 && h3zero_frame_budget_wait(test_ctx, &simulated_time, 0, 1) != 0) {
++        DBG_PRINTF("%s", "Connection not closed past the budget");
++        ret = -1;
++    }
++    if (ret == 0 && picoquic_get_application_error(test_ctx->cnx_client) != H3ZERO_EXCESSIVE_LOAD) {
++        DBG_PRINTF("Expected H3_EXCESSIVE_LOAD, got 0x%" PRIx64, picoquic_get_application_error(test_ctx->cnx_client));
++        ret = -1;
++    }
++    picoquic_demo_client_delete_context(&callback_ctx);
++    if (test_ctx != NULL) {
++        tls_api_delete_ctx(test_ctx);
++    }
++    return ret;
++}
+diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
+index 76e209e8..8c0f126a 100644
+--- a/picoquictest/picoquictest.h
++++ b/picoquictest/picoquictest.h
+@@ -548,6 +548,7 @@ int h3zero_varint_decode_error_test(void);
+ int h3zero_parse_qpack_test(void);
+ int h3zero_prepare_qpack_test(void);
+ int h3zero_user_agent_test(void);
++int h3zero_frame_budget_test(void);
+ int h3zero_uri_test(void);
+ int h3zero_url_template_test(void);
+ int h3zero_null_sni_test(void);
