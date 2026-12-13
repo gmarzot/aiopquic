@@ -191,9 +191,9 @@ class QuicConnection:
         # with bytes still queued (pruned once empty).
         self._tx_open: dict[int, int] = {}
         self._tx_fin: dict[int, int] = {}
-        # Streams reset_stream() took out of _stream_ctxs, until
-        # STREAM_DESTROY: stream_id -> sc. Writes to them raise.
-        self._tx_reset: dict[int, int] = {}
+        # Streams reset here or stopped by the peer, out of _stream_ctxs
+        # until STREAM_DESTROY: stream_id -> sc. Writes to them raise.
+        self._tx_gone: dict[int, int] = {}
         # Set once _destroy_stream_ctxs ran: an sc named by a later event
         # is no longer ours to adopt.
         self._stream_ctxs_dropped = False
@@ -462,6 +462,7 @@ class QuicConnection:
         elif evt_type == _EVT_STOP_SENDING:
             self._adopt_stream_ctx(stream_id, _stream_ctx_ptr)
             stream_ctx_mark_gone(_stream_ctx_ptr)
+            self._drop_stream_tx(stream_id)
             self._events.append(StopSendingReceived(
                 stream_id=stream_id,
                 error_code=error_code,
@@ -545,23 +546,22 @@ class QuicConnection:
             # here after this batch.
             stream_ctx_mark_gone(_stream_ctx_ptr)
             self._sc_owned.discard(_stream_ctx_ptr)
-            self._stream_retired(stream_id)
+            self._drop_stream_tx(stream_id)
+            self._tx_gone.pop(stream_id, None)
 
     def _drop_stream_tx(self, stream_id: int) -> None:
-        """Wake a producer parked on this stream's drain Event, then drop
-        the Event and the stream from the queued-bytes sum. Without the
-        wake the producer holds an Event nothing will set again."""
+        """The stream takes no more writes: wake a producer parked on its
+        drain Event, drop the Event, and take the stream out of the
+        queued-bytes sum and of _stream_ctxs. Without the wake the producer
+        holds an Event nothing will set again."""
         ev = self._stream_tx_drain_events.pop(stream_id, None)
         if ev is not None:
             ev.set()
         self._tx_open.pop(stream_id, None)
         self._tx_fin.pop(stream_id, None)
-
-    def _stream_retired(self, stream_id: int) -> None:
-        """picoquic released the stream: forget it."""
-        self._drop_stream_tx(stream_id)
-        self._stream_ctxs.pop(stream_id, None)
-        self._tx_reset.pop(stream_id, None)
+        sc = self._stream_ctxs.pop(stream_id, None)
+        if sc is not None:
+            self._tx_gone[stream_id] = sc
 
     def get_tx_data_drain_event(self, stream_id: int) -> asyncio.Event:
         """Return the asyncio.Event signalling that the picoquic
@@ -781,6 +781,7 @@ class QuicConnection:
         elif evt_type == _EVT_STOP_SENDING:
             self._adopt_stream_ctx(stream_id, stream_ctx_ptr)
             stream_ctx_mark_gone(stream_ctx_ptr)
+            self._drop_stream_tx(stream_id)
             self._events.append(StopSendingReceived(
                 stream_id=stream_id, error_code=error_code,
             ))
@@ -835,7 +836,8 @@ class QuicConnection:
         elif evt_type == _EVT_STREAM_DESTROY:
             stream_ctx_mark_gone(stream_ctx_ptr)
             self._sc_owned.discard(stream_ctx_ptr)
-            self._stream_retired(stream_id)
+            self._drop_stream_tx(stream_id)
+            self._tx_gone.pop(stream_id, None)
 
     def _get_or_create_stream_ctx(self, stream_id: int) -> int:
         """Lazy-allocate the per-stream wrapper. Both TX and RX paths
@@ -848,8 +850,8 @@ class QuicConnection:
             return 0
         sc = self._stream_ctxs.get(stream_id)
         if sc is None:
-            if stream_id in self._tx_reset:
-                raise ConnectionError(f"stream {stream_id} was reset")
+            if stream_id in self._tx_gone:
+                raise ConnectionError(f"stream {stream_id} is gone")
             sc = stream_ctx_create()
             self._stream_ctxs[stream_id] = sc
             self._sc_owned.add(sc)
@@ -859,7 +861,7 @@ class QuicConnection:
         if sc and not self._stream_ctxs_dropped:
             self._sc_owned.add(sc)
             if (stream_id not in self._stream_ctxs
-                    and stream_id not in self._tx_reset):
+                    and stream_id not in self._tx_gone):
                 self._stream_ctxs[stream_id] = sc
 
     def _destroy_stream_ctxs(self) -> None:
@@ -870,7 +872,7 @@ class QuicConnection:
         self._stream_ctxs.clear()
         self._tx_open.clear()
         self._tx_fin.clear()
-        self._tx_reset.clear()
+        self._tx_gone.clear()
         for sc in self._sc_owned:
             stream_ctx_mark_gone(sc)
             stream_ctx_destroy(sc)
@@ -895,7 +897,8 @@ class QuicConnection:
         `chain` (with `order`, default 0) set_stream_chain() ahead of
         these bytes, in one event on a stream's first write.
 
-        Raises ConnectionError on a stream reset_stream() reset.
+        Raises ConnectionError on a stream reset here or stopped by the
+        peer, until picoquic retires it.
 
         Post-close: returns cleanly without committing or raising.
         Mirrors the WT-side self-protective gate so producers racing
@@ -988,8 +991,8 @@ class QuicConnection:
         # run-ahead that per-stream caps miss under short-stream churn
         # (fresh stream = fresh budget).
         if stream_id not in self._stream_ctxs:
-            if stream_id in self._tx_reset:
-                raise ConnectionError(f"stream {stream_id} was reset")
+            if stream_id in self._tx_gone:
+                raise ConnectionError(f"stream {stream_id} is gone")
             cap = getattr(self._configuration, 'tx_max_queued_bytes',
                           4 * 1024 * 1024)
             if (cap and tx_data_bytes_queued() > cap
@@ -1034,14 +1037,12 @@ class QuicConnection:
             if self._closed:
                 await asyncio.sleep(0)
                 return
-            # A reset or STREAM_DESTROY took the stream's Event while we
-            # waited; a retry would allocate a fresh sc for a stream
-            # picoquic no longer has.
+            # A reset, STOP_SENDING or STREAM_DESTROY took the stream's
+            # Event while we waited; a retry would allocate a fresh sc for
+            # a stream picoquic no longer has.
             if (sc_event is not None
                     and self._stream_tx_drain_events.get(stream_id) is not sc_event):
-                if stream_id in self._tx_reset:
-                    raise ConnectionError(f"stream {stream_id} was reset")
-                return
+                raise ConnectionError(f"stream {stream_id} is gone")
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
             # event, NOT the per-stream sc->tx event (which is only
@@ -1293,7 +1294,7 @@ class QuicConnection:
         if not 0 <= reliable_size <= 0xFFFFFFFF:
             raise ValueError("reset_stream: reliable_size out of range")
         sc = (self._stream_ctxs.get(stream_id)
-              or self._tx_reset.get(stream_id, 0))
+              or self._tx_gone.get(stream_id, 0))
         stream_ctx_mark_gone(sc)
         self._transport.push_tx_event(
             _TX_STREAM_RESET, stream_id,
@@ -1302,9 +1303,6 @@ class QuicConnection:
             aux=reliable_size,
         )
         self._drop_stream_tx(stream_id)
-        if sc:
-            self._stream_ctxs.pop(stream_id, None)
-            self._tx_reset[stream_id] = sc
         self._transport.wake_up()
 
     def reset_stream_at_negotiated(self) -> bool:
@@ -1323,7 +1321,7 @@ class QuicConnection:
         Ask only about streams written to, e.g. after FIN: a stream is
         not tracked until its first write, so asking earlier reads True."""
         return self._closed or (stream_id not in self._stream_ctxs
-                                and stream_id not in self._tx_reset)
+                                and stream_id not in self._tx_gone)
 
     def stop_stream(self, stream_id: int, error_code: int) -> None:
         """Send STOP_SENDING on a stream. On a stream we only send on, the
@@ -1332,7 +1330,7 @@ class QuicConnection:
             _TX_STOP_SENDING, stream_id,
             error_code=error_code, cnx_ptr=self._cnx_ptr,
             stream_ctx=(self._stream_ctxs.get(stream_id)
-                        or self._tx_reset.get(stream_id, 0)),
+                        or self._tx_gone.get(stream_id, 0)),
         )
         self._transport.wake_up()
 

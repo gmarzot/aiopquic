@@ -37,7 +37,8 @@ from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
 from aiopquic.quic.configuration import QuicConfiguration
-from aiopquic.quic.connection import QuicConnection, _EVT_STREAM_DESTROY
+from aiopquic.quic.connection import (
+    QuicConnection, _EVT_STOP_SENDING, _EVT_STREAM_DESTROY)
 from aiopquic.quic.events import StreamDataReceived
 
 CERTS_DIR = os.path.join(
@@ -222,10 +223,14 @@ class _IdleTransport:
 
 
 @pytest.mark.asyncio
-async def test_stream_destroy_releases_a_parked_drained_writer():
-    """An engine-routed STREAM_DESTROY wakes a writer parked in
-    send_stream_data_drained, and the woken writer returns instead of
-    retrying on the retired stream, which would allocate a fresh sc."""
+@pytest.mark.parametrize("evt", [_EVT_STREAM_DESTROY, _EVT_STOP_SENDING],
+                         ids=["destroy", "stop-sending"])
+@pytest.mark.parametrize("route", ["engine", "client"])
+async def test_gone_stream_releases_a_parked_drained_writer(evt, route):
+    """A STREAM_DESTROY or STOP_SENDING wakes a writer parked in
+    send_stream_data_drained, and the woken writer raises ConnectionError
+    instead of retrying on the gone stream, which would allocate a fresh
+    sc."""
     quic = QuicConnection(configuration=QuicConfiguration(
         is_client=False, tx_max_queued_bytes=0))
     quic._transport = _IdleTransport()
@@ -243,8 +248,12 @@ async def test_stream_destroy_releases_a_parked_drained_writer():
         await asyncio.sleep(0)
     assert sends == [stream_id] and not writer.done()
 
-    quic._enqueue_raw(_EVT_STREAM_DESTROY, stream_id, None, False, 0, 0)
-    await asyncio.wait_for(writer, 1.0)
+    if route == "engine":
+        quic._enqueue_raw(evt, stream_id, None, False, 0, 0)
+    else:
+        quic._handle_raw_event(evt, stream_id, None, False, 0, 0, 0, 0)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(writer, 1.0)
     assert sends == [stream_id]
 
 
