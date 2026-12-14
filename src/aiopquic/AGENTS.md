@@ -259,8 +259,12 @@ Its streams can then join a `DestSet` for the writes after the first.
 
 ## picoquic patches
 
-`build.sh --native` applies `patches/*.patch`, skipping any already applied. A patch that neither
-applies nor reverse-applies stops the build: drop or regenerate it.
+`build.sh --native` applies `patches/*.patch` in name order and stamps the set it applied in
+`third_party/picoquic/.aiopquic-patches`. When the set, the submodule commit or the patched files
+change, the files the patches touch are restored to the submodule's HEAD and the whole set applied
+again, so a patch may rewrite an earlier one's lines; uncommitted edits to those files are lost
+(the restored files are listed). A patch that reverse-applies is in upstream and skipped; one that
+does neither stops the build: drop or regenerate it.
 
 | Patch | What it does | Fate |
 |---|---|---|
@@ -270,10 +274,15 @@ applies nor reverse-applies stops the build: drop or regenerate it.
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
 | `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Upstream candidate |
-| `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Local |
+| `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Merged upstream (#2437, #2439): drop at the next sync |
 | `picoquic-reset-at-ack-delete` | The ack of a RESET_STREAM_AT retires a stream we only sent on; picoquic gated it on the receive-side `consumed_offset`, so the stream stayed until the connection closed | Local |
-| `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Local |
+| `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Merged upstream (#2435): drop at the next sync |
 | `picoquic-reset-stream-credit` | A peer's reset stream returns its stream credit once what the reset guarantees is read; picoquic waited for the final size, so lost bytes kept the credit until the connection could open no more streams | Merged upstream: drop at the next sync |
+| `picoquic-h3-frame-memory-cap` | A WebTransport peer holds at most 1 MiB of partly received HTTP/3 frames per connection, then H3_EXCESSIVE_LOAD; a reset frees its partial frame (upstream #2418) | Merged upstream: drop at the next sync |
+| `picoquic-reset-stream-final-size` | Final size checks of RFC 9000 §4.5 on resets, data and FIN close with FINAL_SIZE_ERROR (upstream #2412) | Merged upstream: drop at the next sync |
+| `picoquic-reset-stream-reliable-fin` | A stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN (upstream #2440) | Merged upstream: drop at the next sync |
+| `picoquic-reset-stream-reliable-size` | A RESET_STREAM_AT whose reliable size exceeds its final size closes with FRAME_ENCODING_ERROR instead of holding the stream and its credit (upstream #2443) | Merged upstream: drop at the next sync |
+| `picoquic-reset-stream-signal-order` | No data or FIN of a stream reaches the application after its reset; a FIN after a reset lets it close (upstream #2444) | Merged upstream: drop at the next sync |
 | `picoquic-stale-repeat` | Lost data that no longer needs repeating does not end the send round before a ready stream is served; picoquic stopped there with no wake set, so the stream waited for the next event | Local |
 | `picoquic-stop-sending-error-getter` | `picoquic_get_remote_stop_sending_error()` returns the code of a received STOP_SENDING | Local |
 
