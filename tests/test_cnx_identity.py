@@ -1,0 +1,190 @@
+"""A connection's cnx_ptr names that connection only, also once picoquic
+has freed it and a later connection got its address: what was queued for
+the old one is dropped, never applied to the new one."""
+import os
+import sys
+import time
+
+import pytest
+
+try:
+    from .test_loopback import (
+        ALPN, CA_FILE, CERT_FILE, SNI, SPSC_EVT_ALMOST_READY, SPSC_EVT_APP_CLOSE,
+        SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA, SPSC_EVT_TX_CLOSE,
+        start_server, wait_for_ready,
+    )
+    from ._ports import next_port
+except ImportError:
+    from test_loopback import (
+        ALPN, CA_FILE, CERT_FILE, SNI, SPSC_EVT_ALMOST_READY, SPSC_EVT_APP_CLOSE,
+        SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA, SPSC_EVT_TX_CLOSE,
+        start_server, wait_for_ready,
+    )
+    from _ports import next_port
+
+from aiopquic._binding._transport import (
+    FANOUT_QUIC_STREAM, FANOUT_WT_STREAM, DestSet, TransportContext,
+    _cnx_address, stream_ctx_create, stream_ctx_destroy,
+)
+
+pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
+                                reason="picoquic certs not found")
+
+RING = 1 << 16
+CNXS = 8
+ROUNDS = 20
+SID = 3     # the server's first unidirectional stream
+
+
+def _wait(cond, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not cond():
+        time.sleep(0.005)
+    return cond()
+
+
+class _Pair:
+    """A server and a client transport, with what each has received."""
+
+    def __init__(self, server, client, port):
+        self.server, self.client, self.port = server, client, port
+        self.seen = []              # client events
+        self.closed = set()         # server cnxs that reported a close
+
+    def drain(self):
+        ready = []
+        for e in self.server.drain_rx():
+            if e[0] in (SPSC_EVT_ALMOST_READY, SPSC_EVT_READY) and e[5]:
+                ready.append(e[5])
+            elif e[0] in (SPSC_EVT_CLOSE, SPSC_EVT_APP_CLOSE):
+                self.closed.add(e[5])
+        self.seen += [(e[0], e[1], bytes(e[2]) if e[2] is not None else b"", e[5])
+                      for e in self.client.drain_rx()]
+        return ready
+
+    def dial(self):
+        """Open a connection; returns (server's cnx, client's cnx)."""
+        n = len(self.seen)
+        self.client.create_client_connection(
+            "127.0.0.1", self.port, sni=SNI, alpn=ALPN)
+        got = []
+
+        def ready():
+            got.extend(self.drain())
+            return got and any(e[0] == SPSC_EVT_READY and e[3] for e in self.seen[n:])
+        assert _wait(ready), "no connection"
+        return got[0], next(e[3] for e in self.seen[n:] if e[3])
+
+    def close(self, cnx):
+        """Close cnx and wait until picoquic has deleted it."""
+        self.server.push_tx_event(SPSC_EVT_TX_CLOSE, 0, cnx_ptr=cnx)
+        self.server.wake_up()
+
+        def gone():
+            self.drain()
+            return _cnx_address(cnx) == 0
+        assert _wait(gone, 15.0), "connection not deleted"
+
+    def dropped(self):
+        return self.server.counters["tx_event_dropped_dead_cnx"]
+
+    def data(self, cnx, sid):
+        return b"".join(e[2] for e in self.seen
+                        if e[0] == SPSC_EVT_STREAM_DATA and e[1:4:2] == (sid, cnx))
+
+
+@pytest.fixture
+def pair():
+    port = next_port()
+    server = start_server(port)
+    client = TransportContext()
+    client.start(port=0, alpn=ALPN, is_client=True, ca_file=CA_FILE)
+    assert wait_for_ready(client)
+    try:
+        yield _Pair(server, client, port)
+    finally:
+        client.stop()
+        server.stop()
+
+
+@pytest.fixture
+def reused(pair):
+    """(pair, old cnx, new cnx, the client's cnx of new): picoquic gave new
+    the address old had."""
+    freed = {}
+    for _ in range(ROUNDS):
+        opened = [pair.dial() for _ in range(CNXS)]
+        for new, peer in opened:
+            old = freed.get(_cnx_address(new))
+            if old is not None:
+                return pair, old, new, peer
+        freed.update((_cnx_address(new), new) for new, _ in opened)
+        for new, _ in opened:
+            pair.close(new)
+    if sys.platform == "linux":
+        pytest.fail("no address was reused")
+    pytest.skip("this allocator reused no address")
+
+
+@pytest.fixture
+def sc():
+    sc = stream_ctx_create()
+    yield sc
+    stream_ctx_destroy(sc)
+
+
+def _own_stream_works(pair, new, peer):
+    """new still sends its own first stream, and nothing but its own bytes."""
+    pair.server.tx_send_stream(new, SID, b"own")
+
+    def arrived():
+        pair.drain()
+        return len(pair.data(peer, SID)) >= 3
+    assert _wait(arrived), "the new connection's stream did not arrive"
+    assert pair.data(peer, SID) == b"own"
+
+
+def test_handles_differ_at_one_address(reused):
+    pair, old, new, _ = reused
+    assert old != new
+    assert _cnx_address(old) == 0
+    assert pair.server.peer_address(new) is not None
+
+
+@pytest.mark.parametrize("kind", [FANOUT_QUIC_STREAM, FANOUT_WT_STREAM])
+def test_fanout_to_a_freed_cnx_misses_the_new_one(reused, sc, kind):
+    pair, old, new, peer = reused
+    dests = DestSet(pair.server)
+    dests._add((pair.server, kind, old, SID, sc, RING, None))
+    before = pair.dropped()
+    assert pair.server.fanout(dests, b"stale") is None
+    assert _wait(lambda: pair.dropped() == before + 1), "mark not dropped"
+    _own_stream_works(pair, new, peer)
+
+
+def test_write_to_a_freed_cnx_misses_the_new_one(reused, sc):
+    pair, old, new, peer = reused
+    before = pair.dropped()
+    assert pair.server.tx_send_atomic(SID, b"stale", False, old, sc, RING) == 0
+    assert _wait(lambda: pair.dropped() == before + 1), "mark not dropped"
+    _own_stream_works(pair, new, peer)
+
+
+def test_close_of_a_freed_cnx_leaves_the_new_one_open(reused):
+    pair, old, new, peer = reused
+    before = pair.dropped()
+    pair.server.push_tx_event(SPSC_EVT_TX_CLOSE, 0, cnx_ptr=old)
+    pair.server.wake_up()
+    assert _wait(lambda: pair.dropped() == before + 1), "close not dropped"
+    _own_stream_works(pair, new, peer)
+    assert new not in pair.closed
+
+
+def test_last_events_of_a_cnx_carry_its_handle(pair):
+    """picoquic reports a close while it deletes the connection."""
+    cnx, _ = pair.dial()
+    pair.client.stop()
+    pair.server.stop()
+    pair.closed.update(e[5] for e in pair.server.drain_rx()
+                       if e[0] in (SPSC_EVT_CLOSE, SPSC_EVT_APP_CLOSE))
+    assert cnx in pair.closed

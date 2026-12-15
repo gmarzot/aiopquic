@@ -138,7 +138,7 @@ class QuicConnection:
       own TransportContext; calls _start_transport() then connect().
     - Engine-spawned (server side): QuicConnection(configuration=cfg,
       engine=engine, cnx_ptr=cnx). Shares engine's transport; cnx_ptr
-      is the picoquic cnx pointer for this peer. Engine routes events
+      is the transport's handle for this peer. Engine routes events
       to this connection's _events queue; no own drain.
     - Client on a shared engine: QuicConnection(configuration=cfg,
       engine=engine), then connect(). As above, but it learns its cnx

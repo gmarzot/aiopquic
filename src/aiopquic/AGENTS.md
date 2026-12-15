@@ -247,10 +247,11 @@ Its streams can then join a `DestSet` for the writes after the first.
   `aiopquic_rx_push_sc` / `aiopquic_tx_push_sc`, and release on every consume or drop path.
 - `picoquic_close_ex` borrows its reason: `ctx->close_reasons` holds it until the cnx's close or
   stateless-reset callback (not application close).
-- picoquic may free a cnx any time after its close callback. The dead-connection guard
-  (`aiopquic_cnx_is_alive()`) runs before any TX event that names a cnx and drops the event on a
-  miss; it compares addresses, so a new cnx at a freed one's address passes. WT TX events carry a
-  session and test `s->cnx` instead; ring releases bypass the guard (the cnx is only a table key).
+- picoquic may free a cnx any time after its close callback, and a new cnx can get its address. Ring
+  entries, `DestSet` entries and Python's `cnx_ptr` hold a handle instead (`aiopquic_cnx_handle()`:
+  a serial and a slot, kept in `cnx->memlog_ctx`). `aiopquic_cnx_resolve()` turns it into the live
+  cnx before any TX event that names one, or drops the event. WT TX events carry a session and test
+  `s->cnx` instead; ring releases bypass the guard (the handle is only a table key).
 - picoquic refuses a reliable size past what it has sent, so a reset with one still in `sc->tx` is
   held on `ctx->deferred_resets` and sent after the send pass that clears it; sends stop at the
   size. A cnx's held resets are dropped in its close callback, or by a once-a-second sweep.
