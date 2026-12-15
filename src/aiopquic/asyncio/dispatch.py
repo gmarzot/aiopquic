@@ -47,8 +47,7 @@ class _DualRouter:
             self._wt.route_event(ev)
             return
         if ev[0] == _EVT_CNX_STACK:
-            # The worker's routing choice. Always taken, so a new cnx
-            # reusing a freed cnx's address replaces the old entry.
+            # The worker's routing choice.
             self._is_h3[cnx_ptr] = bool(ev[3])
             return
         is_h3 = self._is_h3.get(cnx_ptr)
