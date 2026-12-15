@@ -2,7 +2,6 @@
 has freed it and a later connection got its address: what was queued for
 the old one is dropped, never applied to the new one."""
 import os
-import sys
 import time
 
 import pytest
@@ -121,9 +120,9 @@ def reused(pair):
         freed.update((_cnx_address(new), new) for new, _ in opened)
         for new, _ in opened:
             pair.close(new)
-    if sys.platform == "linux":
-        pytest.fail("no address was reused")
-    pytest.skip("this allocator reused no address")
+    if "libasan" in os.environ.get("LD_PRELOAD", ""):
+        pytest.skip("AddressSanitizer quarantines freed memory")
+    pytest.fail("no address was reused")
 
 
 @pytest.fixture
