@@ -1952,7 +1952,7 @@ static void aiopquic_chain_reorder(aiopquic_ctx_t* ctx, aiopquic_chain_t* c,
 
 /* Put sc (stream `sid`) in chain `id` at `order`; id 0 takes it out.
  * Returns 0, or a picoquic error: a stream whose FIN or reset is under
- * way joins no chain. */
+ * way, or that picoquic has retired, joins no chain. */
 static int aiopquic_chain_join(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
                                aiopquic_stream_ctx_t* sc, uint64_t sid,
                                int is_wt, uint64_t id, uint64_t order) {
@@ -1962,8 +1962,9 @@ static int aiopquic_chain_join(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
         return 0;
     }
     picoquic_stream_head_t* st = picoquic_find_stream(cnx, sid);
-    if (id != 0 && (sc->tx_reset_pending
-                    || (st != NULL && (st->fin_requested || st->reset_requested)))) {
+    int ended = st != NULL ? st->fin_requested || st->reset_requested
+                           : sid < cnx->next_stream_id[STREAM_TYPE_FROM_ID(sid)];
+    if (id != 0 && (sc->tx_reset_pending || ended)) {
         return PICOQUIC_ERROR_STREAM_ALREADY_CLOSED;
     }
     int had_data = 0;
@@ -2027,6 +2028,21 @@ static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
         free(ctx->chains);
         ctx->chains = NULL;
     }
+}
+
+/* Tell Python, once, that picoquic is done with a stream: STREAM_DESTROY
+ * gives up the stream's reference on sc. */
+static void aiopquic_stream_retire(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+                                   uint64_t stream_id,
+                                   aiopquic_stream_ctx_t* sc) {
+    if (sc->retired) return;
+    sc->retired = 1;
+    spsc_entry_t entry = {0};
+    entry.event_type = SPSC_EVT_STREAM_DESTROY;
+    entry.stream_id = stream_id;
+    entry.cnx = cnx;
+    entry.stream_ctx = sc;
+    (void)aiopquic_rx_push(ctx, &entry, NULL, 0);
 }
 
 /*
@@ -2184,12 +2200,8 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
      * lifetime ref is safe. */
     if (fin_or_event == picoquic_callback_stream_released) {
         if (stream_ctx != NULL) {
-            spsc_entry_t destroy_entry = {0};
-            destroy_entry.event_type = SPSC_EVT_STREAM_DESTROY;
-            destroy_entry.stream_id = stream_id;
-            destroy_entry.cnx = cnx;
-            destroy_entry.stream_ctx = stream_ctx;
-            (void)aiopquic_rx_push(ctx, &destroy_entry, NULL, 0);
+            aiopquic_stream_retire(ctx, cnx, stream_id,
+                                   (aiopquic_stream_ctx_t*)stream_ctx);
         }
         return 0;
     }
@@ -2645,7 +2657,8 @@ static inline const aiopquic_stream_chain_arg_t* aiopquic_tx_chain_arg(
 }
 
 /* MARK_ACTIVE on a live cnx: chain readiness for a chained csc, else
- * activate. sc is NULL for a WT stream. */
+ * activate. sc is NULL for a WT stream. A write to a stream picoquic has
+ * retired can never go out: its bytes are dropped and sc given up. */
 static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
                                         uint64_t stream_id,
                                         aiopquic_stream_ctx_t* sc,
@@ -2655,8 +2668,10 @@ static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx
     } else if (sc != NULL) {
         if (aiopquic_cnx_closing(cnx)) {
             ctx->cnt_tx_reattach_after_close++;
-        } else {
-            picoquic_mark_active_stream(cnx, stream_id, 1, sc);
+        } else if (picoquic_mark_active_stream(cnx, stream_id, 1, sc)
+                   == PICOQUIC_ERROR_STREAM_ALREADY_CLOSED) {
+            aiopquic_stream_ctx_tx_abandon(sc);
+            aiopquic_stream_retire(ctx, cnx, stream_id, sc);
         }
     } else {
         picoquic_mark_active_stream_v2(cnx, stream_id, 1);

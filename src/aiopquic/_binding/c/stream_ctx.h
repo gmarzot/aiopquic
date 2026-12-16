@@ -118,6 +118,8 @@ typedef struct {
     /* RESET_STREAM_AT waiting for its reliable bytes (worker only):
      * sends stop at tx_reliable_size, then the reset goes out. */
     uint8_t  tx_reset_pending;
+    /* STREAM_DESTROY is queued for this sc (worker only). */
+    uint8_t  retired;
     uint64_t tx_reliable_size;
     /* Stream chain membership (worker only): the chain, the next member
      * in (order, stream id) order, and whether this stream has data held

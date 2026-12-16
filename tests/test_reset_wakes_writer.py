@@ -96,12 +96,13 @@ async def test_raw_reset_wakes_drained_writer():
             assert not q.stream_released(parked)  # until the reset is acked
             assert other in q._tx_open
             with pytest.raises(ConnectionError):
-                await asyncio.wait_for(writer, 0.05)
-            with pytest.raises(ConnectionError):
                 q.send_stream_data(parked, b"w")
             with pytest.raises(ConnectionError):
                 await q.send_stream_data_drained(parked, b"w")
             assert len(q._sc_owned) == owned
+            # The first real suspension: the stream may be retired after it.
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(writer, 0.05)
             q.send_stream_data(other, b"y")
     finally:
         peer.stop()
