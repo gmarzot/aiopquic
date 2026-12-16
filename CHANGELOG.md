@@ -5,7 +5,7 @@
 - Wheels include `THIRD_PARTY_NOTICES.md`: the credits and licenses of picoquic, picotls, OpenSSL and the other code inside them.
 - Fix: raw QUIC bytes or a FIN written to a stream that picoquic has already retired are dropped and the stream released again. They stayed in the connection's TX backlog until it closed, where more than `tx_max_queued_bytes` of them held back every new stream; written with `chain=`, they stopped the chain's later streams.
 - Fix: writes, closes and other calls still queued for a closed connection no longer reach a later connection that got its memory address, which sent it another connection's bytes or corrupted the heap (`fanout()` under connection churn). `cnx_ptr` is now an opaque handle, unique in the process, not an address.
-- A stream's buffer returns its memory to the system when the stream ends. Freed buffers stayed resident: a relay with viewers coming and going grew to several times the memory it used.
+- Memory follows the streams in use: freed stream buffers are kept for the next streams, no more than are in use, and the rest go back to the system. They stayed resident, so a relay with viewers coming and going grew to several times the memory it used.
 - Fix: once a peer's reset of a stream reaches the application, no data or FIN of that stream follows it, and a FIN that arrives after the reset lets the stream close (picoquic #2444).
 - Fix: a RESET_STREAM_AT whose reliable size exceeds its final size closes the connection with FRAME_ENCODING_ERROR instead of leaving the stream open, holding its stream credit (picoquic #2443).
 - Fix: a stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN, not a reset (picoquic #2440).

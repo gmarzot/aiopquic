@@ -21,16 +21,20 @@
  */
 #pragma once
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
-/* Rings of this size and up get their own mapping, so freeing one returns
+/* Rings of this size and up get their own mapping, so dropping one returns
  * its pages; on the heap they stay resident between live allocations.
  * ASan builds keep the heap and its redzones. */
 #define AIOPQUIC_STREAM_BUF_MMAP_MIN (256u * 1024u)
+
+/* Freed rings the pool may hold, in bytes resident, however few are in use. */
+#define AIOPQUIC_STREAM_BUF_POOL_MIN (16u * 1024u * 1024u)
 
 #if defined(__SANITIZE_ADDRESS__)
 #define AIOPQUIC_STREAM_BUF_HEAP_ONLY 1
@@ -40,7 +44,7 @@
 #endif
 #endif
 
-typedef struct {
+typedef struct aiopquic_stream_buf {
     uint8_t* buf;
     uint32_t capacity;          /* power of two */
     uint32_t mask;
@@ -56,7 +60,22 @@ typedef struct {
     uint8_t  mapped;            /* buf is from mmap, not malloc */
     uint32_t push_hash;
     uint32_t pop_hash;
+    uint32_t touched;           /* a mapped buf's pages ever written, in bytes */
+    struct aiopquic_stream_buf* next;   /* in the pool */
 } aiopquic_stream_buf_t;
+
+/* Freed mapped rings, kept for the next streams of their size: their pages
+ * are in memory already, while a new mapping faults in each one. Past
+ * AIOPQUIC_STREAM_BUF_POOL_MIN it holds no more rings than are in use, so
+ * memory follows the load down. A thread that finds it locked maps or unmaps
+ * instead of waiting. */
+static struct {
+    pthread_mutex_t lock;
+    aiopquic_stream_buf_t* free[32];    /* by log2 of the capacity */
+    uint32_t count;
+    uint64_t bytes;                     /* sum of touched */
+    _Atomic(uint32_t) in_use;
+} aiopquic_stream_buf_pool = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 #define AIOPQUIC_FNV1A_INIT 0x811c9dc5u
 #define AIOPQUIC_FNV1A_PRIME 0x01000193u
@@ -100,6 +119,62 @@ static inline uint8_t* aiopquic_stream_buf_map(uint32_t capacity) {
     return NULL;
 }
 
+/* Take a ring off free list `c`; the pool is locked. */
+static inline aiopquic_stream_buf_t* aiopquic_stream_buf_pool_pop(int c) {
+    aiopquic_stream_buf_t* sb = aiopquic_stream_buf_pool.free[c];
+    if (sb) {
+        aiopquic_stream_buf_pool.free[c] = sb->next;
+        aiopquic_stream_buf_pool.count--;
+        aiopquic_stream_buf_pool.bytes -= sb->touched;
+    }
+    return sb;
+}
+
+static inline aiopquic_stream_buf_t* aiopquic_stream_buf_pool_take(
+        uint32_t capacity) {
+    aiopquic_stream_buf_t* sb = NULL;
+    if (capacity >= AIOPQUIC_STREAM_BUF_MMAP_MIN
+            && pthread_mutex_trylock(&aiopquic_stream_buf_pool.lock) == 0) {
+        sb = aiopquic_stream_buf_pool_pop(__builtin_ctz(capacity));
+        pthread_mutex_unlock(&aiopquic_stream_buf_pool.lock);
+    }
+    return sb;
+}
+
+/* Give a mapped ring to the pool and unmap what it may no longer hold. */
+static inline void aiopquic_stream_buf_pool_give(aiopquic_stream_buf_t* sb) {
+    uint64_t tail = atomic_load_explicit(&sb->tail, memory_order_relaxed);
+    uint32_t used = tail < sb->capacity ? (uint32_t)tail : sb->capacity;
+    used = used ? (used + 4095u) & ~4095u : 4096u;
+    if (used > sb->touched) sb->touched = used;
+    uint32_t in_use = atomic_fetch_sub_explicit(
+        &aiopquic_stream_buf_pool.in_use, 1, memory_order_relaxed) - 1;
+    aiopquic_stream_buf_t* drop = sb;
+    sb->next = NULL;
+    if (pthread_mutex_trylock(&aiopquic_stream_buf_pool.lock) == 0) {
+        int c = __builtin_ctz(sb->capacity);
+        sb->next = aiopquic_stream_buf_pool.free[c];
+        aiopquic_stream_buf_pool.free[c] = sb;
+        aiopquic_stream_buf_pool.count++;
+        aiopquic_stream_buf_pool.bytes += sb->touched;
+        drop = NULL;
+        while (aiopquic_stream_buf_pool.bytes > AIOPQUIC_STREAM_BUF_POOL_MIN
+               && aiopquic_stream_buf_pool.count > in_use) {
+            while (!aiopquic_stream_buf_pool.free[c]) c = (c + 1) & 31;
+            aiopquic_stream_buf_t* extra = aiopquic_stream_buf_pool_pop(c);
+            extra->next = drop;
+            drop = extra;
+        }
+        pthread_mutex_unlock(&aiopquic_stream_buf_pool.lock);
+    }
+    while (drop) {
+        aiopquic_stream_buf_t* next = drop->next;
+        munmap(drop->buf, drop->capacity);
+        free(drop);
+        drop = next;
+    }
+}
+
 static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
         uint32_t capacity) {
     /* Power-of-two is an internal sizing constraint — callers can pass
@@ -108,13 +183,19 @@ static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
     if (capacity == 0) {
         return NULL;
     }
-    aiopquic_stream_buf_t* sb =
-        (aiopquic_stream_buf_t*)calloc(1, sizeof(aiopquic_stream_buf_t));
-    if (!sb) return NULL;
-    sb->buf = aiopquic_stream_buf_map(capacity);
-    sb->mapped = sb->buf != NULL;
-    if (!sb->buf) sb->buf = (uint8_t*)malloc(capacity);
-    if (!sb->buf) { free(sb); return NULL; }
+    aiopquic_stream_buf_t* sb = aiopquic_stream_buf_pool_take(capacity);
+    if (!sb) {
+        sb = (aiopquic_stream_buf_t*)calloc(1, sizeof(aiopquic_stream_buf_t));
+        if (!sb) return NULL;
+        sb->buf = aiopquic_stream_buf_map(capacity);
+        sb->mapped = sb->buf != NULL;
+        if (!sb->buf) sb->buf = (uint8_t*)malloc(capacity);
+        if (!sb->buf) { free(sb); return NULL; }
+    }
+    if (sb->mapped) {
+        atomic_fetch_add_explicit(&aiopquic_stream_buf_pool.in_use, 1,
+                                  memory_order_relaxed);
+    }
     sb->capacity = capacity;
     sb->mask = capacity - 1;
     atomic_store_explicit(&sb->head, 0, memory_order_relaxed);
@@ -133,8 +214,11 @@ static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
 
 static inline void aiopquic_stream_buf_destroy(aiopquic_stream_buf_t* sb) {
     if (!sb) return;
-    if (sb->mapped) munmap(sb->buf, sb->capacity);
-    else free(sb->buf);
+    if (sb->mapped) {
+        aiopquic_stream_buf_pool_give(sb);
+        return;
+    }
+    free(sb->buf);
     free(sb);
 }
 
