@@ -143,6 +143,7 @@ struct st_aiopquic_wt_session_t {
     uint32_t                      kind;            /* AIOPQUIC_WT_CTX_SESSION */
     aiopquic_ctx_t*               bridge;          /* shared rx/tx rings + eventfd */
     picoquic_cnx_t*               cnx;             /* per-session QUIC cnx */
+    void*                         cnx_handle;      /* its handle, NULL with cnx */
     h3zero_callback_ctx_t*        h3_ctx;          /* picoquic-owned H3 ctx */
     h3zero_stream_ctx_t*          control_stream;  /* picoquic-owned control stream ctx */
     uint64_t                      control_stream_id;
@@ -448,7 +449,7 @@ static inline void aiopquic_wt_push_event_with_sc(
     spsc_entry_t entry = {0};
     entry.event_type = event_type;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;     /* session ptr for asyncio routing */
     entry.data_buf = sc;      /* borrowed; freed by link_destroy */
     entry.data_length = 0;    /* sentinel: do not free on pop */
@@ -476,7 +477,7 @@ static inline void aiopquic_wt_push_event(
     entry.event_type = event_type;
     entry.stream_id = stream_id;
     entry.error_code = error_code;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;       /* session ptr for demux */
     if (aiopquic_rx_push(s->bridge, &entry, data, data_len) != 0
             && event_type == SPSC_EVT_WT_STREAM_DATA) {
@@ -501,7 +502,7 @@ static inline void aiopquic_wt_push_close(
     entry.stream_id = s->control_stream_id;
     entry.error_code = error_code;
     entry.is_fin = source;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     (void)aiopquic_rx_push(s->bridge, &entry, (const uint8_t*)reason,
                            reason ? (uint32_t)strlen(reason) : 0);
@@ -519,7 +520,7 @@ static inline void aiopquic_wt_push_new_stream(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_NEW_STREAM;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = sc;     /* BORROWED */
     entry.data_length = 0;   /* sentinel: do not free on pop */
@@ -551,7 +552,7 @@ static inline int aiopquic_wt_push_stream_destroy(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_STREAM_DESTROY;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;  /* session ptr for asyncio routing */
     /* Out of memory is the only failure; the caller then skips the
      * paired link_release, since Python's dict would still map the
@@ -566,7 +567,7 @@ static inline void aiopquic_wt_push_link_release(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_STREAM_LINK_RELEASE;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = link;
     entry.data_length = 0;
@@ -589,7 +590,7 @@ static inline void aiopquic_wt_push_stream_created(
     entry.event_type = SPSC_EVT_WT_STREAM_CREATED;
     entry.stream_id = stream_id;
     entry.error_code = error_code;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = sc;     /* BORROWED, NULL on error */
     entry.data_length = 0;
@@ -720,6 +721,7 @@ static int aiopquic_wt_cnx_cb(picoquic_cnx_t* cnx, uint64_t stream_id,
                                        ? reason : NULL, source);
             } else {
                 s->cnx = NULL;
+                s->cnx_handle = NULL;
                 s->h3_ctx = NULL;
                 s->control_stream = NULL;
             }
@@ -1082,7 +1084,7 @@ static int aiopquic_wt_path_callback(
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = sid;
-                drain_entry.cnx = s->cnx;
+                drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;
                 if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
@@ -1143,7 +1145,7 @@ static int aiopquic_wt_path_callback(
             if (aiopquic_dgram_buf_drain_take(db)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_DATAGRAM_TX_DRAINED;
-                drain_entry.cnx = cnx;
+                drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;  /* session ptr for routing */
                 if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) != 0) {
                     atomic_store_explicit(&db->drain_pending, 1,
@@ -1222,6 +1224,7 @@ static int aiopquic_wt_path_callback(
          * splay tree. Per-stream picohttp_callback_free uses its local
          * stream_ctx arg, not s->h3_ctx, so link release is unaffected. */
         s->cnx = NULL;
+        s->cnx_handle = NULL;
         s->h3_ctx = NULL;
         s->control_stream = NULL;
         break;
@@ -1350,9 +1353,12 @@ static int aiopquic_wt_server_path_callback(
         }
     }
 
+    void* handle = aiopquic_cnx_handle(bridge, cnx);
+    if (!handle) return -1;
     aiopquic_wt_session_t* s = aiopquic_wt_session_create(bridge);
     if (!s) return -1;
     s->cnx = cnx;
+    s->cnx_handle = handle;
     s->h3_ctx = h3_ctx;
     s->control_stream = stream_ctx;
     s->control_stream_id = stream_ctx->stream_id;
@@ -1384,14 +1390,14 @@ static int aiopquic_wt_server_path_callback(
         aiopquic_cnx_snapshot_fill(cnx, &snap);
         spsc_entry_t se = {0};
         se.event_type = SPSC_EVT_CNX_SNAPSHOT;
-        se.cnx = cnx;
+        se.cnx = s->cnx_handle;
         (void)aiopquic_rx_push(bridge, &se, (const uint8_t*)&snap, sizeof(snap));
     }
 
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_NEW_SESSION;
     entry.stream_id = s->control_stream_id;
-    entry.cnx = cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     (void)aiopquic_rx_push(bridge, &entry, path_bytes, (uint32_t)path_len);
     return 0;
@@ -1550,8 +1556,17 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                                     0, 3, NULL, 0);
             return 1;
         }
+        void* handle = aiopquic_cnx_handle(ctx, cnx);
+        if (handle == NULL) {
+            h3zero_callback_delete_context(cnx, h3_ctx);
+            picoquic_delete_cnx(cnx);
+            aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_REFUSED,
+                                    0, 3, NULL, 0);
+            return 1;
+        }
 
         s->cnx = cnx;
+        s->cnx_handle = handle;
         s->h3_ctx = h3_ctx;
         s->control_stream = control_stream;
         s->control_stream_id = control_stream->stream_id;
@@ -1946,7 +1961,8 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
          * Done at session-destroy time only (once per session). No
          * per-stream tracking overhead during active operation. */
         if (s) {
-            if (s->cnx && s->h3_ctx && aiopquic_cnx_is_alive(quic, s->cnx)) {
+            if (s->cnx && s->h3_ctx
+                    && aiopquic_cnx_resolve(ctx, s->cnx_handle) != NULL) {
                 /* Step 1: free this session's per-stream links. */
                 picosplay_node_t* node =
                     picosplay_first(&s->h3_ctx->h3_stream_tree);
@@ -2030,7 +2046,7 @@ static void aiopquic_dispatch_announce(aiopquic_ctx_t* bridge,
     aiopquic_cnx_snapshot_fill(cnx, &snap);
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_CNX_STACK;
-    entry.cnx = cnx;
+    entry.cnx = aiopquic_cnx_handle(bridge, cnx);
     entry.is_fin = (uint8_t)(is_h3 ? 1 : 0);
     (void)aiopquic_rx_push(bridge, &entry, (const uint8_t*)&snap, sizeof(snap));
 }

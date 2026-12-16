@@ -69,7 +69,7 @@ from aiopquic._binding.spsc_ring cimport (
     aiopquic_stream_chain_arg_t,
     SPSC_EVT_DATAGRAM_TX_DRAINED,
     SPSC_EVT_TX_CNX_REFRESH,
-    SPSC_EVT_CNX_STACK, SPSC_EVT_CNX_SNAPSHOT,
+    SPSC_EVT_CNX_STACK, SPSC_EVT_CNX_SNAPSHOT, SPSC_EVT_CNX_DELETED,
     SPSC_EVT_WT_SESSION_READY,
     SPSC_EVT_WT_SESSION_REFUSED, SPSC_EVT_WT_SESSION_CLOSED,
 )
@@ -356,6 +356,9 @@ cdef extern from "c/callback.h":
     ctypedef struct aiopquic_dgram_table_t:
         uint32_t live
 
+    ctypedef struct aiopquic_cnx_table_t:
+        uint32_t live
+
     ctypedef struct aiopquic_ctx_t:
         spsc_ring_t* rx_event_ring
         spsc_ring_t* tx_event_ring
@@ -436,8 +439,7 @@ cdef extern from "c/callback.h":
         uint64_t cnt_sc_destroy_fc_credit_worker
         uint64_t cnt_sc_destroy_fc_credit_dead_cnx
         uint64_t cnt_wt_control_released
-        uint64_t cnt_cnx_live_walks
-        uint8_t live_cnxs_hooked
+        aiopquic_cnx_table_t live_cnxs
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
         uint64_t worker_set_chain_applied
@@ -454,6 +456,8 @@ cdef extern from "c/callback.h":
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
     void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
+    picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
+                                         const void* handle)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
     uint64_t aiopquic_rx_consumed(aiopquic_ctx_t* ctx)
     void aiopquic_wake_trace_add(aiopquic_wake_trace_t* t, uint32_t kind,
@@ -751,6 +755,7 @@ cdef extern from "c/h3wt_callback.h":
     ctypedef struct aiopquic_wt_session_t:
         aiopquic_ctx_t* bridge
         picoquic_cnx_t* cnx
+        void* cnx_handle
         h3zero_callback_ctx_t* h3_ctx
         h3zero_stream_ctx_t* control_stream
         uint64_t control_stream_id
@@ -1394,7 +1399,7 @@ FANOUT_GONE = _FO_GONE
 FANOUT_NO_MEMORY = _FO_NO_MEMORY
 
 ctypedef struct fanout_dest_t:
-    void* cnx           # picoquic cnx; the WT session for FANOUT_WT_DATAGRAM
+    void* cnx           # connection handle; the WT session for FANOUT_WT_DATAGRAM
     void* ptr           # aiopquic_stream_ctx_t* or aiopquic_dgram_buf_t*
     uint64_t stream_id
     uint32_t ring_cap
@@ -1903,8 +1908,7 @@ cdef class TransportContext:
             'cc_applied_min_cwin': self._ctx.worker_cc_applied_min_cwin,
             'cc_watching': 1 if self._ctx.cc_watch_cnx is not NULL else 0,
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
-            'cnx_live_walks': self._ctx.cnt_cnx_live_walks,
-            'live_cnxs_hooked': self._ctx.live_cnxs_hooked,
+            'live_cnxs': self._ctx.live_cnxs.live,
             'tx_park_kept_active': self._ctx.cnt_tx_park_kept_active,
             'tx_mark_active_skipped': self._ctx.cnt_tx_mark_active_skipped,
             'tx_wrong_direction_dropped': self._ctx.cnt_tx_wrong_direction_dropped,
@@ -2012,7 +2016,7 @@ cdef class TransportContext:
         counters when `stream_ctxs` (a dict mapping stream_id → sc_ptr)
         is supplied, plus per-cnx picoquic path_quality (cwin, bif,
         sRTT, pacing_rate, loss counts, bytes sent/received) when
-        `cnx_ptrs` (an iterable of picoquic_cnx_t* uintptrs) is
+        `cnx_ptrs` (an iterable of connection handles) is
         supplied. dump_all_counters() harvests both maps from
         gc-visible QuicConnection / WebTransportSession instances and
         passes them in automatically; manual callers can pass explicit
@@ -2222,8 +2226,8 @@ cdef class TransportContext:
 
     cdef object _forget_snapshot(self, uintptr_t cnx_ptr):
         """Drop a closed cnx's snapshot at the next drain, so this drain's
-        handlers still read final values. Skipped if a new cnx at the same
-        address has replaced it by then."""
+        handlers still read final values. Skipped if a later event of the
+        cnx has replaced it by then."""
         snap = self._cnx_snapshots.get(cnx_ptr)
         if snap is not None:
             self._snapshot_drops.append((cnx_ptr, snap))
@@ -2672,6 +2676,12 @@ cdef class TransportContext:
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 continue
 
+            if entry.event_type == SPSC_EVT_CNX_DELETED:
+                self._forget_snapshot(<uintptr_t>entry.cnx)
+                if self._ctx.dual_wt_params is NULL:
+                    spsc_ring_pop(self._ctx.rx_event_ring)
+                    continue
+
             data = None
             sc_ptr = 0
             if entry.data_length > 0 and entry.data_buf is not NULL:
@@ -2971,6 +2981,13 @@ cdef class TransportContext:
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 count += 1
                 continue
+
+            if entry.event_type == SPSC_EVT_CNX_DELETED:
+                self._forget_snapshot(<uintptr_t>entry.cnx)
+                if self._ctx.dual_wt_params is NULL:
+                    spsc_ring_pop(self._ctx.rx_event_ring)
+                    count += 1
+                    continue
 
             data = None
             sc_ptr = 0
@@ -5021,11 +5038,11 @@ cdef class WebTransportSessionState:
 
     @property
     def cnx_ptr(self):
-        """Pointer to the picoquic_cnx_t (uintptr_t), valid after
-        SESSION_READY. Used for TX_STREAM_DATA pushes that need cnx."""
-        if self._wt is NULL or self._wt.cnx is NULL:
+        """Handle of the session's connection, 0 before SESSION_READY and
+        once the connection is gone."""
+        if self._wt is NULL:
             return 0
-        return <uintptr_t>self._wt.cnx
+        return <uintptr_t>self._wt.cnx_handle
 
     @property
     def control_stream_id(self):
@@ -5224,9 +5241,9 @@ cdef class WebTransportSessionState:
           ValueError: data is larger than the stream's ring.
           MemoryError: sc->tx ring allocation failed.
         """
-        cdef picoquic_cnx_t* cnx = NULL
+        cdef void* cnx = NULL
         if self._wt is not NULL:
-            cnx = <picoquic_cnx_t*>self._wt.cnx
+            cnx = self._wt.cnx_handle
         if cnx is NULL:
             if self._wt is not NULL and self._wt.session_closing:
                 raise ConnectionError("WT session closed")
@@ -5293,7 +5310,7 @@ cdef class WebTransportSessionState:
         memset(&entry, 0, sizeof(entry))
         entry.event_type = SPSC_EVT_TX_MARK_ACTIVE
         entry.stream_id = stream_id
-        entry.cnx = <void*>cnx
+        entry.cnx = cnx
         entry.stream_ctx = NULL
         cdef int ret = spsc_ring_push(
             self._transport._ctx.tx_event_ring, &entry, NULL, 0)
@@ -5509,19 +5526,32 @@ cdef extern from "c/test_access.h":
     const char* aiopquic_test_cnx_cc_algorithm(picoquic_cnx_t* cnx)
     int64_t aiopquic_test_cnx_path0_cwin(picoquic_cnx_t* cnx)
     int aiopquic_test_cnx_packet_train_mode(picoquic_cnx_t* cnx)
-    void aiopquic_test_take_perflog(picoquic_quic_t* quic)
     int aiopquic_test_hold_tx_wake(aiopquic_ctx_t* ctx)
     uint32_t aiopquic_test_stream_ctx_refs(aiopquic_stream_ctx_t* sc)
 
 
+cdef picoquic_cnx_t* _cnx_of(uintptr_t cnx_ptr):
+    """The live connection cnx_ptr names on any running transport, or NULL
+    (test only: the worker may delete it meanwhile)."""
+    cdef TransportContext t
+    cdef picoquic_cnx_t* cnx
+    for t in list(_TRANSPORT_REGISTRY):
+        if t._ctx is not NULL and t._quic is not NULL:
+            cnx = aiopquic_cnx_resolve(t._ctx, <void*>cnx_ptr)
+            if cnx is not NULL:
+                return cnx
+    return NULL
+
+
+def _cnx_address(uintptr_t cnx_ptr):
+    """Address of the live picoquic connection cnx_ptr names, 0 for none
+    (test only)."""
+    return <uintptr_t>_cnx_of(cnx_ptr)
+
+
 def _datagram_priority(uintptr_t cnx_ptr):
     """picoquic's datagram priority for a connection, -1 for none (test only)."""
-    return aiopquic_test_cnx_datagram_priority(<picoquic_cnx_t*>cnx_ptr)
-
-
-def _take_perflog(TransportContext t):
-    """Set the quic's perflog slot as picoquic_perflog_setup would (test only)."""
-    aiopquic_test_take_perflog(t._quic)
+    return aiopquic_test_cnx_datagram_priority(_cnx_of(cnx_ptr))
 
 
 def _hold_tx_wake(TransportContext t):
@@ -5551,11 +5581,6 @@ def _stream_ctx_refs(uintptr_t sc_ptr):
     return aiopquic_test_stream_ctx_refs(<aiopquic_stream_ctx_t*>sc_ptr)
 
 
-def _live_cnx_attach(TransportContext t):
-    """Re-run the delete-hook attach; only safe with no cnx (test only)."""
-    aiopquic_live_cnx_attach(t._ctx, t._quic)
-
-
 def _default_datagram_priority(TransportContext t):
     """The context's default datagram priority, -1 before start (test only)."""
     return aiopquic_test_default_datagram_priority(t._quic)
@@ -5576,7 +5601,7 @@ cdef _cnx_cc_options(picoquic_cnx_t* cnx):
 def _cc_options(uintptr_t cnx_ptr):
     """picoquic's congestion-control option string for a connection, or None
     (test only)."""
-    return _cnx_cc_options(<picoquic_cnx_t*>cnx_ptr)
+    return _cnx_cc_options(_cnx_of(cnx_ptr))
 
 
 def _wt_cc_options(WebTransportSessionState st):
@@ -5594,7 +5619,7 @@ cdef _cnx_cc_algorithm(picoquic_cnx_t* cnx):
 def _cc_algorithm(uintptr_t cnx_ptr):
     """picoquic's congestion-control algorithm name for a connection, or
     None (test only)."""
-    return _cnx_cc_algorithm(<picoquic_cnx_t*>cnx_ptr)
+    return _cnx_cc_algorithm(_cnx_of(cnx_ptr))
 
 
 def _wt_cc_algorithm(WebTransportSessionState st):
@@ -5606,7 +5631,7 @@ def _wt_cc_algorithm(WebTransportSessionState st):
 
 def _path0_cwin(uintptr_t cnx_ptr):
     """Path 0's congestion window in bytes, -1 for none (test only)."""
-    return aiopquic_test_cnx_path0_cwin(<picoquic_cnx_t*>cnx_ptr)
+    return aiopquic_test_cnx_path0_cwin(_cnx_of(cnx_ptr))
 
 
 def _wt_path0_cwin(WebTransportSessionState st):
@@ -5618,7 +5643,7 @@ def _wt_path0_cwin(WebTransportSessionState st):
 
 def _packet_train_mode(uintptr_t cnx_ptr):
     """1 if a connection's context paces in packet trains, else 0 (test only)."""
-    return aiopquic_test_cnx_packet_train_mode(<picoquic_cnx_t*>cnx_ptr)
+    return aiopquic_test_cnx_packet_train_mode(_cnx_of(cnx_ptr))
 
 
 def _wt_packet_train_mode(WebTransportSessionState st):

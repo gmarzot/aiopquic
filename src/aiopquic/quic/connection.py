@@ -90,6 +90,7 @@ _EVT_STREAM_TX_DRAINED = 15
 _EVT_STREAM_DESTROY = 17
 _EVT_DATAGRAM_TX_DRAINED = 19
 _EVT_CNX_STACK = 20
+_EVT_CNX_DELETED = 22
 
 # TX event types
 _TX_STREAM_DATA = 128
@@ -138,7 +139,7 @@ class QuicConnection:
       own TransportContext; calls _start_transport() then connect().
     - Engine-spawned (server side): QuicConnection(configuration=cfg,
       engine=engine, cnx_ptr=cnx). Shares engine's transport; cnx_ptr
-      is the picoquic cnx pointer for this peer. Engine routes events
+      is the transport's handle for this peer. Engine routes events
       to this connection's _events queue; no own drain.
     - Client on a shared engine: QuicConnection(configuration=cfg,
       engine=engine), then connect(). As above, but it learns its cnx

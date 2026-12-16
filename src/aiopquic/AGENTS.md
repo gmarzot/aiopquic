@@ -247,10 +247,12 @@ Its streams can then join a `DestSet` for the writes after the first.
   `aiopquic_rx_push_sc` / `aiopquic_tx_push_sc`, and release on every consume or drop path.
 - `picoquic_close_ex` borrows its reason: `ctx->close_reasons` holds it until the cnx's close or
   stateless-reset callback (not application close).
-- picoquic may free a cnx any time after its close callback. The dead-connection guard
-  (`aiopquic_cnx_is_alive()`) runs before any TX event that names a cnx and drops the event on a
-  miss; it compares addresses, so a new cnx at a freed one's address passes. WT TX events carry a
-  session and test `s->cnx` instead; ring releases bypass the guard (the cnx is only a table key).
+- picoquic may free a cnx any time after its close callback, and a new cnx can get its address. Ring
+  entries, `DestSet` entries and Python's `cnx_ptr` hold a handle instead (`aiopquic_cnx_handle()`:
+  a serial and a slot, kept as the cnx's app context). `aiopquic_cnx_resolve()` turns it into the
+  live cnx before any TX event that names one, or drops the event. picoquic's deletion callback
+  frees the slot: a close callback is not a deletion, and h3zero can own the cnx's callback. WT TX events carry a session and test
+  `s->cnx` instead; ring releases bypass the guard (the handle is only a table key).
 - picoquic refuses a reliable size past what it has sent, so a reset with one still in `sc->tx` is
   held on `ctx->deferred_resets` and sent after the send pass that clears it; sends stop at the
   size. A cnx's held resets are dropped in its close callback, or by a once-a-second sweep.
@@ -270,6 +272,7 @@ does neither stops the build: drop or regenerate it.
 |---|---|---|
 | `picoquic-wt-connect-protocol` | CONNECT `:protocol` is chosen per connection (`h3_ctx->wt_connect_protocol`), default `webtransport`: upstream sends `webtransport-h3` once the server advertises SETTINGS_WT_ENABLED, which upstream moxygen refuses with 400 | Temporary: remove once upstream moxygen accepts `webtransport-h3` |
 | `picoquic-wt-connect-lenient` | A client sends CONNECT once the server's SETTINGS arrive, dropping vetoes deployed relays fail; `AIOPQUIC_WT_STRICT_CONNECT=1` restores the gate | Local |
+| `picoquic-app-cnx-context` | An application context per connection (`picoquic_set_app_cnx_ctx()`) and a callback when picoquic deletes a connection (`picoquic_set_cnx_deleted_callback()`), both independent of the connection's callback, which h3zero owns on WebTransport | Upstream candidate |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
