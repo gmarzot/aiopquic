@@ -826,21 +826,6 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     }
 }
 
-/* picoquic's deletion callback, on the worker. The cnx's last callbacks come
- * before it and still resolve. */
-static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* handle, void* v_ctx) {
-    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)v_ctx;
-    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
-    if (e != NULL && e->cnx == cnx) aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
-    aiopquic_chain_drop_cnx(ctx, cnx);
-}
-
-/* Call before the quic has a cnx. */
-static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
-                                            picoquic_quic_t* quic) {
-    picoquic_set_cnx_deleted_callback(quic, aiopquic_cnx_deleted_cb, ctx);
-}
-
 /* The live connection a handle names, or NULL once picoquic deleted it.
  * Worker thread. */
 static inline picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
@@ -1982,6 +1967,26 @@ static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     }
 }
 
+/* picoquic's deletion callback, on the worker. The cnx's last callbacks come
+ * before it and still resolve. */
+static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* handle, void* v_ctx) {
+    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)v_ctx;
+    aiopquic_chain_drop_cnx(ctx, cnx);
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
+    if (e == NULL || e->cnx != cnx) return;
+    aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
+    spsc_entry_t entry = {0};
+    entry.event_type = SPSC_EVT_CNX_DELETED;
+    entry.cnx = handle;
+    (void)aiopquic_rx_push(ctx, &entry, NULL, 0);
+}
+
+/* Call before the quic has a cnx. */
+static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
+                                            picoquic_quic_t* quic) {
+    picoquic_set_cnx_deleted_callback(quic, aiopquic_cnx_deleted_cb, ctx);
+}
+
 /* Tell Python, once, that picoquic is done with a stream: STREAM_DESTROY
  * gives up the stream's reference on sc. */
 static void aiopquic_stream_retire(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
@@ -2790,7 +2795,8 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                                 picoquic_set_desired_version(new_cnx,
                                                              p->desired_version);
                             }
-                            if (picoquic_start_client_cnx(new_cnx) != 0) {
+                            if (aiopquic_cnx_handle(ctx, new_cnx) == NULL
+                                    || picoquic_start_client_cnx(new_cnx) != 0) {
                                 picoquic_delete_cnx(new_cnx);
                                 new_cnx = NULL;
                             }

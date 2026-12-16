@@ -69,7 +69,7 @@ from aiopquic._binding.spsc_ring cimport (
     aiopquic_stream_chain_arg_t,
     SPSC_EVT_DATAGRAM_TX_DRAINED,
     SPSC_EVT_TX_CNX_REFRESH,
-    SPSC_EVT_CNX_STACK, SPSC_EVT_CNX_SNAPSHOT,
+    SPSC_EVT_CNX_STACK, SPSC_EVT_CNX_SNAPSHOT, SPSC_EVT_CNX_DELETED,
     SPSC_EVT_WT_SESSION_READY,
     SPSC_EVT_WT_SESSION_REFUSED, SPSC_EVT_WT_SESSION_CLOSED,
 )
@@ -2676,6 +2676,12 @@ cdef class TransportContext:
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 continue
 
+            if entry.event_type == SPSC_EVT_CNX_DELETED:
+                self._forget_snapshot(<uintptr_t>entry.cnx)
+                if self._ctx.dual_wt_params is NULL:
+                    spsc_ring_pop(self._ctx.rx_event_ring)
+                    continue
+
             data = None
             sc_ptr = 0
             if entry.data_length > 0 and entry.data_buf is not NULL:
@@ -2975,6 +2981,13 @@ cdef class TransportContext:
                 spsc_ring_pop(self._ctx.rx_event_ring)
                 count += 1
                 continue
+
+            if entry.event_type == SPSC_EVT_CNX_DELETED:
+                self._forget_snapshot(<uintptr_t>entry.cnx)
+                if self._ctx.dual_wt_params is NULL:
+                    spsc_ring_pop(self._ctx.rx_event_ring)
+                    count += 1
+                    continue
 
             data = None
             sc_ptr = 0

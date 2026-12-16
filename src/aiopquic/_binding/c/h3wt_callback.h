@@ -1353,10 +1353,12 @@ static int aiopquic_wt_server_path_callback(
         }
     }
 
+    void* handle = aiopquic_cnx_handle(bridge, cnx);
+    if (!handle) return -1;
     aiopquic_wt_session_t* s = aiopquic_wt_session_create(bridge);
     if (!s) return -1;
     s->cnx = cnx;
-    s->cnx_handle = aiopquic_cnx_handle(bridge, cnx);
+    s->cnx_handle = handle;
     s->h3_ctx = h3_ctx;
     s->control_stream = stream_ctx;
     s->control_stream_id = stream_ctx->stream_id;
@@ -1554,9 +1556,17 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                                     0, 3, NULL, 0);
             return 1;
         }
+        void* handle = aiopquic_cnx_handle(ctx, cnx);
+        if (handle == NULL) {
+            h3zero_callback_delete_context(cnx, h3_ctx);
+            picoquic_delete_cnx(cnx);
+            aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_REFUSED,
+                                    0, 3, NULL, 0);
+            return 1;
+        }
 
         s->cnx = cnx;
-        s->cnx_handle = aiopquic_cnx_handle(ctx, cnx);
+        s->cnx_handle = handle;
         s->h3_ctx = h3_ctx;
         s->control_stream = control_stream;
         s->control_stream_id = control_stream->stream_id;

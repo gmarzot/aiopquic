@@ -15,7 +15,7 @@ import asyncio
 
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import (
-    QuicEngine, _EVT_CLOSE, _EVT_APP_CLOSE, _EVT_CNX_STACK, drain_and_route,
+    QuicEngine, _EVT_CNX_DELETED, _EVT_CNX_STACK, drain_and_route,
 )
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio._rxwatch import clear_reader, set_reader
@@ -50,14 +50,15 @@ class _DualRouter:
             # The worker's routing choice.
             self._is_h3[cnx_ptr] = bool(ev[3])
             return
+        if ev[0] == _EVT_CNX_DELETED:
+            self._is_h3.pop(cnx_ptr, None)
+            return
         is_h3 = self._is_h3.get(cnx_ptr)
         if is_h3 is None:
             # The stack event was lost to a full ring: route this
             # event by its type alone.
             is_h3 = ev[0] >= _EVT_WT_SESSION_READY
         (self._wt if is_h3 else self._engine).route_event(ev)
-        if ev[0] in (_EVT_CLOSE, _EVT_APP_CLOSE):
-            self._is_h3.pop(cnx_ptr, None)
 
 
 class DualStackServer:

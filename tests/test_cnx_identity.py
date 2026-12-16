@@ -3,6 +3,7 @@ has freed it and a later connection got its address: what was queued for
 the old one is dropped, never applied to the new one."""
 import asyncio
 import os
+import ssl
 import time
 
 import pytest
@@ -26,7 +27,12 @@ from aiopquic._binding._transport import (
     FANOUT_QUIC_STREAM, FANOUT_WT_STREAM, DestSet, TransportContext,
     _cnx_address, stream_ctx_create, stream_ctx_destroy,
 )
-from aiopquic.asyncio.webtransport import WebTransportClient, serve_webtransport
+from aiopquic.asyncio.client import connect
+from aiopquic.asyncio.dispatch import serve_dispatch
+from aiopquic.asyncio.webtransport import (
+    WebTransportClient, WebTransportError, connect_webtransport, serve_webtransport,
+)
+from aiopquic.quic.configuration import QuicConfiguration
 
 pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
                                 reason="picoquic certs not found")
@@ -51,6 +57,7 @@ class _Pair:
         self.server, self.client, self.port = server, client, port
         self.seen = []              # client events
         self.closed = set()         # server cnxs that reported a close
+        self.dialed = set()         # server cnxs dial() returned
 
     def drain(self):
         ready = []
@@ -71,10 +78,12 @@ class _Pair:
         got = []
 
         def ready():
-            got.extend(self.drain())
+            got.extend(c for c in self.drain() if c not in self.dialed)
             return got and any(e[0] == SPSC_EVT_READY and e[3] for e in self.seen[n:])
         assert _wait(ready), "no connection"
-        return got[0], next(e[3] for e in self.seen[n:] if e[3])
+        self.dialed.add(got[0])
+        return got[0], next(e[3] for e in self.seen[n:]
+                            if e[0] == SPSC_EVT_READY and e[3])
 
     def close(self, cnx):
         """Close cnx and wait until picoquic has deleted it."""
@@ -262,3 +271,48 @@ async def test_wt_client_cnx_outlives_its_released_session(wt):
     client.stop()
     assert client.counters["live_cnxs"] == 0
     assert _cnx_address(cnx) == 0
+
+
+@pytest.mark.asyncio
+async def test_dual_server_forgets_a_deleted_cnx():
+    """Neither the router nor the snapshot cache keeps a deleted cnx: raw QUIC,
+    a WebTransport session, and an h3 connection that never had one."""
+    port = next_port()
+    cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+    cfg.load_cert_chain(CERT_FILE, KEY_FILE)
+
+    async def accept(session):
+        pass
+    server = await serve_dispatch("127.0.0.1", port, configuration=cfg,
+                                  wt_path="/wt", wt_handler=accept)
+    transport, router = server.transports[0], server._router
+    client = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
+                               verify_mode=ssl.CERT_NONE)
+    seen = {}
+
+    async def note(is_h3):
+        assert await _until(lambda: is_h3 in router._is_h3.values())
+        seen.update(router._is_h3)
+        assert all(transport.peer_address(c) for c in router._is_h3)
+
+    async def gone():
+        assert await _until(lambda: not router._is_h3), router._is_h3
+    try:
+        for _ in range(3):
+            async with connect("127.0.0.1", port, configuration=client):
+                await note(False)
+            await gone()
+            async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI,
+                                            verify_peer=False):
+                await note(True)
+            await gone()
+            with pytest.raises(WebTransportError):
+                async with connect_webtransport("127.0.0.1", port, "/no", sni=SNI,
+                                                verify_peer=False):
+                    pass
+            await gone()
+        assert len(seen) >= 6
+        assert transport.counters["live_cnxs"] == 0
+        assert not any(transport.peer_address(c) for c in seen)
+    finally:
+        server.close()
