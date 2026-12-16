@@ -25,6 +25,20 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+
+/* Rings of this size and up get their own mapping, so freeing one returns
+ * its pages; on the heap they stay resident between live allocations.
+ * ASan builds keep the heap and its redzones. */
+#define AIOPQUIC_STREAM_BUF_MMAP_MIN (256u * 1024u)
+
+#if defined(__SANITIZE_ADDRESS__)
+#define AIOPQUIC_STREAM_BUF_HEAP_ONLY 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define AIOPQUIC_STREAM_BUF_HEAP_ONLY 1
+#endif
+#endif
 
 typedef struct {
     uint8_t* buf;
@@ -39,6 +53,7 @@ typedef struct {
      * count. A mismatch proves a bug in the ring. Gated on hash_enabled
      * to keep the hot path zero-cost when not investigating. */
     uint8_t  hash_enabled;
+    uint8_t  mapped;            /* buf is from mmap, not malloc */
     uint32_t push_hash;
     uint32_t pop_hash;
 } aiopquic_stream_buf_t;
@@ -67,6 +82,24 @@ static inline uint32_t aiopquic_ceil_pow2_u32(uint32_t n) {
     return 1u << bits;
 }
 
+static inline uint8_t* aiopquic_stream_buf_map(uint32_t capacity) {
+#ifndef AIOPQUIC_STREAM_BUF_HEAP_ONLY
+    if (capacity >= AIOPQUIC_STREAM_BUF_MMAP_MIN) {
+        void* p = mmap(NULL, capacity, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) {
+#ifdef MADV_NOHUGEPAGE
+            /* A stream often uses a few KB: don't commit 2 MB for it. */
+            (void)madvise(p, capacity, MADV_NOHUGEPAGE);
+#endif
+            return (uint8_t*)p;
+        }
+    }
+#endif
+    (void)capacity;
+    return NULL;
+}
+
 static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
         uint32_t capacity) {
     /* Power-of-two is an internal sizing constraint — callers can pass
@@ -78,7 +111,9 @@ static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
     aiopquic_stream_buf_t* sb =
         (aiopquic_stream_buf_t*)calloc(1, sizeof(aiopquic_stream_buf_t));
     if (!sb) return NULL;
-    sb->buf = (uint8_t*)malloc(capacity);
+    sb->buf = aiopquic_stream_buf_map(capacity);
+    sb->mapped = sb->buf != NULL;
+    if (!sb->buf) sb->buf = (uint8_t*)malloc(capacity);
     if (!sb->buf) { free(sb); return NULL; }
     sb->capacity = capacity;
     sb->mask = capacity - 1;
@@ -98,7 +133,8 @@ static inline aiopquic_stream_buf_t* aiopquic_stream_buf_create(
 
 static inline void aiopquic_stream_buf_destroy(aiopquic_stream_buf_t* sb) {
     if (!sb) return;
-    if (sb->buf) free(sb->buf);
+    if (sb->mapped) munmap(sb->buf, sb->capacity);
+    else free(sb->buf);
     free(sb);
 }
 
