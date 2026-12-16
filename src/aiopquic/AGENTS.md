@@ -165,7 +165,9 @@ Its streams can then join a `DestSet` for the writes after the first.
   with the environment's; `AIOPQUIC_PERF=0` leaves the caller's flags alone.
 - AES-GCM is the main performance variable. x86_64 builds and wheels use picotls Fusion (CPUID-gated);
   elsewhere it is the linked OpenSSL. Linux wheels bundle 3.5; for parity build with
-  `OPENSSL_ROOT_DIR=<3.5 prefix> ./build.sh`.
+  `OPENSSL_ROOT_DIR=<3.5 prefix> ./build.sh`. Under a system Python run with `LD_LIBRARY_PATH=<3.5 prefix>/lib64`:
+  its `ssl` module otherwise loads the system's OpenSSL first and the binding shares it. `aiopquic.versions`
+  shows the one in use, and the first `start()` warns when it is older than the build's.
 - Submodules are `ignore = dirty` because the build patches picoquic in place.
   `./update_submodules.sh` reports drift; `--advance` moves picoquic behind a rebuild and tests.
 
