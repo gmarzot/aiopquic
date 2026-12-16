@@ -6,6 +6,7 @@
 - Fix: raw QUIC bytes or a FIN written to a stream that picoquic has already retired are dropped and the stream released again. They stayed in the connection's TX backlog until it closed, where more than `tx_max_queued_bytes` of them held back every new stream; written with `chain=`, they stopped the chain's later streams.
 - Fix: writes, closes and other calls still queued for a closed connection no longer reach a later connection that got its memory address, which sent it another connection's bytes or corrupted the heap (`fanout()` under connection churn). `cnx_ptr` is now an opaque handle, unique in the process, not an address.
 - A process that runs an older OpenSSL than aiopquic was built with logs a warning at the first `start()`: a source build under a system Python often shares the system's 3.0. `aiopquic.versions` reports the OpenSSL really in use.
+- Fix: a WebTransport server no longer keeps sessions after they end: it held every session it closed itself, and about 100 bytes for each one a client closed, until the server stopped.
 - Fix: once a peer's reset of a stream reaches the application, no data or FIN of that stream follows it, and a FIN that arrives after the reset lets the stream close (picoquic #2444).
 - Fix: a RESET_STREAM_AT whose reliable size exceeds its final size closes the connection with FRAME_ENCODING_ERROR instead of leaving the stream open, holding its stream credit (picoquic #2443).
 - Fix: a stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN, not a reset (picoquic #2440).
