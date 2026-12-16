@@ -1,6 +1,12 @@
 # aiopquic - Async QUIC + WebTransport (picoquic)
 
-`aiopquic` is a Python/Cython binding to [picoquic](https://github.com/private-octopus/picoquic), providing high-performance QUIC transport and WebTransport for `asyncio` applications.
+`aiopquic` is a Python/Cython binding to [picoquic](https://github.com/private-octopus/picoquic), the QUIC, HTTP/3 and WebTransport implementation created by [Christian Huitema](https://github.com/huitema). The protocol work is his and the picoquic contributors'; `aiopquic` brings it to `asyncio`.
+
+## Acknowledgments
+
+Our sincere thanks to Christian for picoquic, and for his generous help upstream, and to everyone who has contributed to it.
+
+TLS 1.3 comes from [picotls](https://github.com/h2o/picotls), with thanks to Kazuho Oku and its contributors.
 
 ## Overview
 
@@ -298,14 +304,10 @@ Test-suite coverage, benchmark methodology, performance builds (`AIOPQUIC_PERF=1
 - Pure stream open/close microbench (lifecycle rate without payload, separate from `bench_stream_churn_highlevel` which bundles writes + FIN)
 - [QUIC interop runner](https://interop.seemann.io/): client and server endpoints proposed upstream in [quic-interop-runner#518](https://github.com/quic-interop/quic-interop-runner/pull/518), awaiting review
 
-## Acknowledgments
-
-aiopquic is built on [picoquic](https://github.com/private-octopus/picoquic): QUIC, HTTP/3 and WebTransport all come from it. Many thanks to Christian Huitema, picoquic's author, and to its contributors for that work.
-
 ## Resources
 
 - [picoquic](https://github.com/private-octopus/picoquic) -- QUIC implementation by Christian Huitema
-- [picotls](https://github.com/h2o/picotls) -- TLS 1.3 implementation
+- [picotls](https://github.com/h2o/picotls) -- TLS 1.3 implementation by Kazuho Oku and contributors
 - [Media Over QUIC Working Group](https://datatracker.ietf.org/wg/moq/about/)
 
 ---
@@ -315,4 +317,4 @@ Author: G. S. Marzot &lt;gmarzot@marzresearch.net&gt;
 
 ## License
 
-MIT License -- see [LICENSE](LICENSE)
+MIT License -- see [LICENSE](LICENSE). The wheels contain picoquic, picotls, OpenSSL and other code under their own licenses -- see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
