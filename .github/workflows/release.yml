@@ -152,6 +152,14 @@ jobs:
         # match (else delocate rejects bundling higher-min dylibs into
         # lower-min wheels). x86_64 wheel: macOS 13+; arm64 wheel: macOS 14+.
         MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
+    - name: Check that every wheel carries the license notices
+      run: |
+        for w in wheelhouse/*.whl; do
+          for f in LICENSE THIRD_PARTY_NOTICES.md; do
+            unzip -l "$w" | grep -q "dist-info/licenses/$f\$" \
+              || { echo "error: $w lacks $f" >&2; exit 1; }
+          done
+        done
     - name: Upload wheels
       uses: actions/upload-artifact@v4
       with:
