@@ -1952,7 +1952,7 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
          * per-stream tracking overhead during active operation. */
         if (s) {
             if (s->cnx && s->h3_ctx
-                    && aiopquic_cnx_resolve(ctx, quic, s->cnx_handle) != NULL) {
+                    && aiopquic_cnx_resolve(ctx, s->cnx_handle) != NULL) {
                 /* Step 1: free this session's per-stream links. */
                 picosplay_node_t* node =
                     picosplay_first(&s->h3_ctx->h3_stream_tree);

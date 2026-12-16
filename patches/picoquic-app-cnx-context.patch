@@ -1,0 +1,85 @@
+diff --git a/picoquic/picoquic.h b/picoquic/picoquic.h
+index 1df91fd..f21383f 100644
+--- a/picoquic/picoquic.h
++++ b/picoquic/picoquic.h
+@@ -1366,6 +1366,17 @@ picoquic_stream_data_cb_fn picoquic_get_callback_function(picoquic_cnx_t * cnx);
+ 
+ void * picoquic_get_callback_context(picoquic_cnx_t* cnx);
+ 
++/* Associate connection with app context. Separate from the callback context,
++ * which a layer such as h3zero may own or replace. NULL until set. */
++void picoquic_set_app_cnx_ctx(picoquic_cnx_t* cnx, void* app_cnx_ctx);
++void * picoquic_get_app_cnx_ctx(picoquic_cnx_t* cnx);
++
++/* Called when a connection is deleted, whoever deletes it, after its last
++ * callback and before its memory is freed. Only the address of cnx may be used. */
++typedef void (*picoquic_cnx_deleted_fn)(picoquic_cnx_t* cnx, void* app_cnx_ctx, void* cnx_deleted_ctx);
++void picoquic_set_cnx_deleted_callback(picoquic_quic_t* quic,
++    picoquic_cnx_deleted_fn cnx_deleted_fn, void* cnx_deleted_ctx);
++
+ /* Send extra frames */
+ int picoquic_queue_misc_frame(picoquic_cnx_t* cnx, const uint8_t* bytes, size_t length,
+     int is_pure_ack, picoquic_packet_context_enum pc);
+diff --git a/picoquic/picoquic_internal.h b/picoquic/picoquic_internal.h
+index d31c351..682b892 100644
+--- a/picoquic/picoquic_internal.h
++++ b/picoquic/picoquic_internal.h
+@@ -533,6 +533,8 @@ typedef struct st_picoquic_quic_t {
+     const struct st_ptls_key_exchange_algorithm_t* key_exchange_selected[2]; /* for picoquic_set_key_exchange */
+     picoquic_stream_data_cb_fn default_callback_fn;
+     void* default_callback_ctx;
++    picoquic_cnx_deleted_fn cnx_deleted_fn;
++    void* cnx_deleted_ctx;
+     struct st_picomask_ctx_t* picomask_ctx;
+     struct st_picomask_fns_t* picomask_fns;
+     char const* default_alpn;
+@@ -1398,6 +1400,7 @@ typedef struct st_picoquic_cnx_t {
+     /* Call back function and context */
+     picoquic_stream_data_cb_fn callback_fn;
+     void* callback_ctx;
++    void* app_cnx_ctx;
+ 
+     /* connection state, ID, etc. Todo: allow for multiple cnxid */
+     picoquic_state_enum cnx_state;
+diff --git a/picoquic/quicctx.c b/picoquic/quicctx.c
+index c31208b..623ad27 100644
+--- a/picoquic/quicctx.c
++++ b/picoquic/quicctx.c
+@@ -4804,6 +4804,26 @@ void * picoquic_get_callback_context(picoquic_cnx_t * cnx)
+     return cnx->callback_ctx;
+ }
+ 
++void picoquic_set_app_cnx_ctx(picoquic_cnx_t* cnx, void* app_cnx_ctx)
++{
++    PICOQUIC_THREAD_CHECK(cnx->quic);
++    cnx->app_cnx_ctx = app_cnx_ctx;
++}
++
++void * picoquic_get_app_cnx_ctx(picoquic_cnx_t* cnx)
++{
++    PICOQUIC_THREAD_CHECK(cnx->quic);
++    return cnx->app_cnx_ctx;
++}
++
++void picoquic_set_cnx_deleted_callback(picoquic_quic_t* quic,
++    picoquic_cnx_deleted_fn cnx_deleted_fn, void* cnx_deleted_ctx)
++{
++    PICOQUIC_THREAD_CHECK(quic);
++    quic->cnx_deleted_fn = cnx_deleted_fn;
++    quic->cnx_deleted_ctx = cnx_deleted_ctx;
++}
++
+ picoquic_misc_frame_header_t* picoquic_create_misc_frame(const uint8_t* bytes, size_t length, int is_pure_ack,
+     picoquic_packet_context_enum pc)
+ {
+@@ -5183,6 +5203,10 @@ void picoquic_delete_cnx(picoquic_cnx_t* cnx)
+         picoquic_unregister_net_icid(cnx);
+         picoquic_unregister_net_secret(cnx);
+ 
++        if (cnx->quic->cnx_deleted_fn != NULL) {
++            cnx->quic->cnx_deleted_fn(cnx, cnx->app_cnx_ctx, cnx->quic->cnx_deleted_ctx);
++        }
++
+         free(cnx);
+     }
+ }

@@ -1,6 +1,7 @@
 """A connection's cnx_ptr names that connection only, also once picoquic
 has freed it and a later connection got its address: what was queued for
 the old one is dropped, never applied to the new one."""
+import asyncio
 import os
 import time
 
@@ -8,16 +9,16 @@ import pytest
 
 try:
     from .test_loopback import (
-        ALPN, CA_FILE, CERT_FILE, SNI, SPSC_EVT_ALMOST_READY, SPSC_EVT_APP_CLOSE,
-        SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA, SPSC_EVT_TX_CLOSE,
-        start_server, wait_for_ready,
+        ALPN, CA_FILE, CERT_FILE, KEY_FILE, SNI, SPSC_EVT_ALMOST_READY,
+        SPSC_EVT_APP_CLOSE, SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA,
+        SPSC_EVT_TX_CLOSE, start_server, wait_for_ready,
     )
     from ._ports import next_port
 except ImportError:
     from test_loopback import (
-        ALPN, CA_FILE, CERT_FILE, SNI, SPSC_EVT_ALMOST_READY, SPSC_EVT_APP_CLOSE,
-        SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA, SPSC_EVT_TX_CLOSE,
-        start_server, wait_for_ready,
+        ALPN, CA_FILE, CERT_FILE, KEY_FILE, SNI, SPSC_EVT_ALMOST_READY,
+        SPSC_EVT_APP_CLOSE, SPSC_EVT_CLOSE, SPSC_EVT_READY, SPSC_EVT_STREAM_DATA,
+        SPSC_EVT_TX_CLOSE, start_server, wait_for_ready,
     )
     from _ports import next_port
 
@@ -25,6 +26,7 @@ from aiopquic._binding._transport import (
     FANOUT_QUIC_STREAM, FANOUT_WT_STREAM, DestSet, TransportContext,
     _cnx_address, stream_ctx_create, stream_ctx_destroy,
 )
+from aiopquic.asyncio.webtransport import WebTransportClient, serve_webtransport
 
 pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
                                 reason="picoquic certs not found")
@@ -187,3 +189,76 @@ def test_last_events_of_a_cnx_carry_its_handle(pair):
     pair.closed.update(e[5] for e in pair.server.drain_rx()
                        if e[0] in (SPSC_EVT_CLOSE, SPSC_EVT_APP_CLOSE))
     assert cnx in pair.closed
+
+
+@pytest.fixture
+async def wt():
+    """(server transport, client transport, its accepted sessions, open)."""
+    port = next_port()
+    accepted = []
+    server = await serve_webtransport(
+        "127.0.0.1", port, "/wt", handler=accepted.append,
+        cert_file=CERT_FILE, key_file=KEY_FILE)
+    client = TransportContext()
+    client.start(is_client=True, alpn="h3", ca_file=CA_FILE,
+                 max_datagram_frame_size=64 * 1024)
+
+    async def dial():
+        n = len(accepted)
+        session = WebTransportClient(client, "127.0.0.1", port, "/wt", sni=SNI)
+        await session.open(timeout=5.0)
+        assert await _until(lambda: len(accepted) > n), "no server session"
+        return session
+    try:
+        yield server._transport, client, accepted, dial
+    finally:
+        client.stop()
+        server.close()
+
+
+async def _until(cond, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not cond():
+        await asyncio.sleep(0.005)
+    return cond()
+
+
+@pytest.mark.asyncio
+async def test_wt_server_cnx_goes_when_its_peer_closes(wt):
+    """h3zero takes the cnx's callback back at the peer's close; the cnx still
+    leaves the table, once, when picoquic deletes it."""
+    server, _, accepted, dial = wt
+    seen = set()
+    for _ in range(3):
+        accepted.clear()
+        sessions = [await dial() for _ in range(CNXS)]
+        cnxs = [s._state.cnx_ptr for s in accepted]
+        assert server.counters["live_cnxs"] == CNXS
+        assert len({_cnx_address(c) for c in cnxs} - {0}) == CNXS
+        assert seen.isdisjoint(cnxs)
+        seen.update(cnxs)
+        for s in sessions:
+            await s.aclose()
+            await s.detach()
+        assert await _until(lambda: server.counters["live_cnxs"] == 0), (
+            f"{server.counters['live_cnxs']} cnxs left")
+        assert not any(_cnx_address(c) for c in cnxs)
+
+
+@pytest.mark.asyncio
+async def test_wt_client_cnx_outlives_its_released_session(wt):
+    """A closed client cnx stays with picoquic until the transport stops, and
+    in the table as long."""
+    _, client, _, dial = wt
+    session = await dial()
+    cnx = session._state.cnx_ptr
+    await session.aclose()
+    await session.detach()
+    del session
+    pops = client.counters["tx_event_ring_pushes"]
+    assert await _until(lambda: client.counters["tx_event_ring_pops"] >= pops)
+    assert client.counters["live_cnxs"] == 1
+    assert _cnx_address(cnx) != 0
+    client.stop()
+    assert client.counters["live_cnxs"] == 0
+    assert _cnx_address(cnx) == 0

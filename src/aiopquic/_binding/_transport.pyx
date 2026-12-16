@@ -356,6 +356,9 @@ cdef extern from "c/callback.h":
     ctypedef struct aiopquic_dgram_table_t:
         uint32_t live
 
+    ctypedef struct aiopquic_cnx_table_t:
+        uint32_t live
+
     ctypedef struct aiopquic_ctx_t:
         spsc_ring_t* rx_event_ring
         spsc_ring_t* tx_event_ring
@@ -436,8 +439,7 @@ cdef extern from "c/callback.h":
         uint64_t cnt_sc_destroy_fc_credit_worker
         uint64_t cnt_sc_destroy_fc_credit_dead_cnx
         uint64_t cnt_wt_control_released
-        uint64_t cnt_cnx_live_walks
-        uint8_t live_cnxs_hooked
+        aiopquic_cnx_table_t live_cnxs
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
         uint64_t worker_set_chain_applied
@@ -455,7 +457,6 @@ cdef extern from "c/callback.h":
     void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
     picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
-                                         picoquic_quic_t* quic,
                                          const void* handle)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
     uint64_t aiopquic_rx_consumed(aiopquic_ctx_t* ctx)
@@ -1907,8 +1908,7 @@ cdef class TransportContext:
             'cc_applied_min_cwin': self._ctx.worker_cc_applied_min_cwin,
             'cc_watching': 1 if self._ctx.cc_watch_cnx is not NULL else 0,
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
-            'cnx_live_walks': self._ctx.cnt_cnx_live_walks,
-            'live_cnxs_hooked': self._ctx.live_cnxs_hooked,
+            'live_cnxs': self._ctx.live_cnxs.live,
             'tx_park_kept_active': self._ctx.cnt_tx_park_kept_active,
             'tx_mark_active_skipped': self._ctx.cnt_tx_mark_active_skipped,
             'tx_wrong_direction_dropped': self._ctx.cnt_tx_wrong_direction_dropped,
@@ -5513,7 +5513,6 @@ cdef extern from "c/test_access.h":
     const char* aiopquic_test_cnx_cc_algorithm(picoquic_cnx_t* cnx)
     int64_t aiopquic_test_cnx_path0_cwin(picoquic_cnx_t* cnx)
     int aiopquic_test_cnx_packet_train_mode(picoquic_cnx_t* cnx)
-    void aiopquic_test_take_perflog(picoquic_quic_t* quic)
     int aiopquic_test_hold_tx_wake(aiopquic_ctx_t* ctx)
     uint32_t aiopquic_test_stream_ctx_refs(aiopquic_stream_ctx_t* sc)
 
@@ -5525,7 +5524,7 @@ cdef picoquic_cnx_t* _cnx_of(uintptr_t cnx_ptr):
     cdef picoquic_cnx_t* cnx
     for t in list(_TRANSPORT_REGISTRY):
         if t._ctx is not NULL and t._quic is not NULL:
-            cnx = aiopquic_cnx_resolve(t._ctx, t._quic, <void*>cnx_ptr)
+            cnx = aiopquic_cnx_resolve(t._ctx, <void*>cnx_ptr)
             if cnx is not NULL:
                 return cnx
     return NULL
@@ -5540,11 +5539,6 @@ def _cnx_address(uintptr_t cnx_ptr):
 def _datagram_priority(uintptr_t cnx_ptr):
     """picoquic's datagram priority for a connection, -1 for none (test only)."""
     return aiopquic_test_cnx_datagram_priority(_cnx_of(cnx_ptr))
-
-
-def _take_perflog(TransportContext t):
-    """Set the quic's perflog slot as picoquic_perflog_setup would (test only)."""
-    aiopquic_test_take_perflog(t._quic)
 
 
 def _hold_tx_wake(TransportContext t):
@@ -5572,11 +5566,6 @@ def _fanout_owed(TransportContext t):
 def _stream_ctx_refs(uintptr_t sc_ptr):
     """References held on a stream context (test only)."""
     return aiopquic_test_stream_ctx_refs(<aiopquic_stream_ctx_t*>sc_ptr)
-
-
-def _live_cnx_attach(TransportContext t):
-    """Re-run the delete-hook attach; only safe with no cnx (test only)."""
-    aiopquic_live_cnx_attach(t._ctx, t._quic)
 
 
 def _default_datagram_priority(TransportContext t):

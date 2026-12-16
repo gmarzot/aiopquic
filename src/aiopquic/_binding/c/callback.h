@@ -97,20 +97,6 @@
 #include <string.h>
 #include <unistd.h>
 
-/* O(N_connections) walk over picoquic's live-cnx list, for a quic whose
- * delete hook is taken (aiopquic_cnx_resolve). */
-static inline int aiopquic_cnx_is_alive(picoquic_quic_t* quic,
-                                         picoquic_cnx_t* cnx) {
-    picoquic_cnx_t* cur = picoquic_get_first_cnx(quic);
-    while (cur) {
-        if (cur == cnx) {
-            return 1;
-        }
-        cur = picoquic_get_next_cnx(cur);
-    }
-    return 0;
-}
-
 /* Connection handles. Everything that outlives a callback (ring entries,
  * Python's cnx_ptr, fanout sets) names a connection by handle, not by
  * picoquic_cnx_t*: a later connection can get a freed one's address. A
@@ -130,6 +116,7 @@ typedef struct {
     uint32_t n;
     uint32_t cap;
     uint32_t free_head;     /* slot + 1, 0: none */
+    uint32_t live;          /* slots in use */
 } aiopquic_cnx_table_t;
 
 /* RFC 9000 §2.1: a unidirectional stream carries data only from its
@@ -491,11 +478,7 @@ typedef struct {
     uint64_t        cnt_tx_wake_lost;       /* TX entries found after a long sleep no producer woke */
     /* Reasons lent to picoquic_close_ex (worker only). */
     struct aiopquic_close_reason* close_reasons;
-    /* Live connections by handle (worker only). live_cnxs_hooked: the
-     * delete hook keeps it current; without it every check walks. */
-    aiopquic_cnx_table_t live_cnxs;
-    uint8_t         live_cnxs_hooked;
-    uint64_t        cnt_cnx_live_walks;     /* liveness checks that walked */
+    aiopquic_cnx_table_t live_cnxs;         /* by handle (worker only) */
     uint64_t        cnt_tx_park_kept_active; /* parks a racing commit kept active */
     uint64_t        cnt_tx_mark_active_skipped; /* commits that needed no MARK_ACTIVE (Python) */
     /* Stream chain outcomes, as the priority ones. */
@@ -522,13 +505,12 @@ typedef struct {
 static _Atomic(uintptr_t) aiopquic_cnx_serial = 1;
 
 /* cnx's handle, given on first use; NULL for a NULL cnx or out of memory.
- * It is kept in cnx->memlog_ctx, which picoquic zeroes at creation and only
- * reads under memlog_call_back, unused here: a connection at a reused
- * address starts without one, and one being deleted still has its own. */
+ * Kept as the cnx's app context, NULL at creation: a connection at a reused
+ * address starts without one. */
 static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     aiopquic_cnx_table_t* t = &ctx->live_cnxs;
     if (cnx == NULL) return NULL;
-    if (cnx->memlog_ctx != NULL) return cnx->memlog_ctx;
+    if (cnx->app_cnx_ctx != NULL) return cnx->app_cnx_ctx;
     uint32_t i;
     if (t->free_head != 0) {
         i = t->free_head - 1;
@@ -553,7 +535,8 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     void* handle = (void*)(serial << AIOPQUIC_CNX_SLOT_BITS | i);
     t->slots[i].cnx = cnx;
     t->slots[i].handle = handle;
-    cnx->memlog_ctx = handle;
+    t->live++;
+    picoquic_set_app_cnx_ctx(cnx, handle);
     return handle;
 }
 
@@ -570,6 +553,7 @@ static inline void aiopquic_cnx_slot_free(aiopquic_cnx_table_t* t,
     e->cnx = NULL;
     e->handle = (void*)(uintptr_t)t->free_head;
     t->free_head = (uint32_t)(e - t->slots) + 1;
+    t->live--;
 }
 
 static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx);
@@ -842,64 +826,27 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     }
 }
 
-/* picoquic calls perflog_fn from picoquic_delete_cnx (cnx, 0) and from
- * picoquic_free (NULL, 1), on the thread that owns the quic. A cnx's last
- * callbacks come after this one and still find its handle. */
-static int aiopquic_cnx_delete_hook(picoquic_quic_t* quic, picoquic_cnx_t* cnx,
-                                    int should_delete) {
-    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)quic->v_perflog_ctx;
-    if (ctx != NULL) {
-        if (cnx != NULL) {
-            aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(
-                &ctx->live_cnxs, aiopquic_cnx_handle(ctx, cnx));
-            if (e != NULL) aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
-            aiopquic_chain_drop_cnx(ctx, cnx);
-        }
-        if (should_delete) {
-            ctx->live_cnxs_hooked = 0;
-            quic->perflog_fn = NULL;
-            quic->v_perflog_ctx = NULL;
-        }
-    }
-    return 0;
+/* picoquic's deletion callback, on the worker. The cnx's last callbacks come
+ * before it and still resolve. */
+static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* handle, void* v_ctx) {
+    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)v_ctx;
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
+    if (e != NULL && e->cnx == cnx) aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
+    aiopquic_chain_drop_cnx(ctx, cnx);
 }
 
-/* Call before the quic has a cnx. A quic with its own perflog only walks. */
+/* Call before the quic has a cnx. */
 static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
                                             picoquic_quic_t* quic) {
-    ctx->live_cnxs_hooked = 0;
-    if (quic->perflog_fn == NULL) {
-        quic->perflog_fn = aiopquic_cnx_delete_hook;
-        quic->v_perflog_ctx = ctx;
-        ctx->live_cnxs_hooked = 1;
-    }
-}
-
-/* aiopquic_cnx_resolve without the delete hook: the cnx must be in picoquic's
- * list and still carry the handle. */
-static picoquic_cnx_t* aiopquic_cnx_resolve_walk(aiopquic_ctx_t* ctx,
-                                                 picoquic_quic_t* quic,
-                                                 aiopquic_cnx_slot_t* e) {
-    ctx->live_cnxs_hooked = 0;
-    if (e->cnx == NULL) return NULL;
-    ctx->cnt_cnx_live_walks++;
-    if (aiopquic_cnx_is_alive(quic, e->cnx) && e->cnx->memlog_ctx == e->handle) {
-        return e->cnx;
-    }
-    aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
-    return NULL;
+    picoquic_set_cnx_deleted_callback(quic, aiopquic_cnx_deleted_cb, ctx);
 }
 
 /* The live connection a handle names, or NULL once picoquic deleted it.
- * Worker thread. A perflog set after attach (e.g. picoquic_perflog_setup)
- * stops the delete hook; picoquic's list is walked from then on. */
+ * Worker thread. */
 static inline picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
-                                                   picoquic_quic_t* quic,
                                                    const void* handle) {
     aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
-    if (e == NULL) return NULL;
-    return quic->perflog_fn == aiopquic_cnx_delete_hook
-        ? e->cnx : aiopquic_cnx_resolve_walk(ctx, quic, e);
+    return e != NULL ? e->cnx : NULL;
 }
 
 /* Usable datagram payload ceiling for this cnx: min(local TP, remote
@@ -2517,7 +2464,7 @@ static void aiopquic_run_deferred_resets(picoquic_quic_t* quic,
             pp = &d->next;
             continue;
         }
-        d->cnx = aiopquic_cnx_resolve(ctx, quic, d->handle);
+        d->cnx = aiopquic_cnx_resolve(ctx, d->handle);
         if (d->cnx != NULL && !ready) {
             pp = &d->next;
             continue;
@@ -2618,8 +2565,8 @@ static void aiopquic_apply_cc_algorithm(aiopquic_ctx_t* ctx,
 
 /* Lowest path-0 window of the cnx watched after a switch, until the
  * watch ends or the cnx goes. */
-static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx, picoquic_quic_t* quic) {
-    picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, quic, ctx->cc_watch_cnx);
+static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx) {
+    picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, ctx->cc_watch_cnx);
     if (picoquic_current_time() >= ctx->cc_watch_until
             || cnx == NULL || cnx->nb_paths == 0) {
         __atomic_store_n(&ctx->cc_watch_cnx, NULL, __ATOMIC_RELEASE);
@@ -2686,11 +2633,11 @@ static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx
 }
 
 /* Each mark checks its own cnx, as the stale-cnx guard does per event. */
-static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
+static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx,
                                       aiopquic_mark_batch_t* b) {
     for (uint32_t i = 0; i < b->n; i++) {
         aiopquic_mark_t* m = &b->marks[i];
-        picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, quic, m->cnx);
+        picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, m->cnx);
         if (cnx == NULL) {
             ctx->cnt_tx_event_dropped_dead_cnx++;
         } else if (m->wt) {
@@ -2735,7 +2682,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
     aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)callback_ctx;
     ctx->cnt_loop_cb++;
     if (ctx->cc_watch_cnx != NULL && quic != NULL) {
-        aiopquic_cc_watch(ctx, quic);
+        aiopquic_cc_watch(ctx);
     }
     /* Running: producers may skip the wake until time_check re-arms. */
     if (__atomic_load_n(&ctx->tx_worker_idle, __ATOMIC_RELAXED) != 0) {
@@ -2875,7 +2822,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                         (aiopquic_mark_batch_t*)entry->stream_ctx;
                     entry->stream_ctx = NULL;
                     if (b != NULL) {
-                        aiopquic_mark_batch_apply(ctx, quic, b);
+                        aiopquic_mark_batch_apply(ctx, b);
                     }
                     ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
                     aiopquic_maybe_fire_tx_event_ring_drained(ctx);
@@ -2901,10 +2848,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                  * picoquic_cnx_t*. TX_WT_OPEN in particular CREATES the
                  * picoquic cnx (via picowt_prepare_client_cnx) and stashes
                  * it into wt_session->cnx. The raw-QUIC liveness guard
-                 * below must not be applied to these: walking picoquic's
-                 * live-cnx list with a wt_session pointer always misses
-                 * and drops the event. WT sessions track their own
-                 * lifecycle inside aiopquic_wt_handle_tx. */
+                 * below must not be applied to these: a wt_session pointer
+                 * is no handle, so it would drop them. WT sessions track
+                 * their own lifecycle inside aiopquic_wt_handle_tx. */
                 if ((entry->event_type >= SPSC_EVT_TX_WT_OPEN &&
                      entry->event_type <= SPSC_EVT_TX_WT_STOP_SENDING) ||
                     entry->event_type == SPSC_EVT_TX_WT_SESSION_CLEANUP ||
@@ -2923,7 +2869,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 /* Stale-cnx guard. Drops events whose cnx was freed
                  * between the Python push and this pop. Without this,
                  * any picoquic_* call below UAFs. */
-                picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, quic, entry->cnx);
+                picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, entry->cnx);
                 if (cnx == NULL) {
                     ctx->cnt_tx_event_dropped_dead_cnx++;
                     if (entry->event_type == SPSC_EVT_TX_OPEN_FLOW_CONTROL &&
