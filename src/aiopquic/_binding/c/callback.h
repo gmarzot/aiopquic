@@ -120,9 +120,8 @@ static inline int aiopquic_cnx_is_alive(picoquic_quic_t* quic,
 #define AIOPQUIC_CNX_SLOT_MASK (((uintptr_t)1 << AIOPQUIC_CNX_SLOT_BITS) - 1)
 
 typedef struct {
-    picoquic_cnx_t* cnx;    /* NULL once deleted */
-    void*           handle;
-    uint32_t        next_free;  /* slot + 1, 0: none */
+    picoquic_cnx_t* cnx;    /* NULL in a free slot */
+    void*           handle; /* in a free slot the next one's number + 1, 0: none */
 } aiopquic_cnx_slot_t;
 
 /* Worker thread only. */
@@ -533,7 +532,7 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     uint32_t i;
     if (t->free_head != 0) {
         i = t->free_head - 1;
-        t->free_head = t->slots[i].next_free;
+        t->free_head = (uint32_t)(uintptr_t)t->slots[i].handle;
     } else {
         if (t->n == t->cap) {
             uint32_t cap = t->cap ? t->cap * 2 : 64;
@@ -554,25 +553,22 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     void* handle = (void*)(serial << AIOPQUIC_CNX_SLOT_BITS | i);
     t->slots[i].cnx = cnx;
     t->slots[i].handle = handle;
-    t->slots[i].next_free = 0;
     cnx->memlog_ctx = handle;
     return handle;
 }
 
-/* The slot a handle names while its connection exists, else NULL. */
+/* The slot that holds handle, or NULL. A value that is no handle (NULL
+ * among them) finds nothing or a free slot, whose cnx is NULL. */
 static inline aiopquic_cnx_slot_t* aiopquic_cnx_slot_of(
         const aiopquic_cnx_table_t* t, const void* handle) {
     uintptr_t i = (uintptr_t)handle & AIOPQUIC_CNX_SLOT_MASK;
-    if (handle == NULL || i >= t->n) return NULL;
-    aiopquic_cnx_slot_t* e = &t->slots[i];
-    return (e->cnx != NULL && e->handle == handle) ? e : NULL;
+    return (i < t->n && t->slots[i].handle == handle) ? &t->slots[i] : NULL;
 }
 
 static inline void aiopquic_cnx_slot_free(aiopquic_cnx_table_t* t,
                                           aiopquic_cnx_slot_t* e) {
     e->cnx = NULL;
-    e->handle = NULL;
-    e->next_free = t->free_head;
+    e->handle = (void*)(uintptr_t)t->free_head;
     t->free_head = (uint32_t)(e - t->slots) + 1;
 }
 
@@ -879,25 +875,31 @@ static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
     }
 }
 
+/* aiopquic_cnx_resolve without the delete hook: the cnx must be in picoquic's
+ * list and still carry the handle. */
+static picoquic_cnx_t* aiopquic_cnx_resolve_walk(aiopquic_ctx_t* ctx,
+                                                 picoquic_quic_t* quic,
+                                                 aiopquic_cnx_slot_t* e) {
+    ctx->live_cnxs_hooked = 0;
+    if (e->cnx == NULL) return NULL;
+    ctx->cnt_cnx_live_walks++;
+    if (aiopquic_cnx_is_alive(quic, e->cnx) && e->cnx->memlog_ctx == e->handle) {
+        return e->cnx;
+    }
+    aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
+    return NULL;
+}
+
 /* The live connection a handle names, or NULL once picoquic deleted it.
  * Worker thread. A perflog set after attach (e.g. picoquic_perflog_setup)
- * stops the delete hook; from then on the cnx is looked up in picoquic's
- * list, and must still carry the handle. */
+ * stops the delete hook; picoquic's list is walked from then on. */
 static inline picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
                                                    picoquic_quic_t* quic,
                                                    const void* handle) {
     aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
     if (e == NULL) return NULL;
-    if (ctx->live_cnxs_hooked) {
-        if (quic->perflog_fn == aiopquic_cnx_delete_hook) return e->cnx;
-        ctx->live_cnxs_hooked = 0;
-    }
-    ctx->cnt_cnx_live_walks++;
-    if (aiopquic_cnx_is_alive(quic, e->cnx) && e->cnx->memlog_ctx == handle) {
-        return e->cnx;
-    }
-    aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
-    return NULL;
+    return quic->perflog_fn == aiopquic_cnx_delete_hook
+        ? e->cnx : aiopquic_cnx_resolve_walk(ctx, quic, e);
 }
 
 /* Usable datagram payload ceiling for this cnx: min(local TP, remote
