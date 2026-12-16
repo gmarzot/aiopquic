@@ -188,6 +188,7 @@ async def test_port_taken_after_the_check_raises(kind, held, named, monkeypatch)
         passed.add(addrs[0])
 
     monkeypatch.setattr(_transport, "_bind_preflight", pass_once)
+    gc.collect()    # an earlier test's transport takes its thread with it
     port, threads = next_port(), _threads()
     with _hold(held, port):
         with pytest.raises(OSError) as e:
