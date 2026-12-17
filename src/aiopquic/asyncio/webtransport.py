@@ -1079,6 +1079,7 @@ class WebTransportSession:
             # events() returns once it reads the close.
             self._event_queue.put_nowait(WebTransportSessionClosed(
                 error_code=error_code, reason=memoryview(bytes(reason))))
+            self._leave_server()
 
     def drain(self) -> None:
         self._state.push_drain()
@@ -1175,9 +1176,12 @@ class WebTransportSession:
         if not self._fin_sent:
             self._fin_sent = True
             self._push_or_retry(self._state.push_fin, "FIN")
+        self._leave_server()
+
+    def _leave_server(self) -> None:
+        """A closed server session leaves the dispatcher's table; the
+        dispatcher stays for the next CONNECT."""
         if self._role == "server":
-            # A closed server session leaves the dispatcher's table;
-            # the dispatcher stays for the next CONNECT.
             _get_dispatcher_registry().release(
                 self._loop, self._transport, self)
 
@@ -1457,7 +1461,9 @@ class _Dispatcher:
         self._sessions[session._state.session_ptr] = session
 
     def remove_session(self, session: WebTransportSession) -> None:
-        self._sessions.pop(session._state.session_ptr, None)
+        ptr = session._state.session_ptr
+        self._sessions.pop(ptr, None)
+        self._spawned.discard(ptr)
 
     def set_acceptor(self, acceptor) -> None:
         """Install the server-side handler invoked once per

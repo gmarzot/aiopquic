@@ -253,27 +253,17 @@ if expect_fusion:
             else:
                 print("  fusion     : FAIL - Fusion not linked (portable / PERF=0 build)")
                 ok = False
-# Report the runtime-linked OpenSSL — the real "am I on the fast path?"
-# signal (OpenSSL version dominates throughput; may differ from Python's
-# ssl module). Best-effort; never fails the verify.
+# The OpenSSL a program runs on. `ssl` first, as asyncio imports it: it may
+# load the system's copy, which the binding then shares. Never fails the verify.
 try:
-    from aiopquic._binding import _transport  # noqa: F401  (maps libcrypto)
-    import ctypes
-    ossl_path = None
-    try:
-        with open("/proc/self/maps") as fh:
-            for line in fh:
-                if "libcrypto" in line:
-                    ossl_path = line.split()[-1]
-                    break
-    except OSError:
-        pass
-    lib = ctypes.CDLL(ossl_path) if ossl_path else ctypes.CDLL("libcrypto.so.3")
-    lib.OpenSSL_version.restype = ctypes.c_char_p
-    ver = lib.OpenSSL_version(0).decode()
-    print("  openssl    : %s%s" % (ver, (" (%s)" % ossl_path) if ossl_path else ""))
-    lib.OpenSSL_version_num.restype = ctypes.c_ulong
-    if lib.OpenSSL_version_num() < 0x30500000:
+    import ssl  # noqa: F401
+    from aiopquic._binding._transport import openssl_is_older, openssl_versions
+    built, loaded, path = openssl_versions()
+    print("  openssl    : %s%s" % (loaded, (" (%s)" % path) if path else ""))
+    if openssl_is_older(built, loaded):
+        print("  openssl    : WARNING - built with %s but running on %s: put the %s library"
+              " directory on LD_LIBRARY_PATH" % (built, loaded, built))
+    elif openssl_is_older("3.5", loaded):
         print("  openssl    : WARNING - older than 3.5: per-packet AES-GCM calls cost ~8% more"
               " relay CPU; set OPENSSL_ROOT_DIR to a 3.5+ build")
 except Exception:
