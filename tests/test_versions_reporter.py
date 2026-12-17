@@ -23,6 +23,7 @@ import subprocess
 import pytest
 
 from aiopquic import versions as V
+from aiopquic._binding import _transport as T
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None,
                                 reason="git not available")
@@ -203,3 +204,44 @@ class TestReporterDegradation:
         V.print_versions(file=buf)
         out = buf.getvalue()
         assert "picoquic:" in out and "picotls:" in out
+
+
+class TestOpenSSL:
+    """The OpenSSL in use, which need not be the one built against."""
+
+    @pytest.mark.parametrize("built,loaded,older", [
+        ("3.5.10", "3.0.13", True),
+        ("3.5.10", "3.5.5", False),
+        ("3.0.13", "3.5.10", False),
+        ("4.0.0", "3.5.10", True),
+        ("3.10.0", "3.9.2", True),
+        ("3.5.0-beta1", "3.5.10", False),
+    ])
+    def test_older_means_an_earlier_minor_release(self, built, loaded, older):
+        assert T.openssl_is_older(built, loaded) is older
+
+    def test_reports_the_library_the_binding_calls(self):
+        built, loaded, path = T.openssl_versions()
+        assert built[0].isdigit() and loaded[0].isdigit()
+        version, reported = V._openssl_info()
+        assert version == f"OpenSSL {loaded}" and reported == path
+
+    def _start(self, monkeypatch, caplog, versions):
+        monkeypatch.setattr(T, "openssl_versions", lambda: versions)
+        monkeypatch.setattr(T, "_openssl_checked", False)
+        with caplog.at_level("WARNING", logger="aiopquic"):
+            for _ in range(2):
+                ctx = T.TransportContext()
+                ctx.start(is_client=True, alpn="hq-interop")
+                ctx.stop()
+        return [r.getMessage() for r in caplog.records
+                if "OpenSSL" in r.getMessage()]
+
+    def test_start_warns_once_when_an_older_one_runs(self, monkeypatch, caplog):
+        (line,) = self._start(monkeypatch, caplog,
+                              ("3.5.10", "3.0.13", "/usr/lib/libcrypto.so.3"))
+        assert "3.5.10" in line and "3.0.13 (/usr/lib/libcrypto.so.3)" in line
+
+    def test_start_is_quiet_when_the_release_matches(self, monkeypatch, caplog):
+        assert not self._start(monkeypatch, caplog,
+                               ("3.5.10", "3.5.5", "/opt/libcrypto.so.3"))

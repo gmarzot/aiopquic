@@ -1228,6 +1228,55 @@ cdef int _fill_sockaddr(str host, int port, sockaddr_storage* out,
 
 _log = _logging.getLogger("aiopquic")
 
+cdef extern from *:
+    """
+    #include <dlfcn.h>
+    #include <openssl/crypto.h>
+    static const char* aiopquic_libcrypto_path(void) {
+        Dl_info info;
+        return dladdr((void*)(uintptr_t)OpenSSL_version, &info)
+            ? info.dli_fname : NULL;
+    }
+    """
+    const char* OPENSSL_VERSION_TEXT
+    int OPENSSL_VERSION
+    const char* OpenSSL_version(int t)
+    const char* aiopquic_libcrypto_path()
+
+
+def openssl_versions():
+    """(built, loaded, path): the version of OpenSSL compiled against, the
+    one running, e.g. "3.5.10", and that one's file or None."""
+    cdef const char* path = aiopquic_libcrypto_path()
+    return (OPENSSL_VERSION_TEXT.decode().split()[1],
+            OpenSSL_version(OPENSSL_VERSION).decode().split()[1],
+            path.decode(errors="replace") if path != NULL else None)
+
+
+def openssl_is_older(built, loaded):
+    """True when `loaded` is of an earlier major.minor than `built`."""
+    return ([int(n) for n in loaded.split(".")[:2]]
+            < [int(n) for n in built.split(".")[:2]])
+
+
+_openssl_checked = False
+
+
+def _check_openssl():
+    """Warn, once, when the process runs an older OpenSSL than it was built
+    for: shared libraries of one name are loaded once, and the first wins."""
+    global _openssl_checked
+    if _openssl_checked:
+        return
+    _openssl_checked = True
+    built, loaded, path = openssl_versions()
+    if openssl_is_older(built, loaded):
+        _log.warning(
+            "built with OpenSSL %s but running on %s (%s): encryption is "
+            "slower, and servers refuse clients that offer ML-KEM. Something "
+            "loaded that copy first, often Python's ssl module; put the %s "
+            "library directory on LD_LIBRARY_PATH", built, loaded, path, built)
+
 _PMTUD_POLICIES = {
     "basic": picoquic_pmtud_basic,
     "delayed": picoquic_pmtud_delayed,
@@ -4368,6 +4417,7 @@ cdef class TransportContext:
         if self._ctx.eventfd < 0:
             raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
+        _check_openssl()
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
 
