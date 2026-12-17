@@ -226,7 +226,8 @@ def _frames_sent(path):
     text = re.sub(r'"version_negotiation": ("chosen": [^}]*})',
                   r'"version_negotiation": {\1', text)
     out = []
-    for _t, _cat, name, data in json.loads(text)["traces"][0]["events"]:
+    for ev in json.loads(text)["traces"][0]["events"]:
+        name, data = ev["name"].removeprefix("quic:"), ev["data"]
         if name != "packet_sent":
             continue
         for fr in data.get("frames", []):

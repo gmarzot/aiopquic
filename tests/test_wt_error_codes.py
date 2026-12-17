@@ -57,11 +57,11 @@ def _received_codes(qlog_dir, frame_types):
         events = json.load(f)["traces"][0]["events"]
     codes = {}
     for ev in events:
-        if ev[2] != "packet_received":
+        if ev["name"] != "quic:packet_received":
             continue
-        for fr in ev[3].get("frames") or []:
+        for fr in ev["data"].get("frames") or []:
             if fr["frame_type"] in frame_types:
-                codes[fr.get("id", fr.get("stream_id"))] = fr["error_code"]
+                codes[fr.get("stream_id")] = fr["error_code"]
     return codes
 
 

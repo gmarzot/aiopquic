@@ -167,6 +167,9 @@ reconcile_submodules() {
     if [ -n "${drift}" ]; then
         warn "submodule drift (working tree != recorded commit): ${drift}"
         say "reconciling picoquic + picotls to the checked-out commit..."
+        if [[ " ${drift}" == *" third_party/picoquic "* ]]; then
+            unapply_patches
+        fi
         git -C "${SCRIPT_DIR}" submodule update --init --recursive \
             third_party/picoquic third_party/picotls
         if [ "${AIOPQUIC_IO_URING:-0}" = "1" ]; then
@@ -250,25 +253,19 @@ if expect_fusion:
             else:
                 print("  fusion     : FAIL - Fusion not linked (portable / PERF=0 build)")
                 ok = False
-# Report the runtime-linked OpenSSL — the real "am I on the fast path?"
-# signal (OpenSSL version dominates throughput; may differ from Python's
-# ssl module). Best-effort; never fails the verify.
+# The OpenSSL a program runs on. `ssl` first, as asyncio imports it: it may
+# load the system's copy, which the binding then shares. Never fails the verify.
 try:
-    from aiopquic._binding import _transport  # noqa: F401  (maps libcrypto)
-    import ctypes
-    ossl_path = None
-    try:
-        with open("/proc/self/maps") as fh:
-            for line in fh:
-                if "libcrypto" in line:
-                    ossl_path = line.split()[-1]
-                    break
-    except OSError:
-        pass
-    lib = ctypes.CDLL(ossl_path) if ossl_path else ctypes.CDLL("libcrypto.so.3")
-    lib.OpenSSL_version.restype = ctypes.c_char_p
-    ver = lib.OpenSSL_version(0).decode()
-    print("  openssl    : %s%s" % (ver, (" (%s)" % ossl_path) if ossl_path else ""))
+    import ssl  # noqa: F401
+    from aiopquic._binding._transport import openssl_is_older, openssl_versions
+    built, loaded, path = openssl_versions()
+    print("  openssl    : %s%s" % (loaded, (" (%s)" % path) if path else ""))
+    if openssl_is_older(built, loaded):
+        print("  openssl    : WARNING - built with %s but running on %s: put the %s library"
+              " directory on LD_LIBRARY_PATH" % (built, loaded, built))
+    elif openssl_is_older("3.5", loaded):
+        print("  openssl    : WARNING - older than 3.5: per-packet AES-GCM calls cost ~8% more"
+              " relay CPU; set OPENSSL_ROOT_DIR to a 3.5+ build")
 except Exception:
     pass
 sys.exit(0 if ok else 4)
@@ -276,29 +273,108 @@ PY
 }
 
 # --- Local picoquic patches (PRs not merged upstream yet) ---------------
-# Applies patches/*.patch to the vendored submodule. Idempotent: a patch
-# that reverse-applies is already in and is skipped. AIOPQUIC_SKIP_PATCHES=1
-# skips them all.
+# Applies patches/*.patch to the vendored submodule, in name order. A patch
+# that reverse-applies is already in (merged upstream) and is skipped. The
+# set applied and the files it left are stamped in the submodule; when
+# either changes, the files the old and new sets touch are restored to the
+# submodule's HEAD first, so patches may rewrite each other's lines.
+# AIOPQUIC_SKIP_PATCHES=1 skips them.
+PATCH_STAMP="${PICOQUIC_DIR}/.aiopquic-patches"
+
+# Paths the patches name, one per line (binary patches have no ---/+++).
+_patch_paths() {
+    sed -n -e 's#^diff --git a/\(.*\) b/.*#\1#p' -e 's#^--- a/##p' -e 's#^+++ b/##p' "$@" | sort -u
+}
+
+# Hash of the paths on stdin as they are now (absent ones included).
+_paths_hash() {
+    local f
+    while IFS= read -r f; do
+        echo "${f}"
+        [ ! -f "${PICOQUIC_DIR}/${f}" ] || cat "${PICOQUIC_DIR}/${f}"
+    done | _sha256
+}
+
+# Restore the paths on stdin to the submodule's HEAD; remove those a patch
+# created. Bash 3.2 (macOS) safe.
+_restore_patched() {
+    local f changed=""
+    while IFS= read -r f; do
+        [ -n "${f}" ] || continue
+        if git -C "${PICOQUIC_DIR}" cat-file -e "HEAD:${f}" 2>/dev/null; then
+            if ! git -C "${PICOQUIC_DIR}" diff --quiet HEAD -- "${f}"; then
+                changed="${changed}  ${f}\n"
+                git -C "${PICOQUIC_DIR}" checkout -q HEAD -- "${f}"
+            fi
+        elif [ -e "${PICOQUIC_DIR}/${f}" ]; then
+            changed="${changed}  ${f} (removed)\n"
+            rm -f "${PICOQUIC_DIR}/${f}"
+        fi
+    done
+    if [ -n "${changed}" ]; then
+        warn "restored patched picoquic files to HEAD before applying the patch set:"
+        printf "%b" "${changed}" >&2
+    fi
+}
+
 apply_patches() {
     if [ "${AIOPQUIC_SKIP_PATCHES:-0}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_SKIP_PATCHES=1: skipping patch application${COLOR_OFF}"
         return 0
     fi
     [ -d "${PATCH_DIR}" ] || return 0
+    local applied
+    applied="$(applied_dir)" && mkdir -p "${applied}"
     shopt -s nullglob
-    for patch in "${PATCH_DIR}"/*.patch; do
+    local patches=("${PATCH_DIR}"/*.patch)
+    shopt -u nullglob
+    [ ${#patches[@]} -gt 0 ] || return 0
+    local want
+    want="$( { git -C "${PICOQUIC_DIR}" rev-parse HEAD; for patch in "${patches[@]}"; do basename "${patch}"; cat "${patch}"; done; } | _sha256)"
+    if [ -f "${PATCH_STAMP}" ] && [ "$(sed -n 1p "${PATCH_STAMP}")" = "${want}" ] \
+        && [ "$(sed -n 2p "${PATCH_STAMP}")" = "$(tail -n +3 "${PATCH_STAMP}" | _paths_hash)" ]; then
+        echo -e "${COLOR_GREEN}patches: set already applied (${#patches[@]} patches)${COLOR_OFF}"
+        return 0
+    fi
+    { _patch_paths "${patches[@]}"; [ ! -f "${PATCH_STAMP}" ] || tail -n +3 "${PATCH_STAMP}"; } | sort -u | _restore_patched
+    for patch in "${patches[@]}"; do
         name="$(basename "${patch}")"
         if git -C "${PICOQUIC_DIR}" apply --check "${patch}" >/dev/null 2>&1; then
             echo -e "${COLOR_GREEN}applying ${name}${COLOR_OFF}"
             git -C "${PICOQUIC_DIR}" apply "${patch}"
+            [ -n "${applied}" ] && cp "${patch}" "${applied}/"
         elif git -C "${PICOQUIC_DIR}" apply --check --reverse "${patch}" >/dev/null 2>&1; then
             echo -e "${COLOR_GREEN}${name}: already applied (skipping)${COLOR_OFF}"
+            [ -n "${applied}" ] && cp "${patch}" "${applied}/"
         else
             echo -e "${COLOR_RED}${name}: cannot apply cleanly AND not already applied — likely upstream-merged or conflicts; remove the patch if so${COLOR_OFF}" >&2
             exit 1
         fi
     done
-    shopt -u nullglob
+    { echo "${want}"; _patch_paths "${patches[@]}" | _paths_hash; _patch_paths "${patches[@]}"; } > "${PATCH_STAMP}"
+}
+
+# Copies of the patches applied to picoquic, kept in its git dir.
+applied_dir() {
+    local gitdir
+    gitdir="$(git -C "${PICOQUIC_DIR}" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+    printf '%s/aiopquic-applied' "${gitdir}"
+}
+
+# Takes the applied patches back out of picoquic, last first, so the
+# submodule can move to another commit; files a patch added go too. Other
+# local changes stay, and the move then stops on them.
+unapply_patches() {
+    local dir patch
+    dir="$(applied_dir)" || return 0
+    ls "${dir}"/*.patch >/dev/null 2>&1 || dir="${PATCH_DIR}"
+    while IFS= read -r patch; do
+        if git -C "${PICOQUIC_DIR}" apply --check --reverse "${patch}" >/dev/null 2>&1; then
+            say "taking out $(basename "${patch}") before the submodule moves"
+            git -C "${PICOQUIC_DIR}" apply --reverse "${patch}"
+        fi
+    done < <(ls -1 "${dir}"/*.patch 2>/dev/null | sort -r)
+    [ "${dir}" = "${PATCH_DIR}" ] || rm -rf "${dir}"
 }
 
 # --- Native build (picotls + picoquic) ----------------------------------
@@ -319,7 +395,9 @@ build_native() {
 
     apply_patches
 
-    CMAKE_OPENSSL_ARGS=()
+    # A cached OpenSSL from an earlier configure would outlive a change of
+    # OPENSSL_ROOT_DIR: search again each time.
+    CMAKE_OPENSSL_ARGS=("-UOPENSSL_*")
     if [ -n "${OPENSSL_ROOT_DIR:-}" ]; then
         echo -e "${COLOR_GREEN}Using OPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}${COLOR_OFF}"
         CMAKE_OPENSSL_ARGS+=("-DOPENSSL_ROOT_DIR=${OPENSSL_ROOT_DIR}")
@@ -415,6 +493,14 @@ build_native() {
     PICOTLS_PERF_ARGS=()
     if [ "${AIOPQUIC_WHEEL_BUILD:-0}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_WHEEL_BUILD=1: portable build, host-tuned flags suppressed (caller drives PICOQUIC_C_FLAGS / CMAKE_ARGS)${COLOR_OFF}"
+        # Fusion is CPUID-dispatched, so portable x86_64 wheels carry it too.
+        case "$(uname -m)" in
+            x86_64|amd64)
+                PICOQUIC_PERF_ARGS+=("-DPTLS_WITH_FUSION=ON")
+                PICOTLS_PERF_ARGS+=("-DWITH_FUSION=ON")
+                WANT_FUSION=1
+                ;;
+        esac
     elif [ "${AIOPQUIC_PERF:-1}" = "1" ]; then
         echo -e "${COLOR_GREEN}AIOPQUIC_PERF=1 (default): host-tuned perf flags enabled (Fusion if x86_64, DISABLE_DEBUG_PRINTF, -O3 -march=native -flto)${COLOR_OFF}"
         PICOQUIC_PERF_ARGS+=("-DDISABLE_DEBUG_PRINTF=ON")

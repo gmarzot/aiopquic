@@ -5,7 +5,11 @@ from contextlib import suppress
 
 import pytest
 
+from aiopquic._binding._transport import stream_ctx_create
 from aiopquic.asyncio import webtransport as wt
+
+# A real stream context: the session may mark the one a reply carries.
+SC = stream_ctx_create()
 
 
 class Transport:
@@ -34,7 +38,8 @@ class State:
         self.blocked = False
         self.retire_errors = deque()
 
-    def push_create_stream(self, bidir):
+    def push_create_stream(self, bidir, initial=b"", end_stream=False,
+                           stream_ring_cap=0, priority=-1, chain=None, order=None):
         if self.create_error:
             raise self.create_error
         self.submitted.put_nowait(bidir)
@@ -79,7 +84,7 @@ async def submitted(s, *, bidir=True, timeout=5):
 
 def reply(s, sid, error=0):
     s._on_event((wt._EVT_WT_STREAM_CREATED, sid, None, False, error,
-                 0, 0, 123 if not error else 0))
+                 0, 0, SC if not error else 0))
 
 
 async def retired(s):
@@ -106,7 +111,7 @@ async def test_abandoned_create_keeps_exactly_one_reply_slot(cancel):
     assert await second == 6
     await retired(s)
     assert s._state.commands == [('reset', 4, 0), ('stop', 4, 0)]
-    assert s._stream_tx_ctxs == {6: 123}
+    assert s._stream_tx_ctxs == {6: SC}
     assert not s._pending_creates
 
 
@@ -270,3 +275,40 @@ async def test_session_close_releases_tombstones_cleanup_and_pending_callers(rem
     reply(s, 6)
     assert not s._stream_tx_ctxs
     assert not s._orphan_stream_commands
+
+
+async def test_full_ring_recheck_honours_timeout():
+    # The ring drained before the park could arm: the create rechecks
+    # without parking, and still times out.
+    s = session()
+    s._state.create_error = BufferError('full')
+    s._transport.arm_result = False
+    task = asyncio.create_task(s.create_stream(timeout=0.05))
+    done, _ = await asyncio.wait({task}, timeout=1)
+    if not done:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        pytest.fail('create spun past its timeout')
+    with pytest.raises(TimeoutError):
+        task.result()
+    assert not s._pending_creates and s._ring_parked_creates == 0
+
+
+async def test_raising_on_created_does_not_abort_session_close(caplog):
+    s = session()
+
+    def boom(sid):
+        raise RuntimeError('app callback')
+
+    assert s.create_stream_nowait(on_created=boom, initial=b'x', end_stream=True)
+    assert s._state.submitted.get_nowait() is False
+    awaited = await submitted(s, timeout=5)
+    writer_woken = asyncio.Event()
+    s._stream_tx_drain_events[2] = writer_woken
+    s.close()
+    with pytest.raises(wt.WebTransportError, match='session closed'):
+        await asyncio.wait_for(awaited, 1)
+    assert writer_woken.is_set()
+    assert not s._pending_creates
+    assert 'on_created callback failed' in caplog.text
