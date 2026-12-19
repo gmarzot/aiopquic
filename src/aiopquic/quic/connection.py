@@ -39,7 +39,9 @@ def drain_and_route(transport, route) -> None:
     finally:
         transport.release_batch()
 
-from .configuration import QuicConfiguration
+from .configuration import (
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
+)
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
     ProtocolNegotiated, StreamDataReceived, StreamReset,
@@ -274,7 +276,7 @@ class QuicConnection:
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
             is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
@@ -387,6 +389,14 @@ class QuicConnection:
         IPv4-mapped IPv6 address is returned as IPv4."""
         if self._cnx_ptr and self._transport is not None:
             return self._transport.peer_address(self._cnx_ptr)
+        return None
+
+    def peer_certificate(self, binary_form: bool = False) -> dict | bytes | None:
+        """The client certificate this server verified, as
+        ssl.SSLSocket.getpeercert(): a dict, or DER with binary_form=True.
+        None when the client sent none or the server asks for none."""
+        if self._cnx_ptr and self._transport is not None:
+            return self._transport.peer_certificate(self._cnx_ptr, binary_form)
         return None
 
     def local_address(self) -> tuple[str, int] | None:
@@ -1520,7 +1530,10 @@ class QuicEngine:
 
     def __init__(self, *, configuration: QuicConfiguration,
                  create_protocol, stream_handler=None):
-        self._configuration = configuration
+        # QuicClientEngine passes None and sets its own, a client's, later.
+        self._server = configuration is not None
+        self._configuration = (configuration if configuration is None
+                               else _server_configuration(configuration))
         self._create_protocol = create_protocol
         self._stream_handler = stream_handler
         self._transport: TransportContext | None = None
@@ -1555,9 +1568,10 @@ class QuicEngine:
             alpn_list=(list(cfg.alpn_protocols)
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
-            is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            is_client=False if self._server else cfg.is_client,
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
+            client_auth=_client_auth(cfg, self._server),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
             max_datagram_frame_size=(cfg.max_datagram_frame_size or 0),

@@ -28,7 +28,9 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from aiopquic.quic.configuration import QuicConfiguration
+from aiopquic.quic.configuration import (
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
+)
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.quic.connection import drain_and_route
@@ -595,6 +597,16 @@ class WebTransportSession:
         if not cnx_ptr:
             return None
         return self._transport.peer_address(cnx_ptr)
+
+    def peer_certificate(self, binary_form: bool = False) -> dict | bytes | None:
+        """The client certificate the server verified on the underlying
+        connection, as ssl.SSLSocket.getpeercert(): a dict, or DER with
+        binary_form=True. None when the client sent none or the server
+        asks for none."""
+        cnx_ptr = self.cnx_ptr
+        if not cnx_ptr:
+            return None
+        return self._transport.peer_certificate(cnx_ptr, binary_form)
 
     def local_address(self) -> tuple[str, int] | None:
         """This side's (host, port) on the underlying connection, as
@@ -1169,8 +1181,10 @@ class WebTransportSession:
         self._release_session_resources()
         if (self._session_ready
                 and not self._session_ready.done()):
+            cause = (f"{local_reason} (0x{local_error:x})" if local_error
+                     else f"error_code={error_code}")
             self._session_ready.set_exception(WebTransportError(
-                "WT session closed before READY"))
+                f"WT session closed before READY ({cause})"))
         self._event_queue.put_nowait(ev)
         # §6: answer an inbound close with our FIN on CONNECT.
         if not self._fin_sent:
@@ -1670,7 +1684,9 @@ async def connect_webtransport(
     The server's certificate is verified unless `verify_peer` is False
     (else `configuration.verify_mode` decides); `ca_file` (else
     `configuration.cafile`, else certifi's bundle) holds the trusted
-    roots. Both apply only to a transport created here.
+    roots. Both apply only to a transport created here, as does the
+    certificate the client presents when the server asks:
+    `configuration.load_cert_chain()`.
 
     Empty path "" is normalized to "/" — HTTP/3 root request semantics
     (RFC 9114 §4.3.1). Picoquic's path-match is exact, so registering
@@ -1689,13 +1705,17 @@ async def connect_webtransport(
         else:
             transport = TransportContext()
         if verify_peer is None:
-            verify_peer = (configuration.verify_peer
+            verify_peer = (_verifies_server(configuration)
                            if configuration is not None else True)
         if ca_file is None and configuration is not None:
             ca_file = configuration.cafile
         start_kwargs = dict(
             is_client=True, alpn="h3",
             verify_peer=verify_peer, ca_file=ca_file,
+            cert_file=(configuration.certificate_file
+                       if configuration is not None else None),
+            key_file=(configuration.private_key_file
+                      if configuration is not None else None),
             max_datagram_frame_size=(
                 configuration.max_datagram_frame_size or 64 * 1024
                 if configuration is not None else 64 * 1024))
@@ -1840,9 +1860,15 @@ async def serve_webtransport(
     web_folder serves files from that directory to HTTP/3 GET requests
     for paths other than `path`. workers > 1 (Linux) runs that many
     picoquic contexts on the port.
+
+    `configuration.verify_mode` CERT_OPTIONAL or CERT_REQUIRED asks
+    clients for a certificate signed by `configuration.cafile`, whatever
+    `is_client` says; `session.peer_certificate()` returns it.
     """
     if path == "":
         path = "/"
+    if configuration is not None:
+        configuration = _server_configuration(configuration)
     if workers != 1:
         if transport is not None:
             raise ValueError("workers > 1 needs serve_webtransport to own "
@@ -1914,6 +1940,8 @@ async def serve_webtransport(
                 ip_family=(-1 if configuration.ip_family is None
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
+                client_auth=_client_auth(configuration, True),
+                ca_file=configuration.cafile,
             )
         if web_folder is not None:
             start_kwargs["web_folder"] = web_folder

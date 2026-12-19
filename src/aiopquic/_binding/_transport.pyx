@@ -456,6 +456,8 @@ cdef extern from "c/callback.h":
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
     void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
+    int aiopquic_client_auth_install(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
+                                     const char* ca_file, int optional)
     picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
                                          const void* handle)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
@@ -512,6 +514,7 @@ cdef extern from "c/callback.h":
         aiopquic_addr_t peer_addr
         aiopquic_addr_t local_addr
         uint8_t session_resumed
+        uint32_t peer_cert_len
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -1278,6 +1281,246 @@ def _check_openssl():
             "loaded that copy first, often Python's ssl module; put the %s "
             "library directory on LD_LIBRARY_PATH", built, loaded, path, built)
 
+cdef extern from *:
+    """
+    #include <openssl/x509v3.h>
+    #include <openssl/bio.h>
+    #include <openssl/bn.h>
+    /* notBefore (0) or notAfter (1) as ssl.SSLSocket.getpeercert() prints
+     * them. Length, or -1. */
+    static int aiopquic_x509_time(X509* x, int what, char* buf, int cap) {
+        BIO* b = BIO_new(BIO_s_mem());
+        if (b == NULL) return -1;
+        int ok = ASN1_TIME_print(b, what ? X509_get0_notAfter(x)
+                                         : X509_get0_notBefore(x));
+        int n = ok ? BIO_read(b, buf, cap) : -1;
+        BIO_free(b);
+        return n;
+    }
+    /* The serial number in uppercase hex, whole; free with OPENSSL_free. */
+    static char* aiopquic_x509_serial(X509* x) {
+        BIGNUM* bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x), NULL);
+        char* hex = bn ? BN_bn2hex(bn) : NULL;
+        BN_free(bn);
+        return hex;
+    }
+    /* An object's name, as OBJ_obj2txt gives it, whatever its length;
+     * free with OPENSSL_free. */
+    static char* aiopquic_obj_text(const ASN1_OBJECT* o) {
+        int n = OBJ_obj2txt(NULL, 0, o, 0);
+        if (n < 0) return NULL;
+        char* t = (char*)OPENSSL_malloc((size_t)n + 1);
+        if (t != NULL && OBJ_obj2txt(t, n + 1, o, 0) < 0) {
+            OPENSSL_free(t);
+            return NULL;
+        }
+        return t;
+    }
+    static void* aiopquic_x509_name(X509* x, int issuer) {
+        return issuer ? X509_get_issuer_name(x) : X509_get_subject_name(x);
+    }
+    static int aiopquic_name_count(void* name) {
+        return X509_NAME_entry_count((X509_NAME*)name);
+    }
+    /* Entry i of a name: its RDN index, attribute name (*key) and UTF-8
+     * value (*val), both freed by the caller with OPENSSL_free. Value
+     * length; -1 when the name or the value cannot be converted. */
+    static int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                                   unsigned char** val) {
+        X509_NAME_ENTRY* e = X509_NAME_get_entry((X509_NAME*)name, i);
+        *rdn = X509_NAME_ENTRY_set(e);
+        *val = NULL;
+        *key = aiopquic_obj_text(X509_NAME_ENTRY_get_object(e));
+        if (*key == NULL) return -1;
+        return ASN1_STRING_to_UTF8(val, X509_NAME_ENTRY_get_data(e));
+    }
+    static void* aiopquic_x509_san(X509* x) {
+        return X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+    }
+    static int aiopquic_san_count(void* g) {
+        return sk_GENERAL_NAME_num((GENERAL_NAMES*)g);
+    }
+    /* Type of subjectAltName entry i (GEN_*): the bytes of a DNS, URI,
+     * email or IP entry in *data, *len; a DirName's X509_NAME or an RID's
+     * object in *ptr. */
+    static int aiopquic_san_entry(void* g, int i, const unsigned char** data,
+                                  int* len, void** ptr) {
+        GENERAL_NAME* n = sk_GENERAL_NAME_value((GENERAL_NAMES*)g, i);
+        ASN1_STRING* v = NULL;
+        *ptr = NULL;
+        switch (n->type) {
+        case GEN_DNS: v = n->d.dNSName; break;
+        case GEN_URI: v = n->d.uniformResourceIdentifier; break;
+        case GEN_EMAIL: v = n->d.rfc822Name; break;
+        case GEN_IPADD: v = n->d.iPAddress; break;
+        case GEN_DIRNAME: *ptr = n->d.directoryName; break;
+        case GEN_RID: *ptr = n->d.registeredID; break;
+        }
+        *data = v ? ASN1_STRING_get0_data(v) : NULL;
+        *len = v ? ASN1_STRING_length(v) : 0;
+        return n->type;
+    }
+    static void aiopquic_san_free(void* g) {
+        GENERAL_NAMES_free((GENERAL_NAMES*)g);
+    }
+    """
+    ctypedef struct X509
+    X509* d2i_X509(X509** a, const unsigned char** pp, long length)
+    void X509_free(X509* x)
+    long X509_get_version(const X509* x)
+    void OPENSSL_free(void* p)
+    int aiopquic_x509_time(X509* x, int what, char* buf, int cap)
+    char* aiopquic_x509_serial(X509* x)
+    char* aiopquic_obj_text(const void* o)
+    void* aiopquic_x509_name(X509* x, int issuer)
+    int aiopquic_name_count(void* name)
+    int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                            unsigned char** val)
+    void* aiopquic_x509_san(X509* x)
+    int aiopquic_san_count(void* g)
+    int aiopquic_san_entry(void* g, int i, const unsigned char** data,
+                           int* len, void** ptr)
+    void aiopquic_san_free(void* g)
+    enum:
+        GEN_OTHERNAME
+        GEN_EMAIL
+        GEN_DNS
+        GEN_X400
+        GEN_DIRNAME
+        GEN_EDIPARTY
+        GEN_URI
+        GEN_IPADD
+        GEN_RID
+
+
+cdef object _ossl_str(char* p):
+    """An ASCII string OpenSSL allocated, freed here; None for NULL."""
+    if p is NULL:
+        return None
+    try:
+        return (<bytes>p).decode("ascii")
+    finally:
+        OPENSSL_free(p)
+
+
+cdef object _text_or_bytes(bytes raw):
+    """raw as str when it is UTF-8, else the bytes themselves, so a value
+    that is not UTF-8 can never equal one that is."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+cdef object _x509_time(X509* x, int what):
+    cdef char buf[64]
+    cdef int n = aiopquic_x509_time(x, what, buf, sizeof(buf))
+    return buf[:n].decode("ascii", "replace") if n > 0 else None
+
+
+cdef object _x509_name(void* name):
+    """getpeercert()'s name shape: a tuple of RDNs, each a tuple of
+    (attribute, value) pairs."""
+    cdef char* key = NULL
+    cdef unsigned char* val = NULL
+    cdef int i, rdn = 0, n
+    rdns = []
+    cur = None
+    last = None
+    if name is NULL:
+        return ()
+    for i in range(aiopquic_name_count(name)):
+        n = aiopquic_name_entry(name, i, &rdn, &key, &val)
+        attr = _ossl_str(key)
+        key = NULL
+        if n < 0 or attr is None:
+            OPENSSL_free(val)
+            raise ValueError("certificate name entry that cannot be decoded")
+        value = _text_or_bytes(val[:n])
+        OPENSSL_free(val)
+        val = NULL
+        if last is None or rdn != last:
+            cur = []
+            rdns.append(cur)
+            last = rdn
+        cur.append((attr, value))
+    return tuple(tuple(r) for r in rdns)
+
+
+_SAN_UNSUPPORTED = {GEN_OTHERNAME: "othername", GEN_X400: "X400Name",
+                    GEN_EDIPARTY: "EdiPartyName"}
+
+
+cdef object _x509_alt_names(X509* x):
+    cdef void* g = aiopquic_x509_san(x)
+    cdef const unsigned char* data
+    cdef void* ptr
+    cdef int i, kind, n
+    if g is NULL:
+        return None
+    names = []
+    try:
+        for i in range(aiopquic_san_count(g)):
+            kind = aiopquic_san_entry(g, i, &data, &n, &ptr)
+            if kind == GEN_DIRNAME:
+                names.append(("DirName", _x509_name(ptr)))
+            elif kind == GEN_RID:
+                names.append(("Registered ID", _ossl_str(aiopquic_obj_text(ptr))))
+            elif kind == GEN_IPADD:
+                raw = data[:n] if data is not NULL else b""
+                if n == 4:
+                    names.append(("IP Address", ".".join(str(b) for b in raw)))
+                elif n == 16:
+                    names.append(("IP Address", ":".join(
+                        "%X" % (raw[j] << 8 | raw[j + 1]) for j in range(0, 16, 2))))
+                else:
+                    names.append(("IP Address", "<invalid>"))
+            elif kind in (GEN_DNS, GEN_URI, GEN_EMAIL):
+                label = ("DNS" if kind == GEN_DNS else
+                         "URI" if kind == GEN_URI else "email")
+                names.append((label, _text_or_bytes(data[:n])
+                               if data is not NULL else ""))
+            else:
+                names.append((_SAN_UNSUPPORTED.get(kind, "othername"),
+                              "<unsupported>"))
+    finally:
+        aiopquic_san_free(g)
+    return tuple(names)
+
+
+cdef object _serial(X509* x):
+    hex = _ossl_str(aiopquic_x509_serial(x))
+    return "00" if hex == "0" else hex
+
+
+def _decode_certificate(der):
+    """A DER certificate as a dict shaped like
+    ssl.SSLSocket.getpeercert(): subject, issuer, version, serialNumber,
+    notBefore, notAfter and, when present, subjectAltName. A name or SAN
+    value that is not UTF-8 is returned as bytes. Raises ValueError for a
+    name entry or object name that cannot be decoded."""
+    cdef bytes b = bytes(der)
+    cdef const unsigned char* p = b
+    cdef X509* x = d2i_X509(NULL, &p, len(b))
+    if x is NULL:
+        raise ValueError("not a DER certificate")
+    try:
+        out = {
+            'subject': _x509_name(aiopquic_x509_name(x, 0)),
+            'issuer': _x509_name(aiopquic_x509_name(x, 1)),
+            'version': X509_get_version(x) + 1,
+            'serialNumber': _serial(x),
+            'notBefore': _x509_time(x, 0),
+            'notAfter': _x509_time(x, 1),
+        }
+        alt = _x509_alt_names(x)
+        if alt is not None:
+            out['subjectAltName'] = alt
+        return out
+    finally:
+        X509_free(x)
+
+
 _PMTUD_POLICIES = {
     "basic": picoquic_pmtud_basic,
     "delayed": picoquic_pmtud_delayed,
@@ -1678,6 +1921,7 @@ cdef class TransportContext:
     cdef picoquic_network_thread_ctx_t* _thread_ctx
     cdef picoquic_packet_loop_param_t _param
     cdef bint _started
+    cdef int _client_auth
     cdef uint32_t _max_connections
     # WT server-mode storage; must persist for picoquic's lifetime.
     cdef bytes _wt_path_bytes
@@ -1739,6 +1983,8 @@ cdef class TransportContext:
     # cnxs whose snapshot drops at the next drain; cnxs already sent a
     # refresh this drain cycle.
     cdef dict _cnx_snapshots
+    # Verified client certificate (DER) per cnx ptr, dropped with its snapshot.
+    cdef dict _peer_certs
     cdef list _snapshot_drops
     cdef set _refresh_posted
     # References the last drain_rx batch holds; see release_batch().
@@ -1783,6 +2029,7 @@ cdef class TransportContext:
         self._fanout_fail_marks = 0
         self._test_stream_ctxs = {}
         self._cnx_snapshots = {}
+        self._peer_certs = {}
         self._snapshot_drops = []
         self._refresh_posted = set()
         self._batch_refs = NULL
@@ -2269,9 +2516,16 @@ cdef class TransportContext:
 
     cdef object _store_snapshot(self, uintptr_t cnx_ptr, void* buf,
                                 Py_ssize_t length):
-        if length == sizeof(aiopquic_cnx_snapshot_t):
+        """Cache a snapshot; a first snapshot may carry the peer's
+        certificate DER after the struct."""
+        cdef Py_ssize_t n = sizeof(aiopquic_cnx_snapshot_t)
+        cdef const aiopquic_cnx_snapshot_t* s = <const aiopquic_cnx_snapshot_t*>buf
+        if length >= n and length == n + s.peer_cert_len:
             self._cnx_snapshots[cnx_ptr] = PyBytes_FromStringAndSize(
-                <char*>buf, length)
+                <char*>buf, n)
+            if s.peer_cert_len:
+                self._peer_certs[cnx_ptr] = PyBytes_FromStringAndSize(
+                    <char*>buf + n, s.peer_cert_len)
         free(buf)
 
     cdef object _forget_snapshot(self, uintptr_t cnx_ptr):
@@ -2295,6 +2549,7 @@ cdef class TransportContext:
         for cnx_ptr, snap in self._snapshot_drops:
             if self._cnx_snapshots.get(cnx_ptr) is snap:
                 del self._cnx_snapshots[cnx_ptr]
+                self._peer_certs.pop(cnx_ptr, None)
         self._snapshot_drops = []
 
     cdef object _post_refresh(self, uintptr_t cnx_ptr):
@@ -2426,6 +2681,21 @@ cdef class TransportContext:
         return _format_sockaddr(s.peer_addr.family,
                                 PyBytes_FromStringAndSize(<char*>s.peer_addr.addr, 16),
                                 s.peer_addr.port)
+
+    def peer_certificate(self, uintptr_t cnx_ptr, bint binary_form=False):
+        """The certificate the peer presented and this server verified,
+        or None: none was sent, the server does not ask for one, or
+        before the handshake. binary_form=True returns its DER; else a
+        dict shaped like ssl.SSLSocket.getpeercert(), in which a name or
+        SAN value that is not valid UTF-8 is bytes, never str. Raises
+        ValueError for a name entry whose value cannot be converted to
+        UTF-8 or whose attribute OID cannot be written out."""
+        if cnx_ptr == 0:
+            return None
+        der = self._peer_certs.get(cnx_ptr)
+        if der is None or binary_form:
+            return der
+        return _decode_certificate(der)
 
     def local_address(self, uintptr_t cnx_ptr):
         """This side's (host, port) on the connection's path, as
@@ -2838,9 +3108,7 @@ cdef class TransportContext:
                 sc_ptr,
             ))
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             if (entry.stream_ctx is not NULL and
                     aiopquic_rx_event_owns_sc(entry.event_type)):
@@ -3131,9 +3399,7 @@ cdef class TransportContext:
                 self._flush_pending_fc(pending_fc)
                 raise
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             aiopquic_rx_event_release(entry)
             spsc_ring_pop(self._ctx.rx_event_ring)
@@ -4333,7 +4599,8 @@ cdef class TransportContext:
               bint is_port_shared=False,
               reset_seed=None,
               ticket_key=None,
-              cid_steer=None):
+              cid_steer=None,
+              int client_auth=0):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4341,10 +4608,11 @@ cdef class TransportContext:
 
         Args:
             port: Local UDP port (0 = ephemeral for clients).
-            cert_file: Path to TLS certificate (server mode).
-            key_file: Path to TLS private key (server mode).
+            cert_file: Path to TLS certificate chain (PEM): the server's,
+                or the one a client presents when asked.
+            key_file: Path to its private key (PEM, unencrypted).
             alpn: Default ALPN string (e.g. "h3", "moq-chat").
-            is_client: Client mode; servers do not verify peers.
+            is_client: Client mode.
             client_sockets: Above 1, on a client with no fixed port or host,
                 connections send from that many sockets in turn, on Linux.
             verify_peer: Client mode: verify the server's certificate chain
@@ -4352,7 +4620,13 @@ cdef class TransportContext:
                 certificate.
             ca_file: Client mode: PEM bundle of trusted roots. Default:
                 certifi's bundle. A file with no loadable certificate
-                raises rather than leaving verification off.
+                raises rather than leaving verification off. Server mode
+                with client_auth: the roots client certificates must
+                chain to; required.
+            client_auth: Server mode: 0 asks clients for no certificate,
+                1 asks and admits a client that sends none, 2 refuses a
+                client without one. A certificate sent that does not
+                verify against ca_file is refused either way.
             key_exchange_groups: TLS key-exchange groups in preference
                 order, IANA ids (KEX_X25519MLKEM768 first gives a
                 post-quantum key share). Default: classic first,
@@ -4455,6 +4729,26 @@ cdef class TransportContext:
             b_cert_root = (ca_file.encode() if isinstance(ca_file, str)
                            else ca_file)
             c_cert_root = b_cert_root
+
+        if client_auth not in (0, 1, 2):
+            raise ValueError(f"client_auth must be 0, 1 or 2, not {client_auth}")
+        if is_client:
+            client_auth = 0
+        self._client_auth = client_auth
+        cdef bytes b_client_ca
+        if client_auth:
+            if ca_file is None:
+                raise ValueError("client_auth needs ca_file, the client CA")
+            import ssl
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_verify_locations(
+                cafile=ca_file)
+            b_client_ca = (ca_file.encode() if isinstance(ca_file, str)
+                           else ca_file)
+        if cert_file is not None and key_file is not None:
+            # picoquic reports a bad pair only as a failed create.
+            import ssl
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(
+                cert_file, key_file)
 
         if cert_file is not None:
             b_cert = cert_file.encode() if isinstance(cert_file, str) else cert_file
@@ -4588,6 +4882,13 @@ cdef class TransportContext:
 
         self._ctx.quic = self._quic
         aiopquic_live_cnx_attach(self._ctx, self._quic)
+
+        if client_auth and aiopquic_client_auth_install(
+                self._ctx, self._quic, b_client_ca, client_auth == 1) != 0:
+            picoquic_free(self._quic)
+            self._quic = NULL
+            self._ctx.quic = NULL
+            raise ValueError(f"no certificate loaded from {ca_file!r}")
 
         # Multi-ALPN server: install the selector so picoquic picks the
         # highest mutual ALPN from the client's offer (default_alpn is
@@ -4938,6 +5239,14 @@ cdef class TransportContext:
             raise BufferError("TX event ring full")
         self._ctx.cnt_tx_event_ring_pushes += 1
 
+    def _check_can_dial(self):
+        """Refuse a client connection on a transport that checks client
+        certificates: its verifier would judge the server against the
+        client CA and report the server's certificate as a client's."""
+        if self._client_auth:
+            raise RuntimeError(
+                "a transport with client_auth cannot open client connections")
+
     def create_client_connection(self, str host, int port,
                                   str sni=None, str alpn=None,
                                   uint32_t desired_version=0):
@@ -4958,6 +5267,7 @@ cdef class TransportContext:
         """
         if not self._started:
             raise RuntimeError("Transport not started")
+        self._check_can_dial()
 
         # Payload: aiopquic_connect_params_t | sni | alpn
         cdef bytes b_sni = (sni or host).encode()
@@ -5130,6 +5440,7 @@ cdef class WebTransportSessionState:
         connect_protocol is AIOPQUIC_WT_CONNECT_*: 0 = "webtransport" with
         one "webtransport-h3" retry, 1 = "webtransport", 2 = "webtransport-h3".
         """
+        self._transport._check_can_dial()
         cdef bytes b_sni = sni.encode()
         # Empty client path → "/" (HTTP/3 root, RFC 9114 §4.3.1).
         cdef bytes b_path = b"/" if path == "" else path.encode()

@@ -70,9 +70,20 @@ is True when the QUIC connection closed, not just the session.
 included, from its event loop's thread: each TX ring has one producer and the producer side relies
 on the GIL.
 
-**Certificates.** Clients verify the chain and name against certifi's roots by default. Private
-CA: `QuicConfiguration.cafile` or `connect_webtransport(ca_file=)`. Accept anything:
-`verify_mode=ssl.CERT_NONE` or `verify_peer=False`. Servers never verify clients.
+**Certificates.** Clients verify the chain and name against certifi's roots by default. Private CA:
+`QuicConfiguration.cafile` or `connect_webtransport(ca_file=)`. Accept anything:
+`verify_mode=ssl.CERT_NONE` or `verify_peer=False`. Mutual TLS: a `QuicConfiguration` given to
+`serve`, `serve_dispatch` or `serve_webtransport` with `verify_mode=ssl.CERT_REQUIRED` (or
+`CERT_OPTIONAL`, which admits a client without one) and `cafile=` (the client CA, required) asks
+every client for a certificate, whatever its `is_client` says, on raw QUIC and WebTransport alike; a
+client presents `load_cert_chain(cert, key)` (unencrypted key).
+`peer_certificate(binary_form=False)` on `QuicConnection` and `WebTransportSession` returns the
+verified certificate as a `getpeercert()` dict, or DER, or None. A refused client gets
+`ConnectionError` (`WebTransportError`) with the TLS alert as code 0x100 + alert (0x174 no
+certificate, 0x130 unknown CA). Such a server does no resumption or 0-RTT. Clients never expose the
+server's certificate. No revocation (CRL or OCSP) checking is done. Only roots (or pinned
+self-signed peers) in `cafile` are trust anchors: a `cafile` holding only an intermediate refuses
+every client.
 
 **Congestion control.** Default `"bbr"` (v3); `None` is picoquic's `newreno`. Names, matched exactly:
 `newreno` (alias `reno`), `cubic`, `dcubic`, `fast`, `bbr` (v3), `bbr1`, `prague`, `c4`. An unknown
