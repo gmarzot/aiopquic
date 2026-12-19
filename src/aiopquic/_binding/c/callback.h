@@ -910,6 +910,7 @@ typedef struct {
     picoquic_connection_id_t cid_remote;
     picoquic_connection_id_t cid_initial;
     picoquic_path_quality_t path_quality;
+    uint64_t time_us;                   /* picoquic time when taken */
     /* The congestion controller's alg_observe on the default path. */
     uint64_t cc_state;
     uint64_t cc_param;
@@ -943,6 +944,7 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     s->cid_remote = picoquic_get_remote_cnxid(cnx);
     s->cid_initial = picoquic_get_initial_cnxid(cnx);
     picoquic_get_default_path_quality(cnx, &s->path_quality);
+    s->time_us = picoquic_get_quic_time(cnx->quic);
     if (cnx->nb_paths > 0 && cnx->path[0]->congestion_alg_state != NULL
             && cnx->congestion_alg != NULL
             && cnx->congestion_alg->alg_observe != NULL) {
