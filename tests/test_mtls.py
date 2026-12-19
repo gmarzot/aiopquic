@@ -10,6 +10,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import time
 
 import pytest
@@ -279,6 +280,8 @@ async def test_default_server_ignores_client_certificates(stack):
         assert cert is None and der is None
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="SO_REUSEPORT load balancing is Linux-only")
 @pytest.mark.parametrize("stack", ["raw", "wt"])
 async def test_four_workers(stack, certs):
     cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
