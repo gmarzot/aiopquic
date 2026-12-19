@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Mutual TLS: a server with `verify_mode` `CERT_REQUIRED` or `CERT_OPTIONAL` and `cafile` asks clients for a certificate and checks it; a client presents `load_cert_chain()`, over WebTransport too; `peer_certificate()` on `QuicConnection` and `WebTransportSession` returns the verified one. `load_cert_chain(password=)` raises `NotImplementedError` instead of ignoring the password.
 - `path_quality()` reports `time_us`, the worker's time when its values were taken. A read returns the values of the last refresh, whoever asked for it, so a rate is a counter delta over the `time_us` delta.
 - Wheels include `THIRD_PARTY_NOTICES.md`: the credits and licenses of picoquic, picotls, OpenSSL and the other code inside them.
 - Fix: raw QUIC bytes or a FIN written to a stream that picoquic has already retired are dropped and the stream released again. They stayed in the connection's TX backlog until it closed, where more than `tx_max_queued_bytes` of them held back every new stream; written with `chain=`, they stopped the chain's later streams.

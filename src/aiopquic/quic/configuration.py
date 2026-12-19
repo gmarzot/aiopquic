@@ -81,9 +81,12 @@ class QuicConfiguration:
     certificate_file: str | None = None
     private_key_file: str | None = None
     # Client: None or ssl.CERT_REQUIRED verifies the server's chain and
-    # name; ssl.CERT_NONE accepts any certificate.
+    # name; ssl.CERT_NONE accepts any certificate. Server: None or
+    # ssl.CERT_NONE asks clients for no certificate; ssl.CERT_OPTIONAL asks
+    # and admits a client that sends none; ssl.CERT_REQUIRED refuses one.
     verify_mode: int | None = None
     # Client: PEM bundle of trusted roots; None uses certifi's bundle.
+    # Server: the roots client certificates must chain to.
     cafile: str | None = None
     # TLS key-exchange groups in preference order, IANA ids. None is
     # classic first; KEX_X25519MLKEM768 first gives a post-quantum share.
@@ -199,6 +202,9 @@ class QuicConfiguration:
         for version in self.supported_versions or ():
             if version not in (QUIC_V1, QUIC_V2):
                 raise ValueError(f"unsupported QUIC version {version:#010x}")
+        if _client_auth(self) and self.cafile is None:
+            raise ValueError("a server verify_mode of CERT_OPTIONAL or "
+                             "CERT_REQUIRED needs cafile, the client CA")
 
     @property
     def desired_version(self) -> int:
@@ -208,20 +214,28 @@ class QuicConfiguration:
 
     def load_cert_chain(self, certfile: str, keyfile: str | None = None,
                         password: str | None = None) -> None:
-        """Load certificate and private key files."""
+        """Use a PEM certificate chain and its private key: a server's,
+        or the one a client presents when a server asks. The key must be
+        unencrypted."""
+        if password is not None:
+            raise NotImplementedError("picoquic reads unencrypted keys only")
         self.certificate_file = certfile
         if keyfile is not None:
             self.private_key_file = keyfile
 
     @property
     def verify_peer(self) -> bool:
-        """Whether a client verifies the server's certificate."""
-        return self.verify_mode != ssl.CERT_NONE
+        """Whether this end verifies the peer's certificate: a client
+        unless CERT_NONE, a server for CERT_OPTIONAL or CERT_REQUIRED."""
+        if self.is_client:
+            return self.verify_mode != ssl.CERT_NONE
+        return _client_auth(self) != 0
 
     def load_verify_locations(self, cafile: str | None = None,
                               capath: str | None = None,
                               cadata: bytes | None = None) -> None:
-        """Trust the roots in `cafile`, a PEM bundle, for verifying servers.
+        """Trust the roots in `cafile`, a PEM bundle, for verifying the
+        peer: servers on a client, client certificates on a server.
 
         picoquic loads a single PEM file, so `capath` and `cadata` are
         not supported.
@@ -230,3 +244,12 @@ class QuicConfiguration:
             raise NotImplementedError(
                 "only cafile is supported: picoquic loads one PEM file")
         self.cafile = cafile
+
+
+def _client_auth(cfg: QuicConfiguration) -> int:
+    """TransportContext.start(client_auth=) for a configuration: 0 off,
+    1 optional, 2 required. Always 0 on a client."""
+    if cfg.is_client:
+        return 0
+    mode = getattr(cfg, 'verify_mode', None)
+    return {ssl.CERT_OPTIONAL: 1, ssl.CERT_REQUIRED: 2}.get(mode, 0)

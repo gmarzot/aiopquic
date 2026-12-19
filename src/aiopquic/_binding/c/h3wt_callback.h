@@ -847,10 +847,13 @@ static int aiopquic_wt_path_callback(
         {
             /* The handshake-time state asyncio needs rides with READY. */
             aiopquic_cnx_snapshot_t snap;
-            aiopquic_cnx_snapshot_fill(cnx, &snap);
+            uint32_t snap_len;
+            const uint8_t* snap_buf =
+                aiopquic_cnx_snapshot_first(s->bridge, cnx, &snap, &snap_len);
             aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_READY,
                                     s->control_stream_id, 0,
-                                    (const uint8_t*)&snap, sizeof(snap));
+                                    snap_buf, snap_len);
+            aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
         }
         break;
 
@@ -1387,11 +1390,14 @@ static int aiopquic_wt_server_path_callback(
     {
         /* Cached ahead of NEW_SESSION, so the accepted session has it. */
         aiopquic_cnx_snapshot_t snap;
-        aiopquic_cnx_snapshot_fill(cnx, &snap);
+        uint32_t snap_len;
+        const uint8_t* snap_buf =
+            aiopquic_cnx_snapshot_first(bridge, cnx, &snap, &snap_len);
         spsc_entry_t se = {0};
         se.event_type = SPSC_EVT_CNX_SNAPSHOT;
         se.cnx = s->cnx_handle;
-        (void)aiopquic_rx_push(bridge, &se, (const uint8_t*)&snap, sizeof(snap));
+        (void)aiopquic_rx_push(bridge, &se, snap_buf, snap_len);
+        aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
     }
 
     spsc_entry_t entry = {0};
@@ -2042,13 +2048,16 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
  * never reads picoquic state itself. */
 static void aiopquic_dispatch_announce(aiopquic_ctx_t* bridge,
                                        picoquic_cnx_t* cnx, int is_h3) {
-    aiopquic_cnx_snapshot_t snap;
-    aiopquic_cnx_snapshot_fill(cnx, &snap);
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_CNX_STACK;
     entry.cnx = aiopquic_cnx_handle(bridge, cnx);
     entry.is_fin = (uint8_t)(is_h3 ? 1 : 0);
-    (void)aiopquic_rx_push(bridge, &entry, (const uint8_t*)&snap, sizeof(snap));
+    aiopquic_cnx_snapshot_t snap;
+    uint32_t snap_len;
+    const uint8_t* snap_buf =
+        aiopquic_cnx_snapshot_first(bridge, cnx, &snap, &snap_len);
+    (void)aiopquic_rx_push(bridge, &entry, snap_buf, snap_len);
+    aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
 }
 
 /* Default callback of a WebTransport-only server: like h3zero's own

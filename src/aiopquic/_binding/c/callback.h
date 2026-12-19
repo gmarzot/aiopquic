@@ -21,9 +21,12 @@
 #include "datagram_buf.h"
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <picoquic.h>
 #include <picoquic_packet_loop.h>
 #include "picoquic_internal.h"
+#include <openssl/x509.h>
+#include <picotls/openssl.h>
 
 /* =====================================================================
  * Resource defaults — single source of truth for aiopquic tunables.
@@ -108,6 +111,8 @@
 typedef struct {
     picoquic_cnx_t* cnx;    /* NULL in a free slot */
     void*           handle; /* in a free slot the next one's number + 1, 0: none */
+    uint8_t*        peer_cert;      /* verified client certificate, DER; owned */
+    uint32_t        peer_cert_len;
 } aiopquic_cnx_slot_t;
 
 /* Worker thread only. */
@@ -535,6 +540,8 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     void* handle = (void*)(serial << AIOPQUIC_CNX_SLOT_BITS | i);
     t->slots[i].cnx = cnx;
     t->slots[i].handle = handle;
+    t->slots[i].peer_cert = NULL;
+    t->slots[i].peer_cert_len = 0;
     t->live++;
     picoquic_set_app_cnx_ctx(cnx, handle);
     return handle;
@@ -550,6 +557,9 @@ static inline aiopquic_cnx_slot_t* aiopquic_cnx_slot_of(
 
 static inline void aiopquic_cnx_slot_free(aiopquic_cnx_table_t* t,
                                           aiopquic_cnx_slot_t* e) {
+    free(e->peer_cert);
+    e->peer_cert = NULL;
+    e->peer_cert_len = 0;
     e->cnx = NULL;
     e->handle = (void*)(uintptr_t)t->free_head;
     t->free_head = (uint32_t)(e - t->slots) + 1;
@@ -815,6 +825,9 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
             aiopquic_dgram_buf_unref(ctx->dgram_release_owed[i].db);
         }
         free(ctx->dgram_release_owed);
+        for (uint32_t i = 0; i < ctx->live_cnxs.n; i++) {
+            free(ctx->live_cnxs.slots[i].peer_cert);
+        }
         free(ctx->live_cnxs.slots);
         aiopquic_chain_drop_cnx(ctx, NULL);
         if (ctx->alpn_list) {
@@ -919,6 +932,7 @@ typedef struct {
     aiopquic_addr_t peer_addr;
     aiopquic_addr_t local_addr;
     uint8_t session_resumed;            /* TLS resumed with a PSK */
+    uint32_t peer_cert_len;             /* bytes of peer DER that follow */
 } aiopquic_cnx_snapshot_t;
 
 /* Worker thread only. */
@@ -960,6 +974,34 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     sa = NULL;
     picoquic_get_local_addr(cnx, &sa);
     aiopquic_addr_fill(sa, &s->local_addr);
+}
+
+/* A connection's first snapshot, followed by the verified peer
+ * certificate's DER when it has one. Returns the bytes to push and sets
+ * *len: snap itself, or a malloc'd copy the caller frees. Worker only. */
+static inline const uint8_t* aiopquic_cnx_snapshot_first(
+        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+        aiopquic_cnx_snapshot_t* snap, uint32_t* len) {
+    aiopquic_cnx_snapshot_fill(cnx, snap);
+    *len = (uint32_t)sizeof(*snap);
+    void* handle = cnx->app_cnx_ctx;
+    aiopquic_cnx_slot_t* e = (ctx != NULL && handle != NULL)
+        ? aiopquic_cnx_slot_of(&ctx->live_cnxs, handle) : NULL;
+    if (e == NULL || e->cnx != cnx || e->peer_cert == NULL) {
+        return (const uint8_t*)snap;
+    }
+    uint8_t* buf = (uint8_t*)malloc(sizeof(*snap) + e->peer_cert_len);
+    if (buf == NULL) return (const uint8_t*)snap;
+    snap->peer_cert_len = e->peer_cert_len;
+    memcpy(buf, snap, sizeof(*snap));
+    memcpy(buf + sizeof(*snap), e->peer_cert, e->peer_cert_len);
+    *len = (uint32_t)sizeof(*snap) + e->peer_cert_len;
+    return buf;
+}
+
+static inline void aiopquic_cnx_snapshot_first_done(
+        const uint8_t* buf, const aiopquic_cnx_snapshot_t* snap) {
+    if (buf != (const uint8_t*)snap) free((void*)buf);
 }
 
 /* Producer, after a TX event ring push: 1 if the caller must wake the
@@ -1989,6 +2031,81 @@ static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
     picoquic_set_cnx_deleted_callback(quic, aiopquic_cnx_deleted_cb, ctx);
 }
 
+/* A server's check of client certificates. picotls passes each verified
+ * leaf to the override, which keeps its DER in the connection's slot. */
+typedef struct {
+    ptls_openssl_verify_certificate_t super;    /* first: picotls casts */
+    ptls_openssl_override_verify_certificate_t override;
+    aiopquic_ctx_t* ctx;
+    int optional;
+} aiopquic_client_verifier_t;
+
+/* Network thread, during the handshake. */
+static int aiopquic_client_verify_override(
+        ptls_openssl_override_verify_certificate_t* self, ptls_t* tls,
+        int ret, int ossl_ret, X509* cert, STACK_OF(X509)* chain) {
+    (void)ossl_ret;
+    (void)chain;
+    aiopquic_client_verifier_t* v = (aiopquic_client_verifier_t*)(void*)(
+        (char*)self - offsetof(aiopquic_client_verifier_t, override));
+    if (ret == PTLS_ALERT_CERTIFICATE_REQUIRED && v->optional) return 0;
+    if (ret != 0 || cert == NULL) return ret;
+    picoquic_cnx_t* cnx = (picoquic_cnx_t*)*ptls_get_data_ptr(tls);
+    void* handle = aiopquic_cnx_handle(v->ctx, cnx);
+    if (handle == NULL) return PTLS_ERROR_NO_MEMORY;
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&v->ctx->live_cnxs, handle);
+    if (e == NULL || e->cnx != cnx) return PTLS_ERROR_NO_MEMORY;
+    int n = i2d_X509(cert, NULL);
+    if (n <= 0) return PTLS_ERROR_LIBRARY;
+    uint8_t* der = (uint8_t*)malloc((size_t)n);
+    if (der == NULL) return PTLS_ERROR_NO_MEMORY;
+    uint8_t* p = der;
+    i2d_X509(cert, &p);
+    free(e->peer_cert);
+    e->peer_cert = der;
+    e->peer_cert_len = (uint32_t)n;
+    return 0;
+}
+
+static void aiopquic_client_verifier_free(ptls_verify_certificate_t* p) {
+    aiopquic_client_verifier_t* v = (aiopquic_client_verifier_t*)(void*)p;
+    ptls_openssl_dispose_verify_certificate(&v->super);
+    free(v);
+}
+
+/* Ask every client for a certificate and check it against the PEM roots
+ * in ca_file; optional admits a client that sends none. picoquic owns the
+ * verifier and frees it with the quic. Call before the network thread
+ * starts. Returns 0, or -1 if ca_file loads nothing or out of memory. */
+static int aiopquic_client_auth_install(aiopquic_ctx_t* ctx,
+                                        picoquic_quic_t* quic,
+                                        const char* ca_file, int optional) {
+    X509_STORE* store = X509_STORE_new();
+    if (store == NULL) return -1;
+    X509_LOOKUP* lookup = X509_STORE_add_lookup(store, X509_LOOKUP_file());
+    if (lookup == NULL
+            || X509_LOOKUP_load_file(lookup, ca_file, X509_FILETYPE_PEM) != 1) {
+        X509_STORE_free(store);
+        return -1;
+    }
+    aiopquic_client_verifier_t* v =
+        (aiopquic_client_verifier_t*)calloc(1, sizeof(*v));
+    if (v == NULL || ptls_openssl_init_verify_certificate(&v->super, store) != 0) {
+        free(v);
+        X509_STORE_free(store);
+        return -1;
+    }
+    X509_STORE_free(store);     /* the verifier holds its own reference */
+    v->override.cb = aiopquic_client_verify_override;
+    v->super.override_callback = &v->override;
+    v->ctx = ctx;
+    v->optional = optional;
+    picoquic_set_verify_certificate_callback(quic, &v->super.super,
+                                             aiopquic_client_verifier_free);
+    picoquic_set_client_authentication(quic, 1);
+    return 0;
+}
+
 /* Tell Python, once, that picoquic is done with a stream: STREAM_DESTROY
  * gives up the stream's reference on sc. */
 static void aiopquic_stream_retire(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
@@ -2389,9 +2506,11 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
          * server's ALMOST_READY creates its connection, so it carries one
          * too. */
         aiopquic_cnx_snapshot_t snap;
-        aiopquic_cnx_snapshot_fill(cnx, &snap);
-        ret = aiopquic_rx_push(ctx, &entry,
-                               (const uint8_t*)&snap, sizeof(snap));
+        uint32_t snap_len;
+        const uint8_t* snap_buf =
+            aiopquic_cnx_snapshot_first(ctx, cnx, &snap, &snap_len);
+        ret = aiopquic_rx_push(ctx, &entry, snap_buf, snap_len);
+        aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
     } else if (fin_or_event == picoquic_callback_close
                || fin_or_event == picoquic_callback_application_close) {
         /* The peer's reason phrase, or the local cause's name. */
