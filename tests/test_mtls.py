@@ -3,7 +3,8 @@ its client CA and reports the verified identity, over raw QUIC,
 WebTransport and the single-port dispatch of both.
 
 Certificates: picoquic's mtls_ed25519 set (CN=quic-client, signed by
-quic-ca), plus CAs and leaves made with openssl in a temporary folder.
+quic-ca), plus CAs, chains and leaves made with openssl in a temporary
+folder.
 """
 import asyncio
 import os
@@ -16,6 +17,7 @@ import time
 import pytest
 
 from aiopquic._binding._transport import TransportContext
+from aiopquic.asyncio import _workers
 from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.dispatch import serve_dispatch
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
@@ -24,6 +26,7 @@ from aiopquic.asyncio.webtransport import (
     WebTransportError, connect_webtransport, serve_webtransport,
 )
 from aiopquic.quic.configuration import QuicConfiguration
+from aiopquic.quic.events import HandshakeCompleted
 
 try:
     from ._ports import next_port
@@ -38,12 +41,19 @@ MTLS_DIR = os.path.join(CERTS_DIR, "mtls_ed25519")
 MTLS_CA = os.path.join(MTLS_DIR, "ca.crt")
 MTLS_CERT = os.path.join(MTLS_DIR, "client.crt")
 MTLS_KEY = os.path.join(MTLS_DIR, "client.key")
+MTLS = (MTLS_CERT, MTLS_KEY)
 ALPN = "hq-interop"
 WT_PATH = "/wt"
 
 # TLS alerts as QUIC CRYPTO_ERROR (0x100 + alert).
-CERTIFICATE_REQUIRED = 0x174
+CERTIFICATE_EXPIRED = 0x12d
+CERTIFICATE_UNKNOWN = 0x12e
 UNKNOWN_CA = 0x130
+CERTIFICATE_REQUIRED = 0x174
+
+LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="SO_REUSEPORT load balancing is Linux-only")
 
 pytestmark = [
     pytest.mark.skipif(not os.path.exists(MTLS_CERT),
@@ -51,65 +61,163 @@ pytestmark = [
 ]
 
 
-def _openssl(*args, cwd):
-    subprocess.run(["openssl", *args], cwd=cwd, check=True,
-                   capture_output=True)
+# -- certificates -----------------------------------------------------------
+
+EXT_CA = ("basicConstraints=critical,CA:TRUE\n"
+          "keyUsage=critical,keyCertSign,cRLSign\n"
+          "subjectKeyIdentifier=hash\n")
+
+KEYS = {
+    "ec": ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
+    "ed25519": ["-newkey", "ed25519"],
+    "rsa2048": ["-newkey", "rsa:2048"],
+    "rsa4096": ["-newkey", "rsa:4096"],
+}
 
 
-def _make_ca(d, name):
-    _openssl("req", "-x509", "-newkey", "ec", "-pkeyopt",
-             "ec_paramgen_curve:P-256", "-nodes", "-days", "3650",
-             "-subj", f"/CN={name}", "-keyout", f"{name}.key",
-             "-out", f"{name}.crt",
-             "-addext", "basicConstraints=critical,CA:TRUE",
-             "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
-
-
-def _make_leaf(d, ca, name, subject, san=None):
-    _openssl("req", "-new", "-newkey", "ec", "-pkeyopt",
-             "ec_paramgen_curve:P-256", "-nodes", "-subj", subject,
-             "-keyout", f"{name}.key", "-out", f"{name}.csr", cwd=d)
-    ext = "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n"
+def _leaf_ext(eku="clientAuth", san=None):
+    ext = "basicConstraints=CA:FALSE\n"
+    if eku:
+        ext += f"extendedKeyUsage={eku}\n"
     if san:
         ext += f"subjectAltName={san}\n"
-    with open(os.path.join(d, f"{name}.ext"), "w") as f:
-        f.write(ext)
-    _openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{ca}.crt",
-             "-CAkey", f"{ca}.key", "-CAcreateserial", "-days", "365",
-             "-extfile", f"{name}.ext", "-out", f"{name}.crt", cwd=d)
-    return os.path.join(d, f"{name}.crt"), os.path.join(d, f"{name}.key")
+    return ext
+
+
+class Pki:
+    """openssl in a folder: CAs, intermediates and leaves."""
+
+    def __init__(self, d):
+        self.d = d
+        self.n = 0
+
+    def _path(self, name):
+        return os.path.join(self.d, name)
+
+    def _write(self, name, text):
+        with open(self._path(name), "w") as f:
+            f.write(text)
+        return self._path(name)
+
+    def _openssl(self, *args):
+        subprocess.run(["openssl", *args], cwd=self.d, check=True,
+                       capture_output=True)
+
+    def _req_cnf(self, ext=""):
+        self.n += 1
+        return self._write(f"req{self.n}.cnf",
+                           "[req]\ndistinguished_name=dn\n[dn]\n[ext]\n" + ext)
+
+    def self_signed(self, name, subject, ext, key="ec"):
+        self._openssl("req", "-x509", "-config", self._req_cnf(ext),
+                      "-extensions", "ext", "-nodes", "-days", "3650",
+                      "-subj", subject, *KEYS[key], "-keyout", f"{name}.key",
+                      "-out", f"{name}.crt")
+        return self._path(f"{name}.crt"), self._path(f"{name}.key")
+
+    def root(self, name):
+        return self.self_signed(name, f"/CN={name}", EXT_CA)
+
+    def issue(self, name, issuer, subject=None, ext=None, key="ec",
+              dates=None, serial=None, utf8=False):
+        """A certificate for `name` signed by `issuer` (a name)."""
+        self._openssl("req", "-new", "-config", self._req_cnf(), "-nodes",
+                      *(["-utf8"] if utf8 else []),
+                      "-subj", subject or f"/CN={name}", *KEYS[key],
+                      "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        extfile = self._write(f"{name}.ext", ext or _leaf_ext())
+        if dates:
+            self._write(f"{name}.idx", "")
+            self._write(f"{name}.ser", "1000\n")
+            cnf = self._write(f"{name}.ca.cnf", (
+                "[ca]\ndefault_ca=c\n[c]\n"
+                f"database=./{name}.idx\nnew_certs_dir=.\n"
+                f"serial=./{name}.ser\ndefault_md=sha256\npolicy=p\n"
+                "unique_subject=no\n[p]\ncommonName=supplied\n"))
+            self._openssl("ca", "-config", cnf, "-batch", "-notext",
+                          "-cert", f"{issuer}.crt", "-keyfile", f"{issuer}.key",
+                          "-in", f"{name}.csr", "-out", f"{name}.crt",
+                          "-startdate", dates[0], "-enddate", dates[1],
+                          "-extfile", extfile)
+        else:
+            self._openssl("x509", "-req", "-in", f"{name}.csr",
+                          "-CA", f"{issuer}.crt", "-CAkey", f"{issuer}.key",
+                          *(["-set_serial", serial] if serial
+                            else ["-CAcreateserial"]),
+                          "-days", "365", "-extfile", extfile,
+                          "-out", f"{name}.crt")
+        return self._path(f"{name}.crt"), self._path(f"{name}.key")
+
+    def bundle(self, name, *paths):
+        text = ""
+        for path in paths:
+            with open(path) as f:
+                text += f.read()
+        return self._write(name, text)
 
 
 class Certs:
-    """A second CA trusted beside quic-ca, two client leaves from it, and a
-    leaf from a CA the server does not trust."""
+    """Trusted roots quic-ca and ca2 (ca2 -> ica -> ica2), an untrusted root
+    ca3, and client leaves of every kind the tests need."""
 
     def __init__(self, d):
-        _make_ca(d, "ca2")
-        _make_ca(d, "ca3")
-        self.alice = _make_leaf(
-            d, "ca2", "alice", "/C=US/O=Example Org/CN=alice",
-            "DNS:alice.example.com,IP:192.0.2.1,IP:2001:db8::1,"
-            "URI:spiffe://example.org/node/alice")
-        self.bob = _make_leaf(d, "ca2", "bob", "/CN=bob")
-        self.mallory = _make_leaf(d, "ca3", "mallory", "/CN=mallory")
-        self.bundle = os.path.join(d, "client-ca.pem")
-        with open(self.bundle, "w") as out:
-            for path in (MTLS_CA, os.path.join(d, "ca2.crt")):
-                with open(path) as f:
-                    out.write(f.read())
+        p = Pki(d)
+        p.root("ca2")
+        p.root("ca3")
+        p.issue("ica", "ca2", ext=EXT_CA)
+        p.issue("ica2", "ica", ext=EXT_CA)
+        self.alice = p.issue(
+            "alice", "ca2", "/C=US/O=Example Org/CN=alice",
+            _leaf_ext(san="DNS:alice.example.com,IP:192.0.2.1,"
+                          "IP:2001:db8::1,URI:spiffe://example.org/node/alice,"
+                          "email:alice@example.com"))
+        self.bob = p.issue("bob", "ca2")
+        self.ed25519 = p.issue("ed", "ca2", key="ed25519")
+        self.rsa = p.issue("rsa", "ca2", key="rsa2048")
+        carol, carol_key = p.issue("carol", "ica")
+        self.carol = carol
+        self.carol_chain = (p.bundle("carol-chain.pem", carol,
+                                     p._path("ica.crt")), carol_key)
+        self.carol_bare = (carol, carol_key)
+        sans = ",".join(f"DNS:host{i}.big.example.com" for i in range(150))
+        big, big_key = p.issue("big", "ica2", key="rsa4096",
+                               ext=_leaf_ext(san=sans))
+        self.big = big
+        self.big_chain = (p.bundle("big-chain.pem", big, p._path("ica2.crt"),
+                                   p._path("ica.crt")), big_key)
+        self.mallory = p.issue("mallory", "ca3")
+        self.expired = p.issue("expired", "ca2",
+                               dates=("20200101000000Z", "20210101000000Z"))
+        self.future = p.issue("future", "ca2",
+                              dates=("20400101000000Z", "20410101000000Z"))
+        self.server_eku = p.issue("srv", "ca2", ext=_leaf_ext("serverAuth"))
+        self.self_signed = p.self_signed("selfie", "/CN=selfie", _leaf_ext())
+        self.pinned = p.self_signed("pinned", "/CN=pinned", _leaf_ext())
+        self.zoe = p.issue("zoe", "ca2", "/O=Ørg Ünïcode/CN=Zoë",
+                           serial="0x7F1E2D3C4B5A69788796A5B4C3D2E1F00112233",
+                           utf8=True)
+        self.bundle = p.bundle("client-ca.pem", MTLS_CA, p._path("ca2.crt"))
+        self.pinned_store = self.pinned[0]
+        self.dir = d
 
 
 @pytest.fixture(scope="module")
 def certs(tmp_path_factory):
     if shutil.which("openssl") is None:
         pytest.skip("openssl command not found")
+    version = subprocess.run(["openssl", "version"], capture_output=True,
+                             text=True).stdout
+    if not version.startswith("OpenSSL 3"):
+        pytest.skip(f"needs the OpenSSL 3 command, found {version.strip()}")
     return Certs(str(tmp_path_factory.mktemp("mtls")))
 
 
 def _der(path):
+    """DER of the first certificate in a PEM file."""
     with open(path) as f:
-        return ssl.PEM_cert_to_DER_cert(f.read())
+        text = f.read()
+    end = "-----END CERTIFICATE-----"
+    return ssl.PEM_cert_to_DER_cert(text[:text.index(end) + len(end)])
 
 
 def _cn(cert):
@@ -120,6 +228,19 @@ def _cn(cert):
     return None
 
 
+def _check_identity(cert, der, leaf):
+    """The reported identity is exactly `leaf`, and the dict matches
+    ssl.getpeercert()'s decoding of it."""
+    assert der == _der(leaf)
+    expected = ssl._ssl._test_decode_cert(leaf)
+    for key in ("subject", "issuer", "version", "serialNumber", "notBefore",
+                "notAfter"):
+        assert cert[key] == expected[key], key
+    assert cert.get("subjectAltName") == expected.get("subjectAltName")
+
+
+# -- servers and clients ----------------------------------------------------
+
 def _server_cfg(mode=None, cafile=None):
     cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN],
                             verify_mode=mode, cafile=cafile)
@@ -127,9 +248,9 @@ def _server_cfg(mode=None, cafile=None):
     return cfg
 
 
-def _client_cfg(pair=None):
+def _client_cfg(pair=None, **kw):
     cfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
-                            verify_mode=ssl.CERT_NONE)
+                            verify_mode=ssl.CERT_NONE, **kw)
     if pair is not None:
         cfg.load_cert_chain(*pair)
     return cfg
@@ -137,12 +258,14 @@ def _client_cfg(pair=None):
 
 class Server:
     """A server of one stack that records, per peer address, the identity
-    the app sees when it first meets the connection."""
+    the app sees when it first meets the connection, and any stream data
+    it is given."""
 
-    def __init__(self, stack, cfg, workers=1):
+    def __init__(self, stack, cfg, workers=1, port=None):
         self.stack, self.cfg, self.workers = stack, cfg, workers
-        self.port = next_port()
+        self.port = port or next_port()
         self.seen = {}
+        self.data = []
 
     def _record(self, peer, conn):
         self.seen[peer] = (conn.peer_certificate(),
@@ -151,10 +274,29 @@ class Server:
 
     def _protocol(self, conn, stream_handler=None):
         self._record(conn.peer_address(), conn)
-        return QuicConnectionProtocol(conn, stream_handler=stream_handler)
+        server = self
+
+        class Recording(QuicConnectionProtocol):
+            def quic_event_received(self, event):
+                if hasattr(event, "data") and getattr(event, "data"):
+                    server.data.append(bytes(event.data))
+
+        return Recording(conn, stream_handler=stream_handler)
 
     def _handler(self, session):
         self._record(session.peer_address(), session)
+
+    @property
+    def transports(self):
+        return self.server.transports
+
+    def live(self):
+        return sum(t.counters["live_cnxs"] for t in self.transports)
+
+    async def until_idle(self):
+        async with asyncio.timeout(10):
+            while self.live():
+                await asyncio.sleep(0.02)
 
     async def __aenter__(self):
         if self.stack == "raw":
@@ -200,9 +342,9 @@ class Server:
 STACKS = ["raw", "wt", "dispatch-raw", "dispatch-wt"]
 
 
-def _server(stack, cfg, workers=1):
+def _server(stack, cfg, workers=1, port=None):
     return Server("dispatch" if stack.startswith("dispatch") else stack,
-                  cfg, workers)
+                  cfg, workers, port)
 
 
 def _over_wt(stack):
@@ -220,68 +362,231 @@ async def _refused(server, stack, pair, code):
     assert f"error_code={code})" in str(info.value), str(info.value)
 
 
+# -- required mode ----------------------------------------------------------
+
 @pytest.mark.parametrize("stack", STACKS)
 async def test_required_reports_the_client_identity(stack):
     cfg = _server_cfg(ssl.CERT_REQUIRED, MTLS_CA)
     async with _server(stack, cfg) as server:
-        cert, der, _ = await server.connect((MTLS_CERT, MTLS_KEY),
-                                            wt=_over_wt(stack))
+        cert, der, _ = await server.connect(MTLS, wt=_over_wt(stack))
         assert _cn(cert) == "quic-client"
-        assert der == _der(MTLS_CERT)
+        _check_identity(cert, der, MTLS_CERT)
+
+
+@pytest.mark.parametrize("kind", ["ed25519", "ecdsa", "rsa"])
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_key_types(stack, kind, certs):
+    pair = {"ed25519": certs.ed25519, "ecdsa": certs.bob,
+            "rsa": certs.rsa}[kind]
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        cert, der, _ = await server.connect(pair)
+        _check_identity(cert, der, pair[0])
+
+
+@pytest.mark.parametrize("stack", STACKS)
+async def test_client_sends_its_chain(stack, certs):
+    """root (in the store) -> intermediate -> leaf, the client sending
+    leaf and intermediate; the identity is the leaf."""
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        cert, der, _ = await server.connect(certs.carol_chain,
+                                            wt=_over_wt(stack))
+        assert _cn(cert) == "carol"
+        _check_identity(cert, der, certs.carol)
+
+
+@pytest.mark.parametrize("stack", STACKS)
+async def test_large_identity_and_three_certificate_chain(stack, certs):
+    """An RSA-4096 leaf with 150 names, sent with two intermediates."""
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        cert, der, _ = await server.connect(certs.big_chain,
+                                            wt=_over_wt(stack))
+        assert len(der) > 4000
+        assert len(cert["subjectAltName"]) == 150
+        _check_identity(cert, der, certs.big)
+
+
+@pytest.mark.parametrize("stack", STACKS)
+async def test_pinned_self_signed_peer(stack, certs):
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.pinned_store)) as server:
+        cert, der, _ = await server.connect(certs.pinned, wt=_over_wt(stack))
+        _check_identity(cert, der, certs.pinned[0])
+        await _refused(server, stack, certs.self_signed, CERTIFICATE_UNKNOWN)
 
 
 @pytest.mark.parametrize("stack", STACKS)
 async def test_each_connection_reports_its_own_identity(stack, certs):
+    """Two roots in one CA file; concurrent clients of both."""
     cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
     async with _server(stack, cfg) as server:
-        pairs = [certs.alice, certs.bob, (MTLS_CERT, MTLS_KEY)] * 2
+        pairs = [certs.alice, certs.bob, MTLS, certs.rsa] * 6
         got = await asyncio.gather(*(
             server.connect(p, wt=_over_wt(stack)) for p in pairs))
         assert [_cn(c) for c, _, _ in got] == [
-            "alice", "bob", "quic-client"] * 2
+            "alice", "bob", "quic-client", "rsa"] * 6
         assert [d for _, d, _ in got] == [_der(p[0]) for p in pairs]
 
 
+REFUSALS = {
+    "no-certificate": (None, CERTIFICATE_REQUIRED),
+    "untrusted-ca": ("mallory", UNKNOWN_CA),
+    "self-signed": ("self_signed", CERTIFICATE_UNKNOWN),
+    "expired": ("expired", CERTIFICATE_EXPIRED),
+    "not-yet-valid": ("future", CERTIFICATE_EXPIRED),
+    "server-auth-only": ("server_eku", CERTIFICATE_UNKNOWN),
+    "missing-intermediate": ("carol_bare", UNKNOWN_CA),
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSALS))
 @pytest.mark.parametrize("stack", STACKS)
-async def test_required_refuses_a_client_without_certificate(stack):
-    cfg = _server_cfg(ssl.CERT_REQUIRED, MTLS_CA)
-    async with _server(stack, cfg) as server:
-        await _refused(server, stack, None, CERTIFICATE_REQUIRED)
-        await server.connect((MTLS_CERT, MTLS_KEY), wt=_over_wt(stack))
+async def test_required_refuses(stack, case, certs):
+    """Refused with the alert's code, promptly; the app never sees the
+    connection or session, and the next good client is the only one."""
+    attr, code = REFUSALS[case]
+    pair = getattr(certs, attr) if attr else None
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        await _refused(server, stack, pair, code)
+        assert not server.seen
+        await server.connect(certs.alice, wt=_over_wt(stack))
         assert len(server.seen) == 1
+        assert not server.data
 
+
+@pytest.mark.parametrize("case", ["no-certificate", "untrusted-ca"])
+@pytest.mark.parametrize("stack", ["raw", "dispatch-raw"])
+async def test_refused_client_data_never_reaches_the_app(stack, case, certs):
+    """A client that writes before its handshake is confirmed gets nothing
+    to the server app."""
+    attr, code = REFUSALS[case]
+    pair = getattr(certs, attr) if attr else None
+    async with _server(stack, _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        start = time.monotonic()
+        with pytest.raises(ConnectionError) as info:
+            async with connect("127.0.0.1", server.port,
+                               configuration=_client_cfg(pair),
+                               wait_connected=False) as c:
+                for sid in (0, 4, 8):
+                    c._quic.send_stream_data(sid, b"secret" * 100,
+                                             end_stream=True)
+                await c.wait_connected()
+        assert time.monotonic() - start < 3
+        assert f"error_code={code})" in str(info.value)
+        assert not server.seen and not server.data
+
+
+# -- optional mode ----------------------------------------------------------
 
 @pytest.mark.parametrize("stack", STACKS)
-async def test_required_refuses_another_ca(stack, certs):
-    cfg = _server_cfg(ssl.CERT_REQUIRED, MTLS_CA)
-    async with _server(stack, cfg) as server:
-        await _refused(server, stack, certs.alice, UNKNOWN_CA)
-        await server.connect((MTLS_CERT, MTLS_KEY), wt=_over_wt(stack))
-        assert len(server.seen) == 1
-
-
-@pytest.mark.parametrize("stack", STACKS)
-async def test_optional(stack, certs):
-    cfg = _server_cfg(ssl.CERT_OPTIONAL, MTLS_CA)
+async def test_optional_admits_a_client_without_certificate(stack, certs):
+    cfg = _server_cfg(ssl.CERT_OPTIONAL, certs.bundle)
     async with _server(stack, cfg) as server:
         cert, der, _ = await server.connect(None, wt=_over_wt(stack))
         assert cert is None and der is None
-        cert, _, _ = await server.connect((MTLS_CERT, MTLS_KEY),
-                                          wt=_over_wt(stack))
-        assert _cn(cert) == "quic-client"
-        await _refused(server, stack, certs.mallory, UNKNOWN_CA)
+        cert, der, _ = await server.connect(MTLS, wt=_over_wt(stack))
+        _check_identity(cert, der, MTLS_CERT)
+
+
+@pytest.mark.parametrize("case", ["untrusted-ca", "self-signed", "expired",
+                                  "not-yet-valid", "server-auth-only",
+                                  "missing-intermediate"])
+@pytest.mark.parametrize("stack", STACKS)
+async def test_optional_never_downgrades_a_bad_certificate(stack, case, certs):
+    attr, code = REFUSALS[case]
+    cfg = _server_cfg(ssl.CERT_OPTIONAL, certs.bundle)
+    async with _server(stack, cfg) as server:
+        await _refused(server, stack, getattr(certs, attr), code)
+        assert not server.seen
 
 
 @pytest.mark.parametrize("stack", STACKS)
-async def test_default_server_ignores_client_certificates(stack):
+async def test_default_server_reports_no_identity(stack, certs):
+    """No verification, no identity, even when the client sends one."""
     async with _server(stack, _server_cfg()) as server:
-        cert, der, _ = await server.connect((MTLS_CERT, MTLS_KEY),
-                                            wt=_over_wt(stack))
-        assert cert is None and der is None
+        for pair in (MTLS, certs.mallory, certs.expired):
+            cert, der, _ = await server.connect(pair, wt=_over_wt(stack))
+            assert cert is None and der is None
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"),
-                    reason="SO_REUSEPORT load balancing is Linux-only")
+# -- resumption and 0-RTT ---------------------------------------------------
+
+class _Client(QuicConnectionProtocol):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.handshake = None
+
+    def quic_event_received(self, event):
+        if isinstance(event, HandshakeCompleted):
+            self.handshake = event
+
+
+async def _handshake(port, cfg):
+    async with connect("127.0.0.1", port, configuration=cfg,
+                       create_protocol=_Client) as c:
+        return c.handshake
+
+
+async def test_tickets_do_not_bypass_client_auth(tmp_path, monkeypatch, certs):
+    """A ticket from a server without client auth, on the same port with the
+    same ticket key, neither resumes nor carries 0-RTT data past an mTLS
+    server; nor does a ticket from the mTLS server itself."""
+    key = os.urandom(32)
+    monkeypatch.setattr(_workers.SharedPort, "start_args",
+                        lambda self, worker: {"ticket_key": key})
+    tickets = str(tmp_path / "tickets.bin")
+    port = next_port()
+    async with _server("raw", _server_cfg(), port=port):
+        for _ in range(5):
+            hs = await _handshake(port, _client_cfg(session_ticket_file=tickets))
+            if hs.session_resumed:
+                break
+        else:
+            pytest.fail("the ticket never resumed on the plain server")
+
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
+    async with _server("raw", cfg, port=port) as server:
+        with pytest.raises(ConnectionError) as info:
+            async with connect("127.0.0.1", port, wait_connected=False,
+                               configuration=_client_cfg(
+                                   session_ticket_file=tickets)) as c:
+                c._quic.send_stream_data(0, b"early" * 100, end_stream=True)
+                await c.wait_connected()
+        assert f"error_code={CERTIFICATE_REQUIRED})" in str(info.value)
+        assert not server.seen and not server.data
+        for _ in range(3):
+            hs = await _handshake(port, _client_cfg(
+                certs.alice, session_ticket_file=tickets))
+            assert not hs.session_resumed and not hs.early_data_accepted
+        assert len(server.seen) == 3
+        assert all(_cn(c) == "alice" for c, _, _ in server.seen.values())
+        with pytest.raises(ConnectionError):
+            await _handshake(port, _client_cfg(session_ticket_file=tickets))
+        assert len(server.seen) == 3 and not server.data
+
+
+# -- identity isolation and slot reuse ---------------------------------------
+
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_a_reused_slot_never_reports_an_old_identity(stack, certs):
+    """Optional mode: each closed connection's slot goes to the next one;
+    an anonymous client after an identified one reports None."""
+    cfg = _server_cfg(ssl.CERT_OPTIONAL, certs.bundle)
+    async with _server(stack, cfg) as server:
+        for pair in (certs.alice, None, certs.bob, None, MTLS, None) * 3:
+            cert, der, _ = await server.connect(pair)
+            if pair is None:
+                assert cert is None and der is None
+            else:
+                _check_identity(cert, der, pair[0])
+            await server.until_idle()
+
+
+@LINUX_ONLY
 @pytest.mark.parametrize("stack", ["raw", "wt"])
 async def test_four_workers(stack, certs):
     cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
@@ -297,11 +602,66 @@ async def test_four_workers(stack, certs):
         assert all(isinstance(r, ConnectionError) for r in results), results
         assert len(server.seen) == 32
         # Every connection's slot, and the certificate it held, is freed.
-        transports = server.server.transports
-        async with asyncio.timeout(10):
-            while sum(t.counters["live_cnxs"] for t in transports):
-                await asyncio.sleep(0.05)
+        await server.until_idle()
 
+
+@LINUX_ONLY
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_four_workers_optional_slot_reuse(stack, certs):
+    cfg = _server_cfg(ssl.CERT_OPTIONAL, certs.bundle)
+    async with _server(stack, cfg, workers=4) as server:
+        for _ in range(3):
+            pairs = [certs.alice, None, certs.bob, None] * 8
+            got = await asyncio.gather(*(server.connect(p) for p in pairs))
+            assert [c and _cn(c) for c, _, _ in got] == [
+                "alice", None, "bob", None] * 8
+            await server.until_idle()
+
+
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_churn_frees_every_certificate(stack, certs):
+    """Accepted and refused connections in bulk; every slot and its DER is
+    freed (the sanitizer job checks for leaks)."""
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
+    async with _server(stack, cfg) as server:
+        mix = [certs.alice, None, certs.big_chain, certs.mallory,
+               certs.bob, certs.expired]
+        for _ in range(4):
+            results = await asyncio.gather(
+                *(server.connect(p) for p in mix * 4), return_exceptions=True)
+            for pair, result in zip(mix * 4, results):
+                if pair in (certs.alice, certs.bob, certs.big_chain):
+                    assert not isinstance(result, BaseException), result
+                else:
+                    assert isinstance(result, ConnectionError), result
+        await server.until_idle()
+
+
+# -- certificate dict --------------------------------------------------------
+
+async def test_certificate_dict_matches_getpeercert(certs):
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
+    async with _server("raw", cfg) as server:
+        alice, der, _ = await server.connect(certs.alice)
+        _check_identity(alice, der, certs.alice[0])
+        zoe, der, _ = await server.connect(certs.zoe)
+        _check_identity(zoe, der, certs.zoe[0])
+    assert alice["subjectAltName"] == (
+        ("DNS", "alice.example.com"), ("IP Address", "192.0.2.1"),
+        ("IP Address", "2001:DB8:0:0:0:0:0:1"),
+        ("URI", "spiffe://example.org/node/alice"),
+        ("email", "alice@example.com"))
+    assert alice["subject"] == ((("countryName", "US"),),
+                                (("organizationName", "Example Org"),),
+                                (("commonName", "alice"),))
+    assert zoe["subject"] == ((("organizationName", "Ørg Ünïcode"),),
+                              (("commonName", "Zoë"),))
+    assert len(zoe["serialNumber"]) >= 38
+    assert "subjectAltName" not in zoe
+    assert alice["notAfter"].endswith(" GMT")
+
+
+# -- configuration errors -----------------------------------------------------
 
 def test_verify_mode_needs_a_client_ca():
     for mode in (ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED):
@@ -315,20 +675,32 @@ def test_verify_mode_needs_a_client_ca():
     assert QuicConfiguration(is_client=True).verify_peer
 
 
-async def test_config_errors_raise_before_the_network_thread(tmp_path):
-    cfg = _server_cfg()
-    cfg.verify_mode = ssl.CERT_REQUIRED
-    with pytest.raises(ValueError):
+async def _serve_raises(exc, cfg):
+    with pytest.raises(exc):
         await serve("127.0.0.1", next_port(), configuration=cfg)
-    with pytest.raises(ValueError):
+    with pytest.raises(exc):
         await serve_webtransport("127.0.0.1", next_port(), WT_PATH,
                                  handler=lambda s: None, cert_file=CERT_FILE,
                                  key_file=KEY_FILE, configuration=cfg)
+    with pytest.raises(exc):
+        await serve_dispatch("127.0.0.1", next_port(), configuration=cfg,
+                             wt_path=WT_PATH, wt_handler=lambda s: None)
+
+
+async def test_config_errors_raise_before_the_network_thread(tmp_path):
+    threads = len(os.listdir("/proc/self/task")) if os.path.isdir(
+        "/proc/self/task") else None
+    cfg = _server_cfg()
+    cfg.verify_mode = ssl.CERT_REQUIRED
+    await _serve_raises(ValueError, cfg)
+    cfg.cafile = str(tmp_path / "missing.pem")
+    await _serve_raises(OSError, cfg)
     empty = tmp_path / "empty.pem"
     empty.write_text("")
     cfg.cafile = str(empty)
-    with pytest.raises(ssl.SSLError):
-        await serve("127.0.0.1", next_port(), configuration=cfg)
+    await _serve_raises(ssl.SSLError, cfg)
+    if threads is not None:
+        assert len(os.listdir("/proc/self/task")) == threads
     with pytest.raises(NotImplementedError):
         _client_cfg().load_cert_chain(MTLS_CERT, MTLS_KEY, password="x")
     mismatched = (MTLS_CERT, os.path.join(MTLS_DIR, "server.key"))
@@ -350,18 +722,54 @@ async def test_config_errors_raise_before_the_network_thread(tmp_path):
         t.stop()
 
 
-async def test_certificate_dict_matches_getpeercert(certs):
-    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
-    async with _server("raw", cfg) as server:
-        cert, _, _ = await server.connect(certs.alice)
-    expected = ssl._ssl._test_decode_cert(certs.alice[0])
-    assert cert["subjectAltName"] == (
-        ("DNS", "alice.example.com"), ("IP Address", "192.0.2.1"),
-        ("IP Address", "2001:DB8:0:0:0:0:0:1"),
-        ("URI", "spiffe://example.org/node/alice"))
-    for key in ("subject", "issuer", "version", "serialNumber", "notBefore",
-                "notAfter", "subjectAltName"):
-        assert cert[key] == expected[key], key
-    assert cert["subject"] == ((("countryName", "US"),),
-                               (("organizationName", "Example Org"),),
-                               (("commonName", "alice"),))
+async def test_unreadable_ca_file_raises(tmp_path):
+    ca = tmp_path / "ca.pem"
+    shutil.copy(MTLS_CA, ca)
+    ca.chmod(0)
+    if os.access(ca, os.R_OK):
+        pytest.skip("running with permission to read any file")
+    await _serve_raises(OSError, _server_cfg(ssl.CERT_REQUIRED, str(ca)))
+
+
+# -- another TLS stack ------------------------------------------------------
+
+async def test_aioquic_client_certificates(certs):
+    """aioquic as the client: accepted with its identity; without a
+    certificate or with an untrusted one, closed with the alert's code and
+    never seen by the app. aioquic reports its handshake complete before
+    the server's verdict, so the refusal arrives as the connection's close.
+    (aioquic has no public way to ask a client for a certificate, so the
+    other direction is not tested.)"""
+    aio = pytest.importorskip("aioquic.asyncio")
+    aio_cfg = pytest.importorskip("aioquic.quic.configuration")
+
+    def cfg(pair):
+        c = aio_cfg.QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
+                                      verify_mode=ssl.CERT_NONE)
+        if pair:
+            c.load_cert_chain(*pair)
+        return c
+
+    async with _server("raw", _server_cfg(ssl.CERT_REQUIRED,
+                                          certs.bundle)) as server:
+        for pair, leaf in ((certs.alice, certs.alice[0]),
+                           (certs.rsa, certs.rsa[0]),
+                           (certs.carol_chain, certs.carol)):
+            server.seen.clear()
+            async with asyncio.timeout(5):
+                async with aio.connect("127.0.0.1", server.port,
+                                       configuration=cfg(pair)) as c:
+                    port = c._transport.get_extra_info("sockname")[1]
+                    cert, der, _ = await server._lookup(("127.0.0.1", port))
+            _check_identity(cert, der, leaf)
+        server.seen.clear()
+        for pair, code in ((None, CERTIFICATE_REQUIRED),
+                           (certs.mallory, UNKNOWN_CA)):
+            start = time.monotonic()
+            async with asyncio.timeout(5):
+                async with aio.connect("127.0.0.1", server.port,
+                                       configuration=cfg(pair)) as c:
+                    await c.wait_closed()
+                    assert c._quic._close_event.error_code == code
+            assert time.monotonic() - start < 3
+        assert not server.seen
