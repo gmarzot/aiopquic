@@ -278,7 +278,6 @@ class QuicConnection:
             is_client=cfg.is_client,
             verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
-            client_auth=_client_auth(cfg),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
             max_datagram_frame_size=(cfg.max_datagram_frame_size or 0),
@@ -1531,7 +1530,8 @@ class QuicEngine:
 
     def __init__(self, *, configuration: QuicConfiguration,
                  create_protocol, stream_handler=None):
-        # QuicClientEngine passes None and sets its own later.
+        # QuicClientEngine passes None and sets its own, a client's, later.
+        self._server = configuration is not None
         self._configuration = (configuration if configuration is None
                                else _server_configuration(configuration))
         self._create_protocol = create_protocol
@@ -1568,10 +1568,10 @@ class QuicEngine:
             alpn_list=(list(cfg.alpn_protocols)
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
-            is_client=cfg.is_client,
+            is_client=False if self._server else cfg.is_client,
             verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
-            client_auth=_client_auth(cfg),
+            client_auth=_client_auth(cfg, self._server),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
             max_datagram_frame_size=(cfg.max_datagram_frame_size or 0),

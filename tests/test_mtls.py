@@ -13,6 +13,7 @@ import ssl
 import subprocess
 import sys
 import time
+import types
 
 import pytest
 
@@ -239,6 +240,10 @@ class Certs:
                            utf8=True)
         self.hostile = p.issue("hostile", "ca2",
                                ext=_leaf_ext(san="DER:" + _hostile_sans()))
+        literal = _tlv(0x30, _tlv(0x82, b"raw\\xff.example")).hex()
+        self.literal = p.issue("literal", "ca2",
+                               ext=_leaf_ext(san="DER:" + literal))
+        self.zero_serial = p.issue("zero", "ca2", serial="0")
         self.oddname = p.issue("oddname", "ca2",
                                "/longattr=long attribute name/CN=oddname")
         self.long_serial = p.issue(
@@ -555,6 +560,24 @@ async def test_server_reads_verify_mode_whatever_is_client_says(stack, certs):
 
 
 @pytest.mark.parametrize("stack", STACKS)
+async def test_duck_typed_configuration_with_is_client_set(stack, certs):
+    """A configuration object that is not a QuicConfiguration, with
+    is_client=True: servers still read verify_mode as client auth."""
+    real = QuicConfiguration(alpn_protocols=[ALPN], cafile=certs.bundle,
+                             verify_mode=ssl.CERT_REQUIRED)
+    real.load_cert_chain(CERT_FILE, KEY_FILE)
+    cfg = types.SimpleNamespace(**vars(real))
+    assert cfg.is_client
+    async with _server(stack, cfg) as server:
+        await _refused(server, stack, None, CERTIFICATE_REQUIRED)
+        cert, der, _ = await server.connect(certs.alice, wt=_over_wt(stack))
+        _check_identity(cert, der, certs.alice[0])
+    no_ca = types.SimpleNamespace(**vars(real))
+    no_ca.cafile = None
+    await _serve_raises(ValueError, no_ca)
+
+
+@pytest.mark.parametrize("stack", STACKS)
 async def test_server_from_a_default_configuration(stack, certs):
     """A configuration left at is_client=True serves on every entry point,
     without client auth."""
@@ -759,14 +782,22 @@ async def test_hostile_certificate_contents(certs):
         _check_identity(odd, der, certs.oddname[0])
         serial, der, _ = await server.connect(certs.long_serial)
         _check_identity(serial, der, certs.long_serial[0])
+        literal, der, _ = await server.connect(certs.literal)
+        _check_identity(literal, der, certs.literal[0])
+        zero, der, _ = await server.connect(certs.zero_serial)
+        _check_identity(zero, der, certs.zero_serial[0])
     assert hostile["subjectAltName"] == (
         ("DNS", "good.example\x00.evil.example"),
         ("DNS", "bücher.example"),
-        ("DNS", "raw\\xff.example"),
+        ("DNS", b"raw\xff.example"),
         ("DirName", ((("organizationName", "Dir Org"),),
                      (("commonName", "dir-name"),))),
         ("Registered ID", "1.2.3.4"),
     )
+    # Raw bytes and the same text written out never compare equal.
+    assert literal["subjectAltName"] == (("DNS", "raw\\xff.example"),)
+    assert hostile["subjectAltName"][2][1] != literal["subjectAltName"][0][1]
+    assert zero["serialNumber"] == "00"
     assert odd["subject"][0] == ((LONG_OID, "long attribute name"),)
     assert len(LONG_OID) > 80
     assert serial["serialNumber"] == "7F" + "A5" * 19
@@ -828,7 +859,7 @@ async def test_connect_webtransport_verifies_with_a_server_side_config():
         cert_file=CERT_FILE, key_file=KEY_FILE)
     try:
         cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
-        assert not cfg.verify_peer
+        assert cfg.verify_peer
         with pytest.raises(WebTransportError):
             async with connect_webtransport("127.0.0.1", port, WT_PATH,
                                             sni="test.example.com", timeout=3,
@@ -851,6 +882,7 @@ def test_verify_mode_needs_a_client_ca():
             QuicConfiguration(is_client=False, verify_mode=mode)
     cfg = QuicConfiguration(is_client=False, verify_mode=ssl.CERT_NONE)
     assert not cfg.verify_peer
+    assert QuicConfiguration(is_client=False).verify_peer
     cfg = QuicConfiguration(is_client=False, verify_mode=ssl.CERT_REQUIRED,
                             cafile=MTLS_CA)
     assert cfg.verify_peer
@@ -883,6 +915,17 @@ async def test_config_errors_raise_before_the_network_thread(tmp_path):
     empty.write_text("")
     cfg.cafile = str(empty)
     await _serve_raises(ssl.SSLError, cfg)
+    keyless = _server_cfg()
+    keyless.load_cert_chain(CERT_FILE)
+    with pytest.raises(ssl.SSLError):
+        await serve("127.0.0.1", next_port(), configuration=keyless)
+    with pytest.raises(ssl.SSLError):
+        await serve_dispatch("127.0.0.1", next_port(), configuration=keyless,
+                             wt_path=WT_PATH, wt_handler=lambda s: None)
+    with pytest.raises(ssl.SSLError):
+        await serve_webtransport("127.0.0.1", next_port(), WT_PATH,
+                                 handler=lambda s: None, cert_file=CERT_FILE,
+                                 key_file=CERT_FILE)
     if threads is not None:
         assert len(os.listdir("/proc/self/task")) == threads
     with pytest.raises(NotImplementedError):

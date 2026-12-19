@@ -1,5 +1,6 @@
 """QUIC configuration — matches qh3.quic.configuration API."""
 
+import copy
 import dataclasses
 import socket
 import ssl
@@ -203,7 +204,7 @@ class QuicConfiguration:
         for version in self.supported_versions or ():
             if version not in (QUIC_V1, QUIC_V2):
                 raise ValueError(f"unsupported QUIC version {version:#010x}")
-        if _client_auth(self) and self.cafile is None:
+        if _client_auth(self, not self.is_client) and self.cafile is None:
             raise ValueError("a server verify_mode of CERT_OPTIONAL or "
                              "CERT_REQUIRED needs cafile, the client CA")
 
@@ -225,11 +226,10 @@ class QuicConfiguration:
 
     @property
     def verify_peer(self) -> bool:
-        """Whether this end verifies the peer's certificate: a client
-        unless CERT_NONE, a server for CERT_OPTIONAL or CERT_REQUIRED."""
-        if self.is_client:
-            return self.verify_mode != ssl.CERT_NONE
-        return _client_auth(self) != 0
+        """Whether a client verifies the server's certificate: unless
+        verify_mode is CERT_NONE. A server's client auth is verify_mode
+        CERT_OPTIONAL or CERT_REQUIRED."""
+        return self.verify_mode != ssl.CERT_NONE
 
     def load_verify_locations(self, cafile: str | None = None,
                               capath: str | None = None,
@@ -246,10 +246,10 @@ class QuicConfiguration:
         self.cafile = cafile
 
 
-def _client_auth(cfg: QuicConfiguration) -> int:
-    """TransportContext.start(client_auth=) for a configuration: 0 off,
-    1 optional, 2 required. Always 0 on a client."""
-    if cfg.is_client:
+def _client_auth(cfg: QuicConfiguration, server: bool) -> int:
+    """TransportContext.start(client_auth=) for cfg in the given role: 0
+    off, 1 optional, 2 required, from verify_mode alone; 0 for a client."""
+    if not server:
         return 0
     mode = getattr(cfg, 'verify_mode', None)
     return {ssl.CERT_OPTIONAL: 1, ssl.CERT_REQUIRED: 2}.get(mode, 0)
@@ -259,15 +259,22 @@ def _server_configuration(cfg: QuicConfiguration) -> QuicConfiguration:
     """cfg as a server reads it: verify_mode and cafile ask for client
     certificates whatever is_client says. A copy with is_client=False when
     needed. Raises ValueError for CERT_OPTIONAL/CERT_REQUIRED without cafile."""
-    if getattr(cfg, "is_client", False) and dataclasses.is_dataclass(cfg):
-        cfg = dataclasses.replace(cfg, is_client=False)
-    if _client_auth(cfg) and getattr(cfg, "cafile", None) is None:
+    if getattr(cfg, "is_client", False):
+        if dataclasses.is_dataclass(cfg):
+            cfg = dataclasses.replace(cfg, is_client=False)
+        else:
+            cfg = copy.copy(cfg)
+            try:
+                cfg.is_client = False
+            except AttributeError:
+                pass    # callers pass the server role explicitly
+    if _client_auth(cfg, True) and getattr(cfg, "cafile", None) is None:
         raise ValueError("a server verify_mode of CERT_OPTIONAL or "
                          "CERT_REQUIRED needs cafile, the client CA")
     return cfg
 
 
 def _verifies_server(cfg: QuicConfiguration) -> bool:
-    """Whether a client on cfg verifies the server, whatever is_client says:
-    unless verify_mode is CERT_NONE."""
+    """Whether a client on cfg verifies the server: unless verify_mode is
+    CERT_NONE."""
     return getattr(cfg, "verify_mode", None) != ssl.CERT_NONE

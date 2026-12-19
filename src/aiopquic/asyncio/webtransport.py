@@ -1940,7 +1940,7 @@ async def serve_webtransport(
                 ip_family=(-1 if configuration.ip_family is None
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
-                client_auth=_client_auth(configuration),
+                client_auth=_client_auth(configuration, True),
                 ca_file=configuration.cafile,
             )
         if web_folder is not None:

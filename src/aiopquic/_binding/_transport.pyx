@@ -1322,23 +1322,17 @@ cdef extern from *:
     static int aiopquic_name_count(void* name) {
         return X509_NAME_entry_count((X509_NAME*)name);
     }
-    /* Entry i of a name: its RDN index, attribute name (*key, free with
-     * OPENSSL_free) and value (*val, freed by the caller with OPENSSL_free
-     * when *utf8, else borrowed raw bytes). Value length, or -1. */
+    /* Entry i of a name: its RDN index, attribute name (*key) and UTF-8
+     * value (*val), both freed by the caller with OPENSSL_free. Value
+     * length; -1 when the name or the value cannot be converted. */
     static int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
-                                   unsigned char** val, int* utf8) {
+                                   unsigned char** val) {
         X509_NAME_ENTRY* e = X509_NAME_get_entry((X509_NAME*)name, i);
         *rdn = X509_NAME_ENTRY_set(e);
+        *val = NULL;
         *key = aiopquic_obj_text(X509_NAME_ENTRY_get_object(e));
         if (*key == NULL) return -1;
-        ASN1_STRING* d = X509_NAME_ENTRY_get_data(e);
-        int n = ASN1_STRING_to_UTF8(val, d);
-        *utf8 = n >= 0;
-        if (n < 0) {
-            *val = (unsigned char*)ASN1_STRING_get0_data(d);
-            n = ASN1_STRING_length(d);
-        }
-        return n;
+        return ASN1_STRING_to_UTF8(val, X509_NAME_ENTRY_get_data(e));
     }
     static void* aiopquic_x509_san(X509* x) {
         return X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
@@ -1381,7 +1375,7 @@ cdef extern from *:
     void* aiopquic_x509_name(X509* x, int issuer)
     int aiopquic_name_count(void* name)
     int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
-                            unsigned char** val, int* utf8)
+                            unsigned char** val)
     void* aiopquic_x509_san(X509* x)
     int aiopquic_san_count(void* g)
     int aiopquic_san_entry(void* g, int i, const unsigned char** data,
@@ -1400,13 +1394,22 @@ cdef extern from *:
 
 
 cdef object _ossl_str(char* p):
-    """A string OpenSSL allocated, freed here; None for NULL."""
+    """An ASCII string OpenSSL allocated, freed here; None for NULL."""
     if p is NULL:
         return None
     try:
-        return (<bytes>p).decode("utf-8", "backslashreplace")
+        return (<bytes>p).decode("ascii")
     finally:
         OPENSSL_free(p)
+
+
+cdef object _text_or_bytes(bytes raw):
+    """raw as str when it is UTF-8, else the bytes themselves, so a value
+    that is not UTF-8 can never equal one that is."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
 
 
 cdef object _x509_time(X509* x, int what):
@@ -1420,21 +1423,21 @@ cdef object _x509_name(void* name):
     (attribute, value) pairs."""
     cdef char* key = NULL
     cdef unsigned char* val = NULL
-    cdef int i, rdn = 0, n, utf8 = 0
+    cdef int i, rdn = 0, n
     rdns = []
     cur = None
     last = None
     if name is NULL:
         return ()
     for i in range(aiopquic_name_count(name)):
-        n = aiopquic_name_entry(name, i, &rdn, &key, &val, &utf8)
+        n = aiopquic_name_entry(name, i, &rdn, &key, &val)
         attr = _ossl_str(key)
         key = NULL
-        if n < 0:
-            raise ValueError("unreadable certificate name")
-        value = val[:n].decode("utf-8", "backslashreplace")
-        if utf8:
+        if n < 0 or attr is None:
             OPENSSL_free(val)
+            raise ValueError("certificate name entry that cannot be decoded")
+        value = _text_or_bytes(val[:n])
+        OPENSSL_free(val)
         val = NULL
         if last is None or rdn != last:
             cur = []
@@ -1475,9 +1478,8 @@ cdef object _x509_alt_names(X509* x):
             elif kind in (GEN_DNS, GEN_URI, GEN_EMAIL):
                 label = ("DNS" if kind == GEN_DNS else
                          "URI" if kind == GEN_URI else "email")
-                text = data[:n].decode("utf-8", "backslashreplace") \
-                    if data is not NULL else ""
-                names.append((label, text))
+                names.append((label, _text_or_bytes(data[:n])
+                               if data is not NULL else ""))
             else:
                 names.append((_SAN_UNSUPPORTED.get(kind, "othername"),
                               "<unsupported>"))
@@ -1486,11 +1488,17 @@ cdef object _x509_alt_names(X509* x):
     return tuple(names)
 
 
+cdef object _serial(X509* x):
+    hex = _ossl_str(aiopquic_x509_serial(x))
+    return "00" if hex == "0" else hex
+
+
 def _decode_certificate(der):
     """A DER certificate as a dict shaped like
     ssl.SSLSocket.getpeercert(): subject, issuer, version, serialNumber,
-    notBefore, notAfter and, when present, subjectAltName. Bytes that are
-    not UTF-8 are kept as backslash escapes."""
+    notBefore, notAfter and, when present, subjectAltName. A name or SAN
+    value that is not UTF-8 is returned as bytes. Raises ValueError for a
+    name entry or object name that cannot be decoded."""
     cdef bytes b = bytes(der)
     cdef const unsigned char* p = b
     cdef X509* x = d2i_X509(NULL, &p, len(b))
@@ -1501,7 +1509,7 @@ def _decode_certificate(der):
             'subject': _x509_name(aiopquic_x509_name(x, 0)),
             'issuer': _x509_name(aiopquic_x509_name(x, 1)),
             'version': X509_get_version(x) + 1,
-            'serialNumber': _ossl_str(aiopquic_x509_serial(x)),
+            'serialNumber': _serial(x),
             'notBefore': _x509_time(x, 0),
             'notAfter': _x509_time(x, 1),
         }
@@ -2678,7 +2686,10 @@ cdef class TransportContext:
         """The certificate the peer presented and this server verified,
         or None: none was sent, the server does not ask for one, or
         before the handshake. binary_form=True returns its DER; else a
-        dict shaped like ssl.SSLSocket.getpeercert()."""
+        dict shaped like ssl.SSLSocket.getpeercert(), in which a name or
+        SAN value that is not valid UTF-8 is bytes, never str. Raises
+        ValueError for a name entry whose value cannot be converted to
+        UTF-8 or whose attribute OID cannot be written out."""
         if cnx_ptr == 0:
             return None
         der = self._peer_certs.get(cnx_ptr)
@@ -4733,7 +4744,7 @@ cdef class TransportContext:
                 cafile=ca_file)
             b_client_ca = (ca_file.encode() if isinstance(ca_file, str)
                            else ca_file)
-        if is_client and cert_file is not None and key_file is not None:
+        if cert_file is not None and key_file is not None:
             # picoquic reports a bad pair only as a failed create.
             import ssl
             ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(
