@@ -40,7 +40,7 @@ def drain_and_route(transport, route) -> None:
         transport.release_batch()
 
 from .configuration import (
-    QuicConfiguration, _client_auth, _server_configuration,
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
 )
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
@@ -276,7 +276,7 @@ class QuicConnection:
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
             is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
             client_auth=_client_auth(cfg),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
@@ -1569,7 +1569,7 @@ class QuicEngine:
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
             is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
             client_auth=_client_auth(cfg),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),

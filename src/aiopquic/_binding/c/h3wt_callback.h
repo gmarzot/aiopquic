@@ -853,7 +853,6 @@ static int aiopquic_wt_path_callback(
             aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_READY,
                                     s->control_stream_id, 0,
                                     snap_buf, snap_len);
-            aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
         }
         break;
 
@@ -1397,7 +1396,6 @@ static int aiopquic_wt_server_path_callback(
         se.event_type = SPSC_EVT_CNX_SNAPSHOT;
         se.cnx = s->cnx_handle;
         (void)aiopquic_rx_push(bridge, &se, snap_buf, snap_len);
-        aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
     }
 
     spsc_entry_t entry = {0};
@@ -2057,7 +2055,6 @@ static void aiopquic_dispatch_announce(aiopquic_ctx_t* bridge,
     const uint8_t* snap_buf =
         aiopquic_cnx_snapshot_first(bridge, cnx, &snap, &snap_len);
     (void)aiopquic_rx_push(bridge, &entry, snap_buf, snap_len);
-    aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
 }
 
 /* Default callback of a WebTransport-only server: like h3zero's own

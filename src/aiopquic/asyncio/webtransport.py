@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
 from aiopquic.quic.configuration import (
-    QuicConfiguration, _client_auth, _server_configuration,
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
 )
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import SharedPort, worker_count
@@ -1705,7 +1705,7 @@ async def connect_webtransport(
         else:
             transport = TransportContext()
         if verify_peer is None:
-            verify_peer = (configuration.verify_peer
+            verify_peer = (_verifies_server(configuration)
                            if configuration is not None else True)
         if ca_file is None and configuration is not None:
             ca_file = configuration.cafile

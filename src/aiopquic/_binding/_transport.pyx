@@ -1285,32 +1285,60 @@ cdef extern from *:
     """
     #include <openssl/x509v3.h>
     #include <openssl/bio.h>
-    /* notBefore (0), notAfter (1) or the serial number (2) as text, as
-     * ssl.SSLSocket.getpeercert() prints them. Length, or -1. */
-    static int aiopquic_x509_text(X509* x, int what, char* buf, int cap) {
+    #include <openssl/bn.h>
+    /* notBefore (0) or notAfter (1) as ssl.SSLSocket.getpeercert() prints
+     * them. Length, or -1. */
+    static int aiopquic_x509_time(X509* x, int what, char* buf, int cap) {
         BIO* b = BIO_new(BIO_s_mem());
         if (b == NULL) return -1;
-        int ok = what == 0 ? ASN1_TIME_print(b, X509_get0_notBefore(x))
-               : what == 1 ? ASN1_TIME_print(b, X509_get0_notAfter(x))
-               : i2a_ASN1_INTEGER(b, X509_get0_serialNumber(x)) > 0;
+        int ok = ASN1_TIME_print(b, what ? X509_get0_notAfter(x)
+                                         : X509_get0_notBefore(x));
         int n = ok ? BIO_read(b, buf, cap) : -1;
         BIO_free(b);
         return n;
     }
-    /* Entry i of the subject (issuer 0) or issuer name: its RDN index,
-     * attribute name and UTF-8 value (*val freed with OPENSSL_free).
-     * Value length, -1 on error, -2 past the last entry. */
-    static int aiopquic_x509_name_entry(X509* x, int issuer, int i, int* rdn,
-                                        char* key, int keycap,
-                                        unsigned char** val) {
-        X509_NAME* name = issuer ? X509_get_issuer_name(x)
-                                 : X509_get_subject_name(x);
-        if (name == NULL || i >= X509_NAME_entry_count(name)) return -2;
-        X509_NAME_ENTRY* e = X509_NAME_get_entry(name, i);
+    /* The serial number in uppercase hex, whole; free with OPENSSL_free. */
+    static char* aiopquic_x509_serial(X509* x) {
+        BIGNUM* bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x), NULL);
+        char* hex = bn ? BN_bn2hex(bn) : NULL;
+        BN_free(bn);
+        return hex;
+    }
+    /* An object's name, as OBJ_obj2txt gives it, whatever its length;
+     * free with OPENSSL_free. */
+    static char* aiopquic_obj_text(const ASN1_OBJECT* o) {
+        int n = OBJ_obj2txt(NULL, 0, o, 0);
+        if (n < 0) return NULL;
+        char* t = (char*)OPENSSL_malloc((size_t)n + 1);
+        if (t != NULL && OBJ_obj2txt(t, n + 1, o, 0) < 0) {
+            OPENSSL_free(t);
+            return NULL;
+        }
+        return t;
+    }
+    static void* aiopquic_x509_name(X509* x, int issuer) {
+        return issuer ? X509_get_issuer_name(x) : X509_get_subject_name(x);
+    }
+    static int aiopquic_name_count(void* name) {
+        return X509_NAME_entry_count((X509_NAME*)name);
+    }
+    /* Entry i of a name: its RDN index, attribute name (*key, free with
+     * OPENSSL_free) and value (*val, freed by the caller with OPENSSL_free
+     * when *utf8, else borrowed raw bytes). Value length, or -1. */
+    static int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                                   unsigned char** val, int* utf8) {
+        X509_NAME_ENTRY* e = X509_NAME_get_entry((X509_NAME*)name, i);
         *rdn = X509_NAME_ENTRY_set(e);
-        if (OBJ_obj2txt(key, keycap, X509_NAME_ENTRY_get_object(e), 0) < 0)
-            return -1;
-        return ASN1_STRING_to_UTF8(val, X509_NAME_ENTRY_get_data(e));
+        *key = aiopquic_obj_text(X509_NAME_ENTRY_get_object(e));
+        if (*key == NULL) return -1;
+        ASN1_STRING* d = X509_NAME_ENTRY_get_data(e);
+        int n = ASN1_STRING_to_UTF8(val, d);
+        *utf8 = n >= 0;
+        if (n < 0) {
+            *val = (unsigned char*)ASN1_STRING_get0_data(d);
+            n = ASN1_STRING_length(d);
+        }
+        return n;
     }
     static void* aiopquic_x509_san(X509* x) {
         return X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
@@ -1318,17 +1346,21 @@ cdef extern from *:
     static int aiopquic_san_count(void* g) {
         return sk_GENERAL_NAME_num((GENERAL_NAMES*)g);
     }
-    /* Type of subjectAltName entry i (GEN_*); the bytes of a DNS, URI,
-     * email or IP entry in *data, *len. */
+    /* Type of subjectAltName entry i (GEN_*): the bytes of a DNS, URI,
+     * email or IP entry in *data, *len; a DirName's X509_NAME or an RID's
+     * object in *ptr. */
     static int aiopquic_san_entry(void* g, int i, const unsigned char** data,
-                                  int* len) {
+                                  int* len, void** ptr) {
         GENERAL_NAME* n = sk_GENERAL_NAME_value((GENERAL_NAMES*)g, i);
         ASN1_STRING* v = NULL;
+        *ptr = NULL;
         switch (n->type) {
         case GEN_DNS: v = n->d.dNSName; break;
         case GEN_URI: v = n->d.uniformResourceIdentifier; break;
         case GEN_EMAIL: v = n->d.rfc822Name; break;
         case GEN_IPADD: v = n->d.iPAddress; break;
+        case GEN_DIRNAME: *ptr = n->d.directoryName; break;
+        case GEN_RID: *ptr = n->d.registeredID; break;
         }
         *data = v ? ASN1_STRING_get0_data(v) : NULL;
         *len = v ? ASN1_STRING_length(v) : 0;
@@ -1343,68 +1375,96 @@ cdef extern from *:
     void X509_free(X509* x)
     long X509_get_version(const X509* x)
     void OPENSSL_free(void* p)
-    int aiopquic_x509_text(X509* x, int what, char* buf, int cap)
-    int aiopquic_x509_name_entry(X509* x, int issuer, int i, int* rdn,
-                                 char* key, int keycap, unsigned char** val)
+    int aiopquic_x509_time(X509* x, int what, char* buf, int cap)
+    char* aiopquic_x509_serial(X509* x)
+    char* aiopquic_obj_text(const void* o)
+    void* aiopquic_x509_name(X509* x, int issuer)
+    int aiopquic_name_count(void* name)
+    int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                            unsigned char** val, int* utf8)
     void* aiopquic_x509_san(X509* x)
     int aiopquic_san_count(void* g)
-    int aiopquic_san_entry(void* g, int i, const unsigned char** data, int* len)
+    int aiopquic_san_entry(void* g, int i, const unsigned char** data,
+                           int* len, void** ptr)
     void aiopquic_san_free(void* g)
     enum:
+        GEN_OTHERNAME
         GEN_EMAIL
         GEN_DNS
+        GEN_X400
+        GEN_DIRNAME
+        GEN_EDIPARTY
         GEN_URI
         GEN_IPADD
+        GEN_RID
 
 
-cdef object _x509_text(X509* x, int what):
-    cdef char buf[128]
-    cdef int n = aiopquic_x509_text(x, what, buf, sizeof(buf))
+cdef object _ossl_str(char* p):
+    """A string OpenSSL allocated, freed here; None for NULL."""
+    if p is NULL:
+        return None
+    try:
+        return (<bytes>p).decode("utf-8", "backslashreplace")
+    finally:
+        OPENSSL_free(p)
+
+
+cdef object _x509_time(X509* x, int what):
+    cdef char buf[64]
+    cdef int n = aiopquic_x509_time(x, what, buf, sizeof(buf))
     return buf[:n].decode("ascii", "replace") if n > 0 else None
 
 
-cdef object _x509_name(X509* x, int issuer):
+cdef object _x509_name(void* name):
     """getpeercert()'s name shape: a tuple of RDNs, each a tuple of
     (attribute, value) pairs."""
-    cdef char key[80]
+    cdef char* key = NULL
     cdef unsigned char* val = NULL
-    cdef int i = 0, rdn = 0, n
+    cdef int i, rdn = 0, n, utf8 = 0
     rdns = []
     cur = None
     last = None
-    while True:
-        n = aiopquic_x509_name_entry(x, issuer, i, &rdn, key, sizeof(key), &val)
-        if n == -2:
-            break
-        i += 1
+    if name is NULL:
+        return ()
+    for i in range(aiopquic_name_count(name)):
+        n = aiopquic_name_entry(name, i, &rdn, &key, &val, &utf8)
+        attr = _ossl_str(key)
+        key = NULL
         if n < 0:
-            continue
-        pair = ((<bytes>key).decode("ascii", "replace"),
-                val[:n].decode("utf-8", "replace"))
-        OPENSSL_free(val)
+            raise ValueError("unreadable certificate name")
+        value = val[:n].decode("utf-8", "backslashreplace")
+        if utf8:
+            OPENSSL_free(val)
         val = NULL
         if last is None or rdn != last:
             cur = []
             rdns.append(cur)
             last = rdn
-        cur.append(pair)
+        cur.append((attr, value))
     return tuple(tuple(r) for r in rdns)
+
+
+_SAN_UNSUPPORTED = {GEN_OTHERNAME: "othername", GEN_X400: "X400Name",
+                    GEN_EDIPARTY: "EdiPartyName"}
 
 
 cdef object _x509_alt_names(X509* x):
     cdef void* g = aiopquic_x509_san(x)
     cdef const unsigned char* data
+    cdef void* ptr
     cdef int i, kind, n
     if g is NULL:
         return None
     names = []
     try:
         for i in range(aiopquic_san_count(g)):
-            kind = aiopquic_san_entry(g, i, &data, &n)
-            if data is NULL:
-                names.append(("othername", "<unsupported>"))
+            kind = aiopquic_san_entry(g, i, &data, &n, &ptr)
+            if kind == GEN_DIRNAME:
+                names.append(("DirName", _x509_name(ptr)))
+            elif kind == GEN_RID:
+                names.append(("Registered ID", _ossl_str(aiopquic_obj_text(ptr))))
             elif kind == GEN_IPADD:
-                raw = data[:n]
+                raw = data[:n] if data is not NULL else b""
                 if n == 4:
                     names.append(("IP Address", ".".join(str(b) for b in raw)))
                 elif n == 16:
@@ -1412,10 +1472,15 @@ cdef object _x509_alt_names(X509* x):
                         "%X" % (raw[j] << 8 | raw[j + 1]) for j in range(0, 16, 2))))
                 else:
                     names.append(("IP Address", "<invalid>"))
-            else:
+            elif kind in (GEN_DNS, GEN_URI, GEN_EMAIL):
                 label = ("DNS" if kind == GEN_DNS else
                          "URI" if kind == GEN_URI else "email")
-                names.append((label, data[:n].decode("ascii", "replace")))
+                text = data[:n].decode("utf-8", "backslashreplace") \
+                    if data is not NULL else ""
+                names.append((label, text))
+            else:
+                names.append((_SAN_UNSUPPORTED.get(kind, "othername"),
+                              "<unsupported>"))
     finally:
         aiopquic_san_free(g)
     return tuple(names)
@@ -1424,8 +1489,8 @@ cdef object _x509_alt_names(X509* x):
 def _decode_certificate(der):
     """A DER certificate as a dict shaped like
     ssl.SSLSocket.getpeercert(): subject, issuer, version, serialNumber,
-    notBefore, notAfter and, when present, subjectAltName (DNS, URI,
-    email and IP Address entries)."""
+    notBefore, notAfter and, when present, subjectAltName. Bytes that are
+    not UTF-8 are kept as backslash escapes."""
     cdef bytes b = bytes(der)
     cdef const unsigned char* p = b
     cdef X509* x = d2i_X509(NULL, &p, len(b))
@@ -1433,12 +1498,12 @@ def _decode_certificate(der):
         raise ValueError("not a DER certificate")
     try:
         out = {
-            'subject': _x509_name(x, 0),
-            'issuer': _x509_name(x, 1),
+            'subject': _x509_name(aiopquic_x509_name(x, 0)),
+            'issuer': _x509_name(aiopquic_x509_name(x, 1)),
             'version': X509_get_version(x) + 1,
-            'serialNumber': _x509_text(x, 2),
-            'notBefore': _x509_text(x, 0),
-            'notAfter': _x509_text(x, 1),
+            'serialNumber': _ossl_str(aiopquic_x509_serial(x)),
+            'notBefore': _x509_time(x, 0),
+            'notAfter': _x509_time(x, 1),
         }
         alt = _x509_alt_names(x)
         if alt is not None:
@@ -1848,6 +1913,7 @@ cdef class TransportContext:
     cdef picoquic_network_thread_ctx_t* _thread_ctx
     cdef picoquic_packet_loop_param_t _param
     cdef bint _started
+    cdef int _client_auth
     cdef uint32_t _max_connections
     # WT server-mode storage; must persist for picoquic's lifetime.
     cdef bytes _wt_path_bytes
@@ -3031,9 +3097,7 @@ cdef class TransportContext:
                 sc_ptr,
             ))
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             if (entry.stream_ctx is not NULL and
                     aiopquic_rx_event_owns_sc(entry.event_type)):
@@ -3324,9 +3388,7 @@ cdef class TransportContext:
                 self._flush_pending_fc(pending_fc)
                 raise
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             aiopquic_rx_event_release(entry)
             spsc_ring_pop(self._ctx.rx_event_ring)
@@ -4661,6 +4723,7 @@ cdef class TransportContext:
             raise ValueError(f"client_auth must be 0, 1 or 2, not {client_auth}")
         if is_client:
             client_auth = 0
+        self._client_auth = client_auth
         cdef bytes b_client_ca
         if client_auth:
             if ca_file is None:
@@ -5165,6 +5228,14 @@ cdef class TransportContext:
             raise BufferError("TX event ring full")
         self._ctx.cnt_tx_event_ring_pushes += 1
 
+    def _check_can_dial(self):
+        """Refuse a client connection on a transport that checks client
+        certificates: its verifier would judge the server against the
+        client CA and report the server's certificate as a client's."""
+        if self._client_auth:
+            raise RuntimeError(
+                "a transport with client_auth cannot open client connections")
+
     def create_client_connection(self, str host, int port,
                                   str sni=None, str alpn=None,
                                   uint32_t desired_version=0):
@@ -5185,6 +5256,7 @@ cdef class TransportContext:
         """
         if not self._started:
             raise RuntimeError("Transport not started")
+        self._check_can_dial()
 
         # Payload: aiopquic_connect_params_t | sni | alpn
         cdef bytes b_sni = (sni or host).encode()
@@ -5357,6 +5429,7 @@ cdef class WebTransportSessionState:
         connect_protocol is AIOPQUIC_WT_CONNECT_*: 0 = "webtransport" with
         one "webtransport-h3" retry, 1 = "webtransport", 2 = "webtransport-h3".
         """
+        self._transport._check_can_dial()
         cdef bytes b_sni = sni.encode()
         # Empty client path → "/" (HTTP/3 root, RFC 9114 §4.3.1).
         cdef bytes b_path = b"/" if path == "" else path.encode()

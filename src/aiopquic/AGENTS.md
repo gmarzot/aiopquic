@@ -81,7 +81,9 @@ client presents `load_cert_chain(cert, key)` (unencrypted key).
 verified certificate as a `getpeercert()` dict, or DER, or None. A refused client gets
 `ConnectionError` (`WebTransportError`) with the TLS alert as code 0x100 + alert (0x174 no
 certificate, 0x130 unknown CA). Such a server does no resumption or 0-RTT. Clients never expose the
-server's certificate.
+server's certificate. No revocation (CRL or OCSP) checking is done. Only roots (or pinned
+self-signed peers) in `cafile` are trust anchors: a `cafile` holding only an intermediate refuses
+every client.
 
 **Congestion control.** Default `"bbr"` (v3); `None` is picoquic's `newreno`. Names, matched exactly:
 `newreno` (alias `reno`), `cubic`, `dcubic`, `fast`, `bbr` (v3), `bbr1`, `prague`, `c4`. An unknown

@@ -67,6 +67,9 @@ EXT_CA = ("basicConstraints=critical,CA:TRUE\n"
           "keyUsage=critical,keyCertSign,cRLSign\n"
           "subjectKeyIdentifier=hash\n")
 
+# An attribute type OID longer than 80 characters, named for openssl only.
+LONG_OID = "1.3.6.1.4.1." + ".".join(str(10**9 + i) for i in range(9))
+
 KEYS = {
     "ec": ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
     "ed25519": ["-newkey", "ed25519"],
@@ -105,8 +108,9 @@ class Pki:
 
     def _req_cnf(self, ext=""):
         self.n += 1
-        return self._write(f"req{self.n}.cnf",
-                           "[req]\ndistinguished_name=dn\n[dn]\n[ext]\n" + ext)
+        return self._write(f"req{self.n}.cnf", (
+            f"oid_section=oids\n[oids]\nlongattr={LONG_OID}\n"
+            "[req]\ndistinguished_name=dn\n[dn]\n[ext]\n" + ext))
 
     def self_signed(self, name, subject, ext, key="ec"):
         self._openssl("req", "-x509", "-config", self._req_cnf(ext),
@@ -156,6 +160,43 @@ class Pki:
         return self._write(name, text)
 
 
+def _der_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _tlv(tag, body):
+    return bytes([tag]) + _der_len(len(body)) + body
+
+
+def _oid(dotted):
+    parts = [int(x) for x in dotted.split(".")]
+    out = bytes([40 * parts[0] + parts[1]])
+    for v in parts[2:]:
+        chunk = [v & 0x7F]
+        v >>= 7
+        while v:
+            chunk.append(0x80 | (v & 0x7F))
+            v >>= 7
+        out += bytes(reversed(chunk))
+    return _tlv(0x06, out)
+
+
+def _hostile_sans():
+    """GeneralNames, raw: a DNS name with an embedded NUL, a UTF-8 DNS
+    name, a DNS name that is not UTF-8, a DirName and a registered ID."""
+    cn = _tlv(0x31, _tlv(0x30, _oid("2.5.4.3") + _tlv(0x0C, b"dir-name")))
+    org = _tlv(0x31, _tlv(0x30, _oid("2.5.4.10") + _tlv(0x0C, b"Dir Org")))
+    names = (_tlv(0x82, b"good.example\x00.evil.example")
+             + _tlv(0x82, "bücher.example".encode())
+             + _tlv(0x82, b"raw\xff.example")
+             + _tlv(0xA4, _tlv(0x30, org + cn))
+             + _tlv(0x88, _oid("1.2.3.4")[2:]))
+    return _tlv(0x30, names).hex()
+
+
 class Certs:
     """Trusted roots quic-ca and ca2 (ca2 -> ica -> ica2), an untrusted root
     ca3, and client leaves of every kind the tests need."""
@@ -196,6 +237,23 @@ class Certs:
         self.zoe = p.issue("zoe", "ca2", "/O=Ørg Ünïcode/CN=Zoë",
                            serial="0x7F1E2D3C4B5A69788796A5B4C3D2E1F00112233",
                            utf8=True)
+        self.hostile = p.issue("hostile", "ca2",
+                               ext=_leaf_ext(san="DER:" + _hostile_sans()))
+        self.oddname = p.issue("oddname", "ca2",
+                               "/longattr=long attribute name/CN=oddname")
+        self.long_serial = p.issue(
+            "serial20", "ca2", serial="0x7F" + "A5" * 19)
+        issuer = "ca2"
+        for i in range(17):
+            p.issue(f"deep{i}", issuer, ext=EXT_CA)
+            issuer = f"deep{i}"
+        deep, deep_key = p.issue("deepleaf", issuer)
+        self.deep_chain = (p.bundle("deep-chain.pem", deep, *(
+            p._path(f"deep{i}.crt") for i in reversed(range(17)))), deep_key)
+        self.combined = p.bundle("alice-combined.pem", *self.alice)
+        self.server_combined = p.bundle("server-combined.pem", CERT_FILE,
+                                        KEY_FILE)
+        self.ica_only = p._path("ica.crt")
         self.bundle = p.bundle("client-ca.pem", MTLS_CA, p._path("ca2.crt"))
         self.pinned_store = self.pinned[0]
         self.dir = d
@@ -688,6 +746,103 @@ async def test_certificate_dict_matches_getpeercert(certs):
     assert alice["notAfter"].endswith(" GMT")
 
 
+async def test_hostile_certificate_contents(certs):
+    """Embedded NUL, UTF-8 and non-UTF-8 DNS names, a DirName and a
+    registered ID; an attribute OID longer than 80 characters; a 20-octet
+    serial. Distinct names stay distinct; what getpeercert() can decode
+    matches it."""
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
+    async with _server("raw", cfg) as server:
+        hostile, der, _ = await server.connect(certs.hostile)
+        assert der == _der(certs.hostile[0])
+        odd, der, _ = await server.connect(certs.oddname)
+        _check_identity(odd, der, certs.oddname[0])
+        serial, der, _ = await server.connect(certs.long_serial)
+        _check_identity(serial, der, certs.long_serial[0])
+    assert hostile["subjectAltName"] == (
+        ("DNS", "good.example\x00.evil.example"),
+        ("DNS", "bücher.example"),
+        ("DNS", "raw\\xff.example"),
+        ("DirName", ((("organizationName", "Dir Org"),),
+                     (("commonName", "dir-name"),))),
+        ("Registered ID", "1.2.3.4"),
+    )
+    assert odd["subject"][0] == ((LONG_OID, "long attribute name"),)
+    assert len(LONG_OID) > 80
+    assert serial["serialNumber"] == "7F" + "A5" * 19
+
+
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_key_read_from_the_certificate_file(stack, certs):
+    """load_cert_chain(certfile) with no keyfile reads the key from
+    certfile, as ssl does, on the client and on the server."""
+    cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN],
+                            verify_mode=ssl.CERT_REQUIRED, cafile=certs.bundle)
+    cfg.load_cert_chain(certs.server_combined)
+    async with _server(stack, cfg) as server:
+        cert, der, _ = await server.connect((certs.combined,))
+        _check_identity(cert, der, certs.alice[0])
+        with pytest.raises(ssl.SSLError):
+            await server.connect((certs.alice[0],))
+        assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_more_certificates_than_picotls_takes_fail_closed(stack, certs):
+    """A valid 19-certificate chain (leaf, 17 intermediates, trusted root)."""
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.bundle)
+    async with _server(stack, cfg) as server:
+        with pytest.raises(ConnectionError) as info:
+            await server.connect(certs.deep_chain)
+        assert "error_code=" in str(info.value)
+        assert not server.seen
+
+
+@pytest.mark.parametrize("stack", ["raw", "wt"])
+async def test_intermediate_alone_in_the_ca_file_fails_closed(stack, certs):
+    """No partial chains: an intermediate in cafile is no trust anchor."""
+    cfg = _server_cfg(ssl.CERT_REQUIRED, certs.ica_only)
+    async with _server(stack, cfg) as server:
+        await _refused(server, stack, certs.carol_chain, UNKNOWN_CA)
+        await _refused(server, stack, certs.carol_bare, UNKNOWN_CA)
+        assert not server.seen
+
+
+async def test_a_server_transport_with_client_auth_cannot_dial():
+    t = TransportContext()
+    try:
+        t.start(is_client=False, cert_file=CERT_FILE, key_file=KEY_FILE,
+                client_auth=2, ca_file=MTLS_CA)
+        with pytest.raises(RuntimeError):
+            t.create_client_connection("127.0.0.1", 4433, sni="x", alpn=ALPN)
+    finally:
+        t.stop()
+
+
+async def test_connect_webtransport_verifies_with_a_server_side_config():
+    """A configuration with is_client=False still makes
+    connect_webtransport check the server's certificate."""
+    port = next_port()
+    server = await serve_webtransport(
+        "127.0.0.1", port, WT_PATH, handler=lambda s: None,
+        cert_file=CERT_FILE, key_file=KEY_FILE)
+    try:
+        cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+        assert not cfg.verify_peer
+        with pytest.raises(WebTransportError):
+            async with connect_webtransport("127.0.0.1", port, WT_PATH,
+                                            sni="test.example.com", timeout=3,
+                                            configuration=cfg):
+                pass
+        cfg.cafile = os.path.join(CERTS_DIR, "test-ca.crt")
+        async with connect_webtransport("127.0.0.1", port, WT_PATH,
+                                        sni="test.example.com", timeout=3,
+                                        configuration=cfg) as wt:
+            assert wt.session_ready
+    finally:
+        server.close()
+
+
 # -- configuration errors -----------------------------------------------------
 
 def test_verify_mode_needs_a_client_ca():
@@ -801,4 +956,23 @@ async def test_aioquic_client_certificates(certs):
                     await c.wait_closed()
                     assert c._quic._close_event.error_code == code
             assert time.monotonic() - start < 3
+        assert not server.seen
+        # Proof of possession: alice's certificate, signed with bob's key.
+        serialization = pytest.importorskip(
+            "cryptography.hazmat.primitives.serialization")
+        stolen = cfg(certs.alice)
+        with open(certs.bob[1], "rb") as f:
+            stolen.private_key = serialization.load_pem_private_key(f.read(),
+                                                                    None)
+        async with asyncio.timeout(5):
+            async with aio.connect("127.0.0.1", server.port,
+                                   configuration=stolen) as c:
+                await c.wait_closed()
+                assert 0x100 <= c._quic._close_event.error_code < 0x200
+        # All 19 certificates sent.
+        async with asyncio.timeout(5):
+            async with aio.connect("127.0.0.1", server.port,
+                                   configuration=cfg(certs.deep_chain)) as c:
+                await c.wait_closed()
+                assert 0x100 <= c._quic._close_event.error_code < 0x200
         assert not server.seen

@@ -111,7 +111,9 @@
 typedef struct {
     picoquic_cnx_t* cnx;    /* NULL in a free slot */
     void*           handle; /* in a free slot the next one's number + 1, 0: none */
-    uint8_t*        peer_cert;      /* verified client certificate, DER; owned */
+    /* Verified client certificate: room for a snapshot, then its DER
+     * (peer_cert_len bytes); owned. */
+    uint8_t*        peer_cert;
     uint32_t        peer_cert_len;
 } aiopquic_cnx_slot_t;
 
@@ -977,8 +979,9 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
 }
 
 /* A connection's first snapshot, followed by the verified peer
- * certificate's DER when it has one. Returns the bytes to push and sets
- * *len: snap itself, or a malloc'd copy the caller frees. Worker only. */
+ * certificate's DER when it has one, in the buffer the slot allocated for
+ * both at verification, so this cannot fail. Returns the bytes to push and
+ * sets *len. Worker only. */
 static inline const uint8_t* aiopquic_cnx_snapshot_first(
         aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
         aiopquic_cnx_snapshot_t* snap, uint32_t* len) {
@@ -990,18 +993,10 @@ static inline const uint8_t* aiopquic_cnx_snapshot_first(
     if (e == NULL || e->cnx != cnx || e->peer_cert == NULL) {
         return (const uint8_t*)snap;
     }
-    uint8_t* buf = (uint8_t*)malloc(sizeof(*snap) + e->peer_cert_len);
-    if (buf == NULL) return (const uint8_t*)snap;
     snap->peer_cert_len = e->peer_cert_len;
-    memcpy(buf, snap, sizeof(*snap));
-    memcpy(buf + sizeof(*snap), e->peer_cert, e->peer_cert_len);
+    memcpy(e->peer_cert, snap, sizeof(*snap));
     *len = (uint32_t)sizeof(*snap) + e->peer_cert_len;
-    return buf;
-}
-
-static inline void aiopquic_cnx_snapshot_first_done(
-        const uint8_t* buf, const aiopquic_cnx_snapshot_t* snap) {
-    if (buf != (const uint8_t*)snap) free((void*)buf);
+    return e->peer_cert;
 }
 
 /* Producer, after a TX event ring push: 1 if the caller must wake the
@@ -2057,12 +2052,12 @@ static int aiopquic_client_verify_override(
     if (e == NULL || e->cnx != cnx) return PTLS_ERROR_NO_MEMORY;
     int n = i2d_X509(cert, NULL);
     if (n <= 0) return PTLS_ERROR_LIBRARY;
-    uint8_t* der = (uint8_t*)malloc((size_t)n);
-    if (der == NULL) return PTLS_ERROR_NO_MEMORY;
-    uint8_t* p = der;
+    uint8_t* buf = (uint8_t*)malloc(sizeof(aiopquic_cnx_snapshot_t) + (size_t)n);
+    if (buf == NULL) return PTLS_ERROR_NO_MEMORY;
+    uint8_t* p = buf + sizeof(aiopquic_cnx_snapshot_t);
     i2d_X509(cert, &p);
     free(e->peer_cert);
-    e->peer_cert = der;
+    e->peer_cert = buf;
     e->peer_cert_len = (uint32_t)n;
     return 0;
 }
@@ -2510,7 +2505,6 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
         const uint8_t* snap_buf =
             aiopquic_cnx_snapshot_first(ctx, cnx, &snap, &snap_len);
         ret = aiopquic_rx_push(ctx, &entry, snap_buf, snap_len);
-        aiopquic_cnx_snapshot_first_done(snap_buf, &snap);
     } else if (fin_or_event == picoquic_callback_close
                || fin_or_event == picoquic_callback_application_close) {
         /* The peer's reason phrase, or the local cause's name. */

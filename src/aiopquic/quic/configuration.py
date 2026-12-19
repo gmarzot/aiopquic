@@ -216,13 +216,12 @@ class QuicConfiguration:
     def load_cert_chain(self, certfile: str, keyfile: str | None = None,
                         password: str | None = None) -> None:
         """Use a PEM certificate chain and its private key: a server's,
-        or the one a client presents when a server asks. The key must be
-        unencrypted."""
+        or the one a client presents when a server asks. Without keyfile
+        the key is read from certfile. The key must be unencrypted."""
         if password is not None:
             raise NotImplementedError("picoquic reads unencrypted keys only")
         self.certificate_file = certfile
-        if keyfile is not None:
-            self.private_key_file = keyfile
+        self.private_key_file = keyfile if keyfile is not None else certfile
 
     @property
     def verify_peer(self) -> bool:
@@ -266,3 +265,9 @@ def _server_configuration(cfg: QuicConfiguration) -> QuicConfiguration:
         raise ValueError("a server verify_mode of CERT_OPTIONAL or "
                          "CERT_REQUIRED needs cafile, the client CA")
     return cfg
+
+
+def _verifies_server(cfg: QuicConfiguration) -> bool:
+    """Whether a client on cfg verifies the server, whatever is_client says:
+    unless verify_mode is CERT_NONE."""
+    return getattr(cfg, "verify_mode", None) != ssl.CERT_NONE
