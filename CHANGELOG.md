@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `path_quality()` reports `time_us`, the worker's time when its values were taken. A read returns the values of the last refresh, whoever asked for it, so a rate is a counter delta over the `time_us` delta.
 - Wheels include `THIRD_PARTY_NOTICES.md`: the credits and licenses of picoquic, picotls, OpenSSL and the other code inside them.
 - Fix: raw QUIC bytes or a FIN written to a stream that picoquic has already retired are dropped and the stream released again. They stayed in the connection's TX backlog until it closed, where more than `tx_max_queued_bytes` of them held back every new stream; written with `chain=`, they stopped the chain's later streams.
 - Fix: writes, closes and other calls still queued for a closed connection no longer reach a later connection that got its memory address, which sent it another connection's bytes or corrupted the heap (`fanout()` under connection churn). `cnx_ptr` is now an opaque handle, unique in the process, not an address.

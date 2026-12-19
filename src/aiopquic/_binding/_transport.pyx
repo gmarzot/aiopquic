@@ -504,6 +504,7 @@ cdef extern from "c/callback.h":
         picoquic_connection_id_t cid_remote
         picoquic_connection_id_t cid_initial
         picoquic_path_quality_t path_quality
+        uint64_t time_us
         uint64_t cc_state
         uint64_t cc_param
         uint64_t data_sent
@@ -2459,7 +2460,10 @@ cdef class TransportContext:
         cubic: the state and W_max in packets.
 
         Values are as of the last worker snapshot; each call asks for a
-        fresh one. Returns an empty dict on NULL cnx_ptr (cnx torn down
+        fresh one, and any caller's request replaces it. `time_us` is the
+        worker's picoquic time when it was taken, in microseconds: a rate
+        is a counter's delta over its delta, not over the caller's own
+        interval. Returns an empty dict on NULL cnx_ptr (cnx torn down
         or never opened) or before the first snapshot; callers should
         treat empty as 'no data'.
         """
@@ -2491,6 +2495,7 @@ cdef class TransportContext:
             'bytes_received': q.bytes_received,
             'cc_state': s.cc_state,
             'cc_param': s.cc_param,
+            'time_us': s.time_us,
         }
 
     @property

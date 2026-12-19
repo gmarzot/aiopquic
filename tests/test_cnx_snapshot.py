@@ -142,6 +142,38 @@ async def test_path_quality_reports_the_congestion_controller(algo, states):
         server.close()
 
 
+
+async def test_path_quality_time_us_gives_the_send_rate():
+    # A read returns the last refresh, whoever asked for it: a rate is a
+    # counter delta over the time_us delta.
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_server_cfg())
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_client_cfg()) as client:
+            quic = client._quic
+            sid = quic.get_next_available_stream_id()
+            loop = asyncio.get_running_loop()
+            chunk, samples, sent = 10_000, [], 0
+            start = loop.time()
+            while loop.time() - start < 1.5:
+                quic.send_stream_data(sid, b"y" * chunk)
+                sent += chunk
+                q = quic.path_quality()
+                if q and (not samples or q["time_us"] != samples[-1][0]):
+                    samples.append((q["time_us"], q["bytes_sent"]))
+                await asyncio.sleep(0.01)
+            app_rate = sent / (loop.time() - start)
+            times = [t for t, _ in samples]
+            assert times[0] > 0 and times == sorted(set(times))
+            (t0, b0), (t1, b1) = samples[len(samples) // 4], samples[-1]
+            assert t1 - t0 > 500_000
+            rate = (b1 - b0) * 1e6 / (t1 - t0)
+            assert 0.8 * app_rate < rate < 1.25 * app_rate, (rate, app_rate)
+    finally:
+        server.close()
+
+
 class _EchoServer(QuicConnectionProtocol):
     alpns = []
 
