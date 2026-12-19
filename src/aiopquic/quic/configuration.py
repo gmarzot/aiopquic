@@ -1,5 +1,6 @@
 """QUIC configuration — matches qh3.quic.configuration API."""
 
+import dataclasses
 import socket
 import ssl
 from dataclasses import dataclass, field
@@ -253,3 +254,15 @@ def _client_auth(cfg: QuicConfiguration) -> int:
         return 0
     mode = getattr(cfg, 'verify_mode', None)
     return {ssl.CERT_OPTIONAL: 1, ssl.CERT_REQUIRED: 2}.get(mode, 0)
+
+
+def _server_configuration(cfg: QuicConfiguration) -> QuicConfiguration:
+    """cfg as a server reads it: verify_mode and cafile ask for client
+    certificates whatever is_client says. A copy with is_client=False when
+    needed. Raises ValueError for CERT_OPTIONAL/CERT_REQUIRED without cafile."""
+    if getattr(cfg, "is_client", False) and dataclasses.is_dataclass(cfg):
+        cfg = dataclasses.replace(cfg, is_client=False)
+    if _client_auth(cfg) and getattr(cfg, "cafile", None) is None:
+        raise ValueError("a server verify_mode of CERT_OPTIONAL or "
+                         "CERT_REQUIRED needs cafile, the client CA")
+    return cfg

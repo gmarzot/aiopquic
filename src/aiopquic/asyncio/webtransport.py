@@ -28,7 +28,9 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from aiopquic.quic.configuration import QuicConfiguration, _client_auth
+from aiopquic.quic.configuration import (
+    QuicConfiguration, _client_auth, _server_configuration,
+)
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.quic.connection import drain_and_route
@@ -1859,12 +1861,14 @@ async def serve_webtransport(
     for paths other than `path`. workers > 1 (Linux) runs that many
     picoquic contexts on the port.
 
-    On a configuration with is_client=False, `verify_mode` CERT_OPTIONAL
-    or CERT_REQUIRED asks clients for a certificate signed by
-    `configuration.cafile`; `session.peer_certificate()` returns it.
+    `configuration.verify_mode` CERT_OPTIONAL or CERT_REQUIRED asks
+    clients for a certificate signed by `configuration.cafile`, whatever
+    `is_client` says; `session.peer_certificate()` returns it.
     """
     if path == "":
         path = "/"
+    if configuration is not None:
+        configuration = _server_configuration(configuration)
     if workers != 1:
         if transport is not None:
             raise ValueError("workers > 1 needs serve_webtransport to own "

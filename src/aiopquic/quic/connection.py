@@ -39,7 +39,9 @@ def drain_and_route(transport, route) -> None:
     finally:
         transport.release_batch()
 
-from .configuration import QuicConfiguration, _client_auth
+from .configuration import (
+    QuicConfiguration, _client_auth, _server_configuration,
+)
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
     ProtocolNegotiated, StreamDataReceived, StreamReset,
@@ -1529,7 +1531,9 @@ class QuicEngine:
 
     def __init__(self, *, configuration: QuicConfiguration,
                  create_protocol, stream_handler=None):
-        self._configuration = configuration
+        # QuicClientEngine passes None and sets its own later.
+        self._configuration = (configuration if configuration is None
+                               else _server_configuration(configuration))
         self._create_protocol = create_protocol
         self._stream_handler = stream_handler
         self._transport: TransportContext | None = None

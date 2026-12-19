@@ -241,9 +241,10 @@ def _check_identity(cert, der, leaf):
 
 # -- servers and clients ----------------------------------------------------
 
-def _server_cfg(mode=None, cafile=None):
-    cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN],
-                            verify_mode=mode, cafile=cafile)
+def _server_cfg(mode=None, cafile=None, **kw):
+    kw.setdefault("is_client", False)
+    cfg = QuicConfiguration(alpn_protocols=[ALPN], verify_mode=mode,
+                            cafile=cafile, **kw)
     cfg.load_cert_chain(CERT_FILE, KEY_FILE)
     return cfg
 
@@ -480,6 +481,32 @@ async def test_refused_client_data_never_reaches_the_app(stack, case, certs):
         assert not server.seen and not server.data
 
 
+@pytest.mark.parametrize("stack", STACKS)
+async def test_server_reads_verify_mode_whatever_is_client_says(stack, certs):
+    """A configuration that never set is_client (it defaults to True) still
+    asks clients for a certificate when given to a server."""
+    cfg = QuicConfiguration(alpn_protocols=[ALPN], cafile=certs.bundle,
+                            verify_mode=ssl.CERT_REQUIRED)
+    cfg.load_cert_chain(CERT_FILE, KEY_FILE)
+    assert cfg.is_client
+    async with _server(stack, cfg) as server:
+        await _refused(server, stack, None, CERTIFICATE_REQUIRED)
+        cert, der, _ = await server.connect(certs.alice, wt=_over_wt(stack))
+        _check_identity(cert, der, certs.alice[0])
+        assert len(server.seen) == 1
+
+
+@pytest.mark.parametrize("stack", STACKS)
+async def test_server_from_a_default_configuration(stack, certs):
+    """A configuration left at is_client=True serves on every entry point,
+    without client auth."""
+    cfg = QuicConfiguration(alpn_protocols=[ALPN])
+    cfg.load_cert_chain(CERT_FILE, KEY_FILE)
+    async with _server(stack, cfg) as server:
+        cert, der, _ = await server.connect(certs.alice, wt=_over_wt(stack))
+        assert cert is None and der is None
+
+
 # -- optional mode ----------------------------------------------------------
 
 @pytest.mark.parametrize("stack", STACKS)
@@ -693,6 +720,8 @@ async def test_config_errors_raise_before_the_network_thread(tmp_path):
     cfg = _server_cfg()
     cfg.verify_mode = ssl.CERT_REQUIRED
     await _serve_raises(ValueError, cfg)
+    for mode in (ssl.CERT_OPTIONAL, ssl.CERT_REQUIRED):
+        await _serve_raises(ValueError, _server_cfg(mode, is_client=True))
     cfg.cafile = str(tmp_path / "missing.pem")
     await _serve_raises(OSError, cfg)
     empty = tmp_path / "empty.pem"
