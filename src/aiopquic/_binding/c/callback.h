@@ -126,6 +126,97 @@ typedef struct {
     uint32_t live;          /* slots in use */
 } aiopquic_cnx_table_t;
 
+/* cnx -> slot of the table, linear probing, at most half full; cap a power
+ * of 2. Worker thread only. */
+typedef struct {
+    picoquic_cnx_t** keys;  /* NULL: empty */
+    uint32_t* vals;
+    uint32_t cap;
+    uint32_t count;
+} aiopquic_cnx_index_t;
+
+static inline uint32_t aiopquic_cnx_hash(const picoquic_cnx_t* cnx,
+                                         uint32_t mask) {
+    uint64_t k = (uint64_t)(uintptr_t)cnx;
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)k & mask;
+}
+
+/* cnx's slot, or UINT32_MAX. */
+static inline uint32_t aiopquic_cnx_index_find(const aiopquic_cnx_index_t* x,
+                                               const picoquic_cnx_t* cnx) {
+    if (x->cap == 0) return UINT32_MAX;
+    uint32_t mask = x->cap - 1;
+    for (uint32_t i = aiopquic_cnx_hash(cnx, mask);; i = (i + 1) & mask) {
+        if (x->keys[i] == cnx) return x->vals[i];
+        if (x->keys[i] == NULL) return UINT32_MAX;
+    }
+}
+
+static inline void aiopquic_cnx_index_place(aiopquic_cnx_index_t* x,
+                                            picoquic_cnx_t* cnx, uint32_t v) {
+    uint32_t mask = x->cap - 1, i = aiopquic_cnx_hash(cnx, mask);
+    while (x->keys[i] != NULL) i = (i + 1) & mask;
+    x->keys[i] = cnx;
+    x->vals[i] = v;
+}
+
+/* 0, or -1 out of memory with the index unchanged. */
+static int aiopquic_cnx_index_put(aiopquic_cnx_index_t* x,
+                                  picoquic_cnx_t* cnx, uint32_t v) {
+    if ((uint64_t)(x->count + 1) * 2 > x->cap) {
+        uint32_t cap = x->cap ? x->cap * 2 : 128;
+        picoquic_cnx_t** keys = (picoquic_cnx_t**)calloc(cap, sizeof(*keys));
+        uint32_t* vals = (uint32_t*)malloc(cap * sizeof(*vals));
+        if (keys == NULL || vals == NULL) {
+            free(keys);
+            free(vals);
+            return -1;
+        }
+        picoquic_cnx_t** old_keys = x->keys;
+        uint32_t* old_vals = x->vals;
+        uint32_t old_cap = x->cap;
+        x->keys = keys;
+        x->vals = vals;
+        x->cap = cap;
+        for (uint32_t i = 0; i < old_cap; i++) {
+            if (old_keys[i] != NULL) {
+                aiopquic_cnx_index_place(x, old_keys[i], old_vals[i]);
+            }
+        }
+        free(old_keys);
+        free(old_vals);
+    }
+    aiopquic_cnx_index_place(x, cnx, v);
+    x->count++;
+    return 0;
+}
+
+/* Backward-shift deletion: later entries of the probe run move up, so
+ * lookups need no tombstones. */
+static void aiopquic_cnx_index_del(aiopquic_cnx_index_t* x,
+                                   const picoquic_cnx_t* cnx) {
+    if (x->cap == 0) return;
+    uint32_t mask = x->cap - 1, i = aiopquic_cnx_hash(cnx, mask);
+    while (x->keys[i] != cnx) {
+        if (x->keys[i] == NULL) return;
+        i = (i + 1) & mask;
+    }
+    for (uint32_t j = (i + 1) & mask; x->keys[j] != NULL; j = (j + 1) & mask) {
+        /* Move j's entry into the hole unless its home lies in (i, j]. */
+        uint32_t home = aiopquic_cnx_hash(x->keys[j], mask);
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            x->keys[i] = x->keys[j];
+            x->vals[i] = x->vals[j];
+            i = j;
+        }
+    }
+    x->keys[i] = NULL;
+    x->count--;
+}
+
 /* RFC 9000 §2.1: a unidirectional stream carries data only from its
  * initiator. RESET_STREAM on a receive-only stream (§19.4) or
  * STOP_SENDING on a send-only one (§19.5) is a connection error at the
@@ -507,17 +598,19 @@ typedef struct {
     pthread_cond_t  start_cond;
     int             start_done;
     int             start_errno;
+    aiopquic_cnx_index_t cnx_index;         /* live_cnxs by cnx (worker only) */
 } aiopquic_ctx_t;
 
 static _Atomic(uintptr_t) aiopquic_cnx_serial = 1;
 
 /* cnx's handle, given on first use; NULL for a NULL cnx or out of memory.
- * Kept as the cnx's app context, NULL at creation: a connection at a reused
- * address starts without one. */
+ * Found through the index, which the deleted callback clears: a connection
+ * at a reused address gets a new handle. */
 static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     aiopquic_cnx_table_t* t = &ctx->live_cnxs;
     if (cnx == NULL) return NULL;
-    if (cnx->app_cnx_ctx != NULL) return cnx->app_cnx_ctx;
+    uint32_t found = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
+    if (found != UINT32_MAX) return t->slots[found].handle;
     uint32_t i;
     if (t->free_head != 0) {
         i = t->free_head - 1;
@@ -544,8 +637,13 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     t->slots[i].handle = handle;
     t->slots[i].peer_cert = NULL;
     t->slots[i].peer_cert_len = 0;
+    if (aiopquic_cnx_index_put(&ctx->cnx_index, cnx, i) != 0) {
+        t->slots[i].cnx = NULL;
+        t->slots[i].handle = (void*)(uintptr_t)t->free_head;
+        t->free_head = i + 1;
+        return NULL;
+    }
     t->live++;
-    picoquic_set_app_cnx_ctx(cnx, handle);
     return handle;
 }
 
@@ -831,6 +929,8 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
             free(ctx->live_cnxs.slots[i].peer_cert);
         }
         free(ctx->live_cnxs.slots);
+        free(ctx->cnx_index.keys);
+        free(ctx->cnx_index.vals);
         aiopquic_chain_drop_cnx(ctx, NULL);
         if (ctx->alpn_list) {
             for (size_t i = 0; i < ctx->alpn_list_count; i++)
@@ -987,10 +1087,11 @@ static inline const uint8_t* aiopquic_cnx_snapshot_first(
         aiopquic_cnx_snapshot_t* snap, uint32_t* len) {
     aiopquic_cnx_snapshot_fill(cnx, snap);
     *len = (uint32_t)sizeof(*snap);
-    void* handle = cnx->app_cnx_ctx;
-    aiopquic_cnx_slot_t* e = (ctx != NULL && handle != NULL)
-        ? aiopquic_cnx_slot_of(&ctx->live_cnxs, handle) : NULL;
-    if (e == NULL || e->cnx != cnx || e->peer_cert == NULL) {
+    uint32_t found = ctx != NULL
+        ? aiopquic_cnx_index_find(&ctx->cnx_index, cnx) : UINT32_MAX;
+    aiopquic_cnx_slot_t* e = found != UINT32_MAX
+        ? &ctx->live_cnxs.slots[found] : NULL;
+    if (e == NULL || e->peer_cert == NULL) {
         return (const uint8_t*)snap;
     }
     snap->peer_cert_len = e->peer_cert_len;
@@ -2008,11 +2109,14 @@ static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
 
 /* picoquic's deletion callback, on the worker. The cnx's last callbacks come
  * before it and still resolve. */
-static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* handle, void* v_ctx) {
+static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* v_ctx) {
     aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)v_ctx;
     aiopquic_chain_drop_cnx(ctx, cnx);
-    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
-    if (e == NULL || e->cnx != cnx) return;
+    uint32_t found = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
+    if (found == UINT32_MAX) return;
+    aiopquic_cnx_slot_t* e = &ctx->live_cnxs.slots[found];
+    void* handle = e->handle;
+    aiopquic_cnx_index_del(&ctx->cnx_index, cnx);
     aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_CNX_DELETED;
