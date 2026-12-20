@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- picoquic patches: the connection-deleted callback is upstream's (#2474), carried until the next picoquic sync; the per-connection application context patch is gone.
 - Mutual TLS: a server with `verify_mode` `CERT_REQUIRED` or `CERT_OPTIONAL` and `cafile` asks clients for a certificate and checks it; a client presents `load_cert_chain()`, over WebTransport too; `peer_certificate()` on `QuicConnection` and `WebTransportSession` returns the verified one. `load_cert_chain(password=)` raises `NotImplementedError` instead of ignoring the password.
 - `path_quality()` reports `time_us`, the worker's time when its values were taken. A read returns the values of the last refresh, whoever asked for it, so a rate is a counter delta over the `time_us` delta.
 - Wheels include `THIRD_PARTY_NOTICES.md`: the credits and licenses of picoquic, picotls, OpenSSL and the other code inside them.
