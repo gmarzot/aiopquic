@@ -166,8 +166,32 @@ jobs:
         name: wheels-${{ matrix.os }}
         path: ./wheelhouse/*.whl
 
+  test-wheels:
+    needs: [tag, build-wheels]
+    name: test wheel (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - os: ubuntu-latest
+          python-version: "3.14"
+        - os: ubuntu-24.04-arm
+          python-version: "3.12"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: v${{ needs.tag.outputs.version }}
+        submodules: recursive
+        fetch-depth: 0
+    - uses: ./.github/actions/test-wheel
+      timeout-minutes: 15
+      with:
+        artifact: wheels-${{ matrix.os }}
+        python-version: ${{ matrix.python-version }}
+
   publish-test:
-    needs: [tag, build-sdist, build-wheels]
+    needs: [tag, build-sdist, build-wheels, test-wheels]
     runs-on: ubuntu-latest
     steps:
     - name: Download all artifacts

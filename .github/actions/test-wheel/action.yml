@@ -1,0 +1,36 @@
+name: 'Test the built wheel'
+description: >
+  Installs a wheel from a workflow artifact and runs the core tier against
+  it. Wheels are built with flags the source builds in CI don't use.
+  Callers must check out with `submodules: recursive` first: the tests take
+  their certificates from picoquic.
+
+inputs:
+  artifact:
+    description: 'Artifact that holds the wheels'
+    required: true
+  python-version:
+    description: 'Python version whose wheel to test'
+    required: true
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: wheelhouse
+    - name: Install the wheel
+      shell: bash
+      run: |
+        tag="cp$(echo '${{ inputs.python-version }}' | tr -d .)"
+        wheel=$(ls wheelhouse/*-"$tag"-"$tag"-*.whl)
+        python -m pip install --upgrade pip
+        python -m pip install "$wheel[dev]"
+        python -c "import aiopquic; print(aiopquic.__file__); assert 'site-packages' in aiopquic.__file__"
+    - name: Run core tier on the wheel
+      shell: bash
+      run: python -m pytest tests/ -v -m "not interop and not native"
