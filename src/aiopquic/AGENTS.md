@@ -205,8 +205,10 @@ Its streams can then join a `DestSet` for the writes after the first.
   is open from it. Jobs: `core` (ubuntu x86_64 and aarch64, macos × 3.12–3.14), `native`,
   `peer interop` (both Linux arches), `sanitizers`, `benchmark` (continue-on-error).
 - `release.yml` (`workflow_dispatch`, `version` = `N.N.N[{a,b,rc}N]`) tags the dispatched ref's
-  HEAD, tests the tag, builds the sdist and wheels, publishes to TestPyPI then PyPI, and creates
-  the GitHub release.
+  HEAD, tests the tag, builds the sdist and wheels, runs the core tier on the Linux wheels,
+  publishes to TestPyPI then PyPI, and creates the GitHub release.
+- `wheels-dry-run.yml` builds and tests the same wheels without publishing: on push to `main`, and
+  by `workflow_dispatch` on any branch.
 - Flow: work lands on the minor branch `gmarzot-X.Y.Z`; release candidates are tagged on it
   (`release.yml` dispatched on that branch). A final release squash-merges the branch's tracking
   PR to `main`, one commit per release, and `release.yml` tags it there. `main` is then merged
