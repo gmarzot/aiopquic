@@ -2,9 +2,9 @@ name: Wheels dry-run
 
 # Builds the wheel matrix WITHOUT publishing anywhere. Used to validate
 # the cibuildwheel config + per-platform build steps before triggering
-# the real Release workflow, and runs the core tier on the built Linux
-# wheels. Wheels are uploaded as workflow artifacts only; nothing reaches
-# TestPyPI or PyPI.
+# the real Release workflow, and runs the core tier on the Linux wheels.
+# Wheels are uploaded as workflow artifacts only; nothing reaches TestPyPI
+# or PyPI.
 #
 # Triggers on push to main, or on manual workflow_dispatch from any branch.
 
@@ -50,7 +50,9 @@ jobs:
       matrix:
         include:
         - os: ubuntu-latest                   # manylinux_2_34 x86_64
+          test_python: "3.14"
         - os: ubuntu-24.04-arm                # manylinux_2_34 aarch64
+          test_python: "3.12"
         - os: macos-15
           macosx_deployment_target: "15.0"
         # macos-13 (Intel x86_64) retired by GitHub Oct 2025.
@@ -70,26 +72,9 @@ jobs:
       with:
         name: dryrun-wheels-${{ matrix.os }}
         path: ./wheelhouse/*.whl
-
-  test-wheels:
-    needs: build-wheels
-    name: test wheel (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - os: ubuntu-latest
-          python-version: "3.14"
-        - os: ubuntu-24.04-arm
-          python-version: "3.12"
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        submodules: recursive
-        fetch-depth: 0
-    - uses: ./.github/actions/test-wheel
+    - name: Test the wheel
+      if: matrix.test_python
       timeout-minutes: 15
+      uses: ./.github/actions/test-wheel
       with:
-        artifact: dryrun-wheels-${{ matrix.os }}
-        python-version: ${{ matrix.python-version }}
+        python-version: ${{ matrix.test_python }}
