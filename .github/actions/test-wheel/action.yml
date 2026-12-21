@@ -3,7 +3,7 @@ description: >
   Installs a wheel from wheelhouse/ and runs the core tier against it.
   Wheels are built with flags the source builds in CI don't use. Callers
   must check out with `submodules: recursive` first: the tests take their
-  certificates from picoquic.
+  certificates from picoquic, with our patches applied.
 
 inputs:
   python-version:
@@ -24,6 +24,9 @@ runs:
         python -m pip install --upgrade pip
         python -m pip install "$wheel[dev]"
         python -c "import aiopquic; print(aiopquic.__file__); assert 'site-packages' in aiopquic.__file__"
+    - name: Apply the picoquic patches
+      shell: bash
+      run: bash build.sh --patches
     - name: Run core tier on the wheel
       shell: bash
       run: python -m pytest tests/ -v -m "not interop and not native"
