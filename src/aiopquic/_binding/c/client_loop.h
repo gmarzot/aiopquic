@@ -197,12 +197,15 @@ static int aiopquic_cl_receive(picoquic_quic_t* quic, picoquic_socket_ctx_t* s,
         struct sockaddr_storage addr_to;
         int if_index = 0;
         unsigned char ecn = 0;
-        addr_to.ss_family = AF_UNSPEC;
+        /* memcpy: the parser writes addr_to as sockaddr_in or sockaddr_in6. */
+        sa_family_t af = AF_UNSPEC;
+        memcpy(&addr_to.ss_family, &af, sizeof(af));
         picoquic_socks_cmsg_parse(&r->msgs[i].msg_hdr, &addr_to, &if_index, &ecn, NULL);
-        if (addr_to.ss_family == AF_INET6) {
-            ((struct sockaddr_in6*)&addr_to)->sin6_port = s->n_port;
-        } else if (addr_to.ss_family == AF_INET) {
-            ((struct sockaddr_in*)&addr_to)->sin_port = s->n_port;
+        memcpy(&af, &addr_to.ss_family, sizeof(af));
+        if (af == AF_INET6) {
+            memcpy(&((struct sockaddr_in6*)&addr_to)->sin6_port, &s->n_port, sizeof(s->n_port));
+        } else if (af == AF_INET) {
+            memcpy(&((struct sockaddr_in*)&addr_to)->sin_port, &s->n_port, sizeof(s->n_port));
         }
         /* As in the packet loop, a packet picoquic rejects does not end the loop. */
         (void)picoquic_incoming_packet_ex(quic, r->buf[i], r->msgs[i].msg_len,
