@@ -182,6 +182,23 @@ static int aiopquic_cl_wait(aiopquic_cl_t* cl, struct epoll_event* events, int64
     return epoll_wait(cl->epfd, events, AIOPQUIC_CL_EVENTS, 0);
 }
 
+/* The packet's destination: address from its control messages, port from the
+ * socket. memcpy, since the parser writes addr_to as sockaddr_in or
+ * sockaddr_in6; each compiles to one move. */
+static inline void aiopquic_cl_dest_addr(struct msghdr* msg, struct sockaddr_storage* addr_to,
+    int* if_index, unsigned char* ecn, uint16_t n_port)
+{
+    sa_family_t af = AF_UNSPEC;
+    memcpy(&addr_to->ss_family, &af, sizeof(af));
+    picoquic_socks_cmsg_parse(msg, addr_to, if_index, ecn, NULL);
+    memcpy(&af, &addr_to->ss_family, sizeof(af));
+    if (af == AF_INET6) {
+        memcpy((char*)addr_to + offsetof(struct sockaddr_in6, sin6_port), &n_port, sizeof(n_port));
+    } else if (af == AF_INET) {
+        memcpy((char*)addr_to + offsetof(struct sockaddr_in, sin_port), &n_port, sizeof(n_port));
+    }
+}
+
 /* Reads one batch from a socket; a level-triggered wait reports any remainder. */
 static int aiopquic_cl_receive(picoquic_quic_t* quic, picoquic_socket_ctx_t* s,
     aiopquic_cl_recv_t* r, picoquic_cnx_t** last_cnx, uint64_t current_time)
@@ -197,13 +214,7 @@ static int aiopquic_cl_receive(picoquic_quic_t* quic, picoquic_socket_ctx_t* s,
         struct sockaddr_storage addr_to;
         int if_index = 0;
         unsigned char ecn = 0;
-        addr_to.ss_family = AF_UNSPEC;
-        picoquic_socks_cmsg_parse(&r->msgs[i].msg_hdr, &addr_to, &if_index, &ecn, NULL);
-        if (addr_to.ss_family == AF_INET6) {
-            ((struct sockaddr_in6*)&addr_to)->sin6_port = s->n_port;
-        } else if (addr_to.ss_family == AF_INET) {
-            ((struct sockaddr_in*)&addr_to)->sin_port = s->n_port;
-        }
+        aiopquic_cl_dest_addr(&r->msgs[i].msg_hdr, &addr_to, &if_index, &ecn, s->n_port);
         /* As in the packet loop, a packet picoquic rejects does not end the loop. */
         (void)picoquic_incoming_packet_ex(quic, r->buf[i], r->msgs[i].msg_len,
             (struct sockaddr*)&r->names[i], (struct sockaddr*)&addr_to, if_index, ecn,
