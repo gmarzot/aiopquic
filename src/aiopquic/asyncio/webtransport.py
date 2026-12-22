@@ -542,9 +542,8 @@ class WebTransportSession:
     def _tx_backlog(self) -> int:
         """Bytes queued in this session's stream rings, not yet pulled,
         plus the initial bytes of creates not yet answered."""
-        return self._tx_reserved + sum(
-            self._transport.tx_data_ring_used(sc_ptr)
-            for sc_ptr in list(self._stream_tx_ctxs.values()))
+        return self._tx_reserved + self._transport.tx_data_backlog(
+            self._stream_tx_ctxs)
 
     def _pop_pending_create(self) -> asyncio.Future | None:
         """Take the oldest submitted create, releasing its reservation."""

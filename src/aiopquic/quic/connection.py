@@ -625,14 +625,7 @@ class QuicConnection:
         t = self._transport
         if t is None:
             return 0
-        total = sum(t.tx_data_ring_used(sc) for sc in self._tx_open.values())
-        for sid, sc in list(self._tx_fin.items()):
-            used = t.tx_data_ring_used(sc)
-            if used:
-                total += used
-            else:
-                del self._tx_fin[sid]
-        return total
+        return t.tx_data_backlog(self._tx_open, self._tx_fin)
 
     def tx_sent_bytes(self, stream_id: int) -> int:
         """Cumulative bytes of this stream picoquic has taken from its TX
