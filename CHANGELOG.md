@@ -3,6 +3,7 @@
 ## v0.8.0 (unreleased)
 
 - `send_stream_data()` raises `StreamRingFull`, a `BufferError` from `aiopquic.exceptions`, when the stream's own ring is full. `send_stream_data_drained()` then awaits that stream's drain event alone, or on any other `BufferError` the TX event ring's, without a task per wait, and a stream wake that frees less than the write needs re-arms without retrying the send.
+- `send_stream_data_drained()` parked on a full stream ring is woken once its write fits or the ring empties, not at every pull from the ring: a writer that keeps the ring full is woken once or twice per write instead of up to once a packet. Other wakes (`set_tx_data_drain_pending()`, a plain `send_stream_data()` that found the ring full) still fire on the next pull.
 - Fix: in the Linux wheels, `local_address()` of a client on a `QuicClientEngine` with several sockets reported port 0.
 - picoquic patches: the connection-deleted callback is upstream's (#2474), carried until the next picoquic sync; the per-connection application context patch is gone.
 - Mutual TLS: a server with `verify_mode` `CERT_REQUIRED` or `CERT_OPTIONAL` and `cafile` asks clients for a certificate and checks it; a client presents `load_cert_chain()`, over WebTransport too; `peer_certificate()` on `QuicConnection` and `WebTransportSession` returns the verified one. `load_cert_chain(password=)` raises `NotImplementedError` instead of ignoring the password.

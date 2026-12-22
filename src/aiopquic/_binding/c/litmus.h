@@ -21,7 +21,13 @@ enum {
     AIOPQUIC_LITMUS_TX_RING = 4,     /* TX event ring arm vs worker drain */
     AIOPQUIC_LITMUS_DGRAM = 5,       /* datagram push arm vs worker take */
     AIOPQUIC_LITMUS_RX_DRAINED = 6,  /* late notify_rx for a drained entry vs clear_rx */
+    AIOPQUIC_LITMUS_TX_NEED = 7,     /* full send + need arm vs worker pulls */
+    AIOPQUIC_LITMUS_TX_REFILL = 8,   /* need re-arm + recheck vs worker pulls */
 };
+
+/* Write size of the TX_NEED and TX_REFILL rounds; the worker frees it in
+ * two pulls of half. */
+#define AIOPQUIC_LITMUS_NEED 16u
 
 typedef struct {
     _Atomic(uint32_t) count;
@@ -121,8 +127,16 @@ static inline void aiopquic_litmus_setup(aiopquic_litmus_t* L) {
         atomic_store(&L->sc->rx_event_pending, 1);
         break;
     }
-    case AIOPQUIC_LITMUS_TX_DRAIN: {
+    case AIOPQUIC_LITMUS_TX_DRAIN:
+    case AIOPQUIC_LITMUS_TX_NEED:
+    case AIOPQUIC_LITMUS_TX_REFILL: {
         uint8_t fill[64] = {0};
+        uint8_t tmp[64];
+        uint32_t left = aiopquic_stream_buf_used(L->sc->tx);
+        while (left > 0) {
+            uint32_t k = left < sizeof(tmp) ? left : (uint32_t)sizeof(tmp);
+            left -= aiopquic_stream_buf_pop(L->sc->tx, tmp, k);
+        }
         while (aiopquic_stream_buf_free(L->sc->tx) > 0) {
             uint32_t f = aiopquic_stream_buf_free(L->sc->tx);
             (void)aiopquic_stream_buf_push(L->sc->tx, fill,
@@ -185,6 +199,22 @@ static inline void aiopquic_litmus_produce(aiopquic_litmus_t* L) {
             L->sc, b, sizeof(b), L->sc->tx->capacity, 0) == 0;
         break;
     }
+    case AIOPQUIC_LITMUS_TX_NEED: {
+        /* send_stream_data_drained's first park: the full send arms, the
+         * need replaces that arm, then it waits without a recheck. */
+        uint8_t b[AIOPQUIC_LITMUS_NEED] = {0};
+        if (aiopquic_stream_ctx_send_data(
+                L->sc, b, sizeof(b), L->sc->tx->capacity, 0) == 0) {
+            aiopquic_stream_ctx_tx_drain_need(L->sc, sizeof(b));
+            L->waits = 1;
+        }
+        break;
+    }
+    case AIOPQUIC_LITMUS_TX_REFILL:
+        /* Its re-arm after a wake that freed too little. */
+        aiopquic_stream_ctx_tx_drain_need(L->sc, AIOPQUIC_LITMUS_NEED);
+        L->waits = aiopquic_stream_buf_free(L->sc->tx) < AIOPQUIC_LITMUS_NEED;
+        break;
     case AIOPQUIC_LITMUS_TX_RING:
         /* The TransportContext.send_stream_data pre-check. */
         if (spsc_ring_count(ctx->tx_event_ring) >= ctx->tx_event_ring->capacity) {
@@ -233,7 +263,25 @@ static inline int aiopquic_litmus_consume(aiopquic_litmus_t* L) {
             uint32_t k = used < sizeof(tmp) ? used : (uint32_t)sizeof(tmp);
             used -= aiopquic_stream_buf_pop(L->sc->tx, tmp, k);
         }
-        return 0x20 | aiopquic_stream_ctx_tx_drain_take(L->sc);
+        uint32_t armed = aiopquic_stream_ctx_tx_drain_take(L->sc);
+        return 0x20 | (armed != 0
+                       && aiopquic_stream_ctx_tx_drain_due(L->sc, L->sc->tx, armed));
+    }
+    case AIOPQUIC_LITMUS_TX_NEED:
+    case AIOPQUIC_LITMUS_TX_REFILL: {
+        /* Two pulls, each followed by the worker's take: only the second
+         * frees the whole need. */
+        uint8_t tmp[AIOPQUIC_LITMUS_NEED / 2];
+        int fired = 0;
+        for (int i = 0; i < 2; i++) {
+            aiopquic_stream_buf_pop(L->sc->tx, tmp, sizeof(tmp));
+            uint32_t armed = aiopquic_stream_ctx_tx_drain_take(L->sc);
+            if (armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(L->sc, L->sc->tx, armed)) {
+                fired = 1;
+            }
+        }
+        return 0x20 | fired;
     }
     case AIOPQUIC_LITMUS_TX_RING:
         while (spsc_ring_peek(ctx->tx_event_ring) != NULL) {
@@ -271,6 +319,8 @@ static inline int aiopquic_litmus_check(aiopquic_litmus_t* L, int c) {
     case AIOPQUIC_LITMUS_RX_EVENT:
         return !L->woke && !(c & 1);
     case AIOPQUIC_LITMUS_TX_DRAIN:
+    case AIOPQUIC_LITMUS_TX_NEED:
+    case AIOPQUIC_LITMUS_TX_REFILL:
     case AIOPQUIC_LITMUS_DGRAM:
         return L->waits && !(c & 1);
     case AIOPQUIC_LITMUS_RX_DRAINED: {

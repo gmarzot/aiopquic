@@ -222,6 +222,9 @@ class _IdleTransport:
     def __init__(self):
         self.tx_event_ring_drain_event = asyncio.Event()
 
+    def set_tx_data_drain_need(self, sc, need):
+        pass
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("evt", [_EVT_STREAM_DESTROY, _EVT_STOP_SENDING],

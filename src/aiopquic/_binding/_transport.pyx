@@ -617,6 +617,7 @@ cdef extern from "c/stream_ctx.h":
         uint64_t bytes_pending_release
         uint32_t tx_drain_pending
         uint8_t  pending_destroy
+        uint8_t  tx_reset_pending
         # Observability counters (single-writer; relaxed semantics).
         uint64_t cnt_drain_arms
         uint64_t cnt_drain_fires
@@ -660,6 +661,12 @@ cdef extern from "c/stream_ctx.h":
         aiopquic_stream_ctx_t* sc)
     void aiopquic_clear_tx_data_drain_pending(
         aiopquic_stream_ctx_t* sc)
+    void aiopquic_stream_ctx_tx_drain_need(
+        aiopquic_stream_ctx_t* sc, uint32_t need)
+    uint32_t aiopquic_stream_ctx_tx_drain_take(aiopquic_stream_ctx_t* sc)
+    int aiopquic_stream_ctx_tx_drain_due(
+        aiopquic_stream_ctx_t* sc, aiopquic_stream_buf_t* sb,
+        uint32_t armed)
     void aiopquic_chunks_alive_inc()
     void aiopquic_chunks_alive_dec()
     uint64_t aiopquic_cnt_sc_created_load()
@@ -2499,6 +2506,20 @@ cdef class TransportContext:
             return
         cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
         aiopquic_set_tx_data_drain_pending(sc)
+
+    def set_tx_data_drain_need(self, uintptr_t sc_ptr, uint32_t need):
+        """Arm the per-stream sc->tx drain signal for a writer that needs
+        `need` bytes free: the worker fires SPSC_EVT_STREAM_TX_DRAINED
+        once sc->tx has that much room (capped at its capacity, so an
+        empty ring always fires), or when the stream ends or a pending
+        reset holds its tail. A next-drain arm from
+        set_tx_data_drain_pending stays; of two needs the smaller holds.
+        Recheck the ring after the arm, as with set_tx_data_drain_pending.
+        """
+        if sc_ptr == 0:
+            return
+        cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
+        aiopquic_stream_ctx_tx_drain_need(sc, need)
 
     def clear_tx_data_drain_pending(self, uintptr_t sc_ptr):
         """Clear the per-stream sc->tx drain signal. Called by the
@@ -6027,6 +6048,7 @@ cdef extern from "c/litmus.h":
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
     'tx_drain': 3, 'tx_ring': 4, 'dgram': 5, 'rx_drained': 6,
+    'tx_need': 7, 'tx_refill': 8,
 }
 
 
@@ -6040,6 +6062,21 @@ def _litmus(str kind, uint64_t n):
     if lost < 0:
         raise MemoryError("litmus setup failed")
     return lost
+
+
+def _tx_drain_take(uintptr_t sc_ptr, int reset_pending=-1):
+    """The worker's drain check after a pull from sc's TX ring: the arm it
+    fires, 0 for none; a need not met yet stays armed. reset_pending 0 or
+    1 first sets sc's held-reset flag, a worker field (test only)."""
+    cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*>sc_ptr
+    if sc is NULL or sc.tx is NULL:
+        return 0
+    if reset_pending >= 0:
+        sc.tx_reset_pending = <uint8_t>reset_pending
+    cdef uint32_t armed = aiopquic_stream_ctx_tx_drain_take(sc)
+    if armed != 0 and aiopquic_stream_ctx_tx_drain_due(sc, sc.tx, armed):
+        return armed
+    return 0
 
 
 def _tx_wake_gate(uint32_t idle, uint64_t n):

@@ -2305,12 +2305,10 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
             /* No sender-side STREAM_DESTROY here: picoquic may still
              * callback with stream_ctx=sc after our FIN (retransmit
              * / ACK), so early destroy is a UAF. Deferred to 0.3.6. */
-            /* Edge-trigger TX backpressure: if a Python writer was
-             * blocked (set tx_drain_pending=1 after seeing sc->tx
-             * full OR via the soft byte-budget arm in path B),
-             * CAS-clear and emit one SPSC event so it can wake and
-             * retry. Single-shot per cycle — only the CAS winner
-             * pushes the event.
+            /* Edge-trigger TX backpressure: take the drain arm a full
+             * send, a byte budget or a parked writer's need set, and
+             * emit one SPSC event when it is due; a need the ring
+             * cannot meet yet is put back. Only the taker pushes.
              *
              * Hoisted OUTSIDE the to_send > 0 guard: prepare_to_send
              * may legitimately arrive with to_send == 0 (sc->tx drained
@@ -2321,7 +2319,9 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
              * after the LAST drain emptied sc->tx — pending stayed
              * at 1 forever, sc_event never fired. Mirrors the WT
              * fix at h3wt_callback.h. */
-            if (aiopquic_stream_ctx_tx_drain_take(sc)) {
+            uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
+            if (drain_armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = stream_id;
@@ -2332,9 +2332,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 } else {
                     /* Out of memory: re-arm so the next pull fires again. */
                     sc->cnt_drain_dropped++;
-                    atomic_store_explicit(
-                        &sc->tx_drain_pending, 1,
-                        memory_order_release);
+                    aiopquic_stream_ctx_tx_drain_rearm(sc, drain_armed);
                 }
             }
             if (sc->chain != NULL) {
