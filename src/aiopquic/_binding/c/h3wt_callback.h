@@ -1430,6 +1430,20 @@ static void aiopquic_wt_stream_reattach(picoquic_cnx_t* cnx,
     (void)picoquic_set_app_stream_ctx(cnx, st->stream_id, st);
 }
 
+/* §6: end a session's stream with WT_SESSION_GONE: reset its send side,
+ * keeping the header of one we opened, and stop reading its receive side;
+ * a uni stream has only one side. */
+static void aiopquic_wt_end_stream(picoquic_cnx_t* cnx,
+                                   h3zero_stream_ctx_t* st) {
+    if (aiopquic_stream_can_send(cnx, st->stream_id)) {
+        (void)aiopquic_wt_reset_stream(cnx, st, AIOPQUIC_WT_SESSION_GONE);
+    }
+    if (aiopquic_stream_can_receive(cnx, st->stream_id)) {
+        picoquic_stop_sending(cnx, st->stream_id, AIOPQUIC_WT_SESSION_GONE);
+    }
+    aiopquic_wt_stream_reattach(cnx, st);
+}
+
 static aiopquic_stream_ctx_t* aiopquic_wt_sc_of_stream(picoquic_cnx_t* cnx,
                                                        uint64_t sid) {
     h3zero_callback_ctx_t* h3_ctx =
@@ -1908,20 +1922,7 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                             if (lk->sc && lk->sc->chain != NULL) {
                                 (void)aiopquic_chain_leave(ctx, lk->sc);
                             }
-                            /* §6: reset the send side and abort reading on
-                             * the receive side of every stream in the
-                             * session, with WT_SESSION_GONE; a uni stream
-                             * has only one side. picowt_deregister would
-                             * reset with code 0 and never stop reading. */
-                            if (aiopquic_stream_can_send(s->cnx, st->stream_id)) {
-                                (void)aiopquic_wt_reset_stream(
-                                    s->cnx, st, AIOPQUIC_WT_SESSION_GONE);
-                            }
-                            if (aiopquic_stream_can_receive(s->cnx, st->stream_id)) {
-                                picoquic_stop_sending(s->cnx, st->stream_id,
-                                                      AIOPQUIC_WT_SESSION_GONE);
-                            }
-                            aiopquic_wt_stream_reattach(s->cnx, st);
+                            aiopquic_wt_end_stream(s->cnx, st);
                             st->path_callback = NULL;
                             st->path_callback_ctx = NULL;
                             aiopquic_stream_ctx_tx_abandon(lk->sc);
@@ -1990,6 +1991,14 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                                 aiopquic_wt_push_link_release(
                                     s, st->stream_id, lk);
                             }
+                        } else if (st->path_callback_ctx == s
+                                   && s->control_stream == NULL) {
+                            /* A peer stream bound through the prefix with
+                             * no data yet has no link. picowt_deregister
+                             * ends it, but needs CONNECT, which is gone. */
+                            aiopquic_wt_end_stream(s->cnx, st);
+                            st->path_callback = NULL;
+                            st->path_callback_ctx = NULL;
                         }
                     }
                     node = next;
