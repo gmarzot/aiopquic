@@ -88,7 +88,7 @@ sequenceDiagram
     Note over WK,App: backpressure return path
     alt stream queue was full (BufferError raised to caller)
         WK-->>API: STREAM_TX_DRAINED (CAS-armed, once per fill-drain cycle,<br/>spills to the overflow if rx_event_ring is full)
-        API->>API: asyncio.wait FIRST_COMPLETED on per-stream + ring events,<br/>then retry the same buffer
+        API->>API: await the one event the send armed (per-stream on StreamRingFull,<br/>else ring); a stream wake short of the write re-arms;<br/>then retry the same buffer
     end
     alt tx_event_ring drains to the 50% low-water after being full
         WK-->>API: TX_EVENT_RING_DRAINED

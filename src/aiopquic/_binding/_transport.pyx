@@ -19,6 +19,8 @@ import os
 import socket as _socket
 import sys
 
+from aiopquic.exceptions import StreamRingFull
+
 cimport cython
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
@@ -5649,7 +5651,7 @@ cdef class WebTransportSessionState:
             <uint8_t>(1 if end_stream else 0))
         if rc == 0:
             # sc->tx full; tx_drain_pending armed inside helper.
-            raise BufferError(
+            raise StreamRingFull(
                 f"WT TX ring full (stream={stream_id}, "
                 f"need={data_len})"
             )

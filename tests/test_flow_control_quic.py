@@ -36,6 +36,7 @@ from aiopquic._binding._transport import TransportContext
 from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
+from aiopquic.exceptions import StreamRingFull
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import (
     QuicConnection, _EVT_STOP_SENDING, _EVT_STREAM_DESTROY)
@@ -238,7 +239,7 @@ async def test_gone_stream_releases_a_parked_drained_writer(evt, route):
 
     def ring_full(stream_id, data, end_stream=False, **_kw):
         sends.append(stream_id)
-        raise BufferError("per-stream send ring full")
+        raise StreamRingFull("per-stream send ring full")
 
     quic.send_stream_data = ring_full
     stream_id = 3
