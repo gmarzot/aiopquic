@@ -310,6 +310,7 @@ class QuicConnection:
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
             mtu_max=getattr(cfg, 'mtu_max', None) or 0,
+            path_refresh_interval=getattr(cfg, 'path_refresh_interval', None) or 0.0,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
 
@@ -673,7 +674,7 @@ class QuicConnection:
             return
         self._transport.clear_tx_data_drain_pending(sc_ptr)
 
-    def path_quality(self) -> dict:
+    def path_quality(self, fresh: bool = False) -> dict:
         """Snapshot of picoquic path-quality metrics for this cnx.
 
         Returns a dict with cwnd (cwin), bytes_in_transit, smoothed
@@ -683,11 +684,13 @@ class QuicConnection:
         cwin for many RTT) or other CC pathologies without parsing
         qlog.
 
-        Returns empty dict if the cnx is not yet open or the
-        transport is gone."""
+        With `path_refresh_interval` set, values are at most an interval
+        old and `fresh=True` also asks for a new snapshot; see
+        TransportContext.path_quality(). Returns empty dict if the cnx is
+        not yet open or the transport is gone."""
         if self._cnx_ptr == 0 or self._transport is None:
             return {}
-        return self._transport.path_quality(self._cnx_ptr)
+        return self._transport.path_quality(self._cnx_ptr, fresh)
 
     def tx_event_ring_fill(self) -> float:
         """Current TX event-ring fill ratio in [0.0, 1.0],
@@ -1614,6 +1617,7 @@ class QuicEngine:
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
             mtu_max=getattr(cfg, 'mtu_max', None) or 0,
+            path_refresh_interval=getattr(cfg, 'path_refresh_interval', None) or 0.0,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
         kwargs.update(extra)

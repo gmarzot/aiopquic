@@ -577,7 +577,7 @@ class WebTransportSession:
             return
         self._transport.clear_tx_data_drain_pending(sc_ptr)
 
-    def path_quality(self) -> dict:
+    def path_quality(self, fresh: bool = False) -> dict:
         """Snapshot of picoquic path-quality metrics for the underlying
         cnx. Returns a dict with cwnd (cwin), bytes_in_transit,
         smoothed rtt, pacing_rate, lost packet counts, bytes
@@ -588,7 +588,7 @@ class WebTransportSession:
         cnx_ptr = self.cnx_ptr
         if not cnx_ptr:
             return {}
-        return self._transport.path_quality(cnx_ptr)
+        return self._transport.path_quality(cnx_ptr, fresh)
 
     def peer_address(self) -> tuple[str, int] | None:
         """The peer's (host, port) on the underlying connection, or None
@@ -1767,6 +1767,8 @@ async def connect_webtransport(
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
                 mtu_max=getattr(configuration, 'mtu_max', None) or 0,
+                path_refresh_interval=getattr(
+                    configuration, 'path_refresh_interval', None) or 0.0,
             )
         start_kwargs["keylog_filename"] = _keylog_file(configuration)
         transport.start(**start_kwargs)
@@ -1963,6 +1965,8 @@ async def serve_webtransport(
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
                 mtu_max=getattr(configuration, 'mtu_max', None) or 0,
+                path_refresh_interval=getattr(
+                    configuration, 'path_refresh_interval', None) or 0.0,
                 client_auth=_client_auth(configuration, True),
                 ca_file=configuration.cafile,
             )

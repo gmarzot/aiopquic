@@ -195,8 +195,7 @@ class QuicConfiguration:
     # ahead of data once the handshake completes; "delayed" only once there
     # is a lot to send; "blocked" never. A lost probe counts as a lost
     # packet for congestion control. path_quality() reports the size in
-    # use (send_mtu) and counts its changes (send_mtu_changes); each change
-    # is also a PathMtuChanged event.
+    # use (send_mtu) and counts its changes (send_mtu_changes).
     pmtud: str = "basic"
     # Largest packet path MTU discovery tries, IP-level bytes: UDP payload
     # plus 28 (IPv4) or 48 (IPv6). 1280-1536; None keeps picoquic's limit,
@@ -207,6 +206,14 @@ class QuicConfiguration:
     # probes that size first loses the probe on a path of exactly mtu_max:
     # set it on both ends.
     mtu_max: int | None = None
+    # Seconds. When set, the network thread refreshes every connection's
+    # path_quality() snapshot once per interval, a few connections per loop
+    # pass: a read returns it with no round trip to the thread (fresh=True
+    # still asks for a new one), and each change of the packet size it sees
+    # is a PathMtuChanged event. None: off; each path_quality() asks the
+    # thread for a snapshot, and send_mtu changes are counted only at
+    # those, with no event. Applies to all connections of the transport.
+    path_refresh_interval: float | None = None
 
     def __post_init__(self) -> None:
         from aiopquic._binding._transport import (
@@ -224,6 +231,12 @@ class QuicConfiguration:
                 or not MTU_MAX_MIN <= self.mtu_max <= MTU_MAX_MAX):
             raise ValueError(f"mtu_max must be an int in {MTU_MAX_MIN}..{MTU_MAX_MAX}, "
                              f"got {self.mtu_max!r}")
+        if self.path_refresh_interval is not None and (
+                isinstance(self.path_refresh_interval, bool)
+                or not isinstance(self.path_refresh_interval, (int, float))
+                or not 0 < self.path_refresh_interval <= 3600):
+            raise ValueError("path_refresh_interval must be seconds in (0, 3600], "
+                             f"got {self.path_refresh_interval!r}")
         if self.ip_family not in (None, socket.AF_INET, socket.AF_INET6):
             raise ValueError(f"unsupported ip_family {self.ip_family}")
         for version in self.supported_versions or ():

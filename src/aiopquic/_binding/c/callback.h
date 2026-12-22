@@ -604,6 +604,23 @@ typedef struct {
     int             start_done;
     int             start_errno;
     aiopquic_cnx_index_t cnx_index;         /* live_cnxs by cnx (worker only) */
+    /* Path sweep: each live connection's path snapshot refreshed once per
+     * path_refresh_us, a batch per loop pass. path_snaps: chunks of cells
+     * by slot, NULL while off; the directory is fixed before the network
+     * thread starts, chunks are added by the worker and freed with ctx.
+     * path_sweep_due: next pass's time, UINT64_MAX while off. The rest is
+     * worker only. */
+    struct aiopquic_path_snap** path_snaps;
+    uint64_t        path_refresh_us;
+    uint64_t        path_sweep_due;
+    uint64_t        path_walk_start;
+    uint64_t        path_walk_gap;
+    uint32_t        path_walk_step;
+    uint32_t        path_sweep_cursor;
+    uint64_t        cnt_path_walks;
+    uint64_t        cnt_path_sweep_steps;
+    uint64_t        cnt_path_sweep_cnxs;
+    uint64_t        path_sweep_max_batch;
 } aiopquic_ctx_t;
 
 static _Atomic(uintptr_t) aiopquic_cnx_serial = 1;
@@ -822,6 +839,132 @@ static inline int aiopquic_defer_reset(aiopquic_ctx_t* ctx,
     return 0;
 }
 
+/* A connection's path state as path_quality() reports it. */
+typedef struct {
+    void* handle;                       /* whose; NULL: none */
+    picoquic_path_quality_t q;
+    uint64_t time_us;                   /* picoquic time when taken */
+    uint64_t cc_state;
+    uint64_t cc_param;
+    uint64_t send_mtu_changed_us;
+    uint32_t send_mtu;
+    uint32_t send_mtu_max_tried;
+    uint32_t send_mtu_changes;
+    uint32_t mtu_probe_sent;
+} aiopquic_path_body_t;
+
+#define AIOPQUIC_PATH_BODY_WORDS (sizeof(aiopquic_path_body_t) / 8)
+_Static_assert(sizeof(aiopquic_path_body_t) % 8 == 0,
+               "path body is copied in 64-bit words");
+
+/* Connections a sweep pass refreshes at most. */
+#define AIOPQUIC_PATH_SWEEP_BATCH 8u
+/* Cells per chunk and chunks: slots past 2^20 get no swept snapshot. */
+#define AIOPQUIC_PATH_SNAP_CHUNK_BITS 8u
+#define AIOPQUIC_PATH_SNAP_CHUNKS 4096u
+
+/* One slot's swept snapshot: a sequence lock. The worker alone writes;
+ * seq is odd while it does. Words move as relaxed atomics, so a reader
+ * racing a write gets a mixed copy, never undefined behaviour, and
+ * rejects it because seq moved. */
+typedef struct aiopquic_path_snap {
+    _Atomic(uint32_t) seq;
+    uint32_t reserved;
+    uint64_t w[AIOPQUIC_PATH_BODY_WORDS];
+} aiopquic_path_snap_t;
+
+/* Worker only. */
+static inline void aiopquic_path_snap_write(aiopquic_path_snap_t* p,
+                                            const aiopquic_path_body_t* b) {
+    const uint64_t* src = (const uint64_t*)(const void*)b;
+    uint32_t seq = atomic_load_explicit(&p->seq, memory_order_relaxed);
+    atomic_store_explicit(&p->seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    for (size_t i = 0; i < AIOPQUIC_PATH_BODY_WORDS; i++) {
+        __atomic_store_n(&p->w[i], src[i], __ATOMIC_RELAXED);
+    }
+    atomic_store_explicit(&p->seq, seq + 2, memory_order_release);
+}
+
+/* Any thread. 1 with a consistent copy in *out; 0 if every try raced a
+ * write. */
+static inline int aiopquic_path_snap_read(aiopquic_path_snap_t* p,
+                                          aiopquic_path_body_t* out) {
+    uint64_t* dst = (uint64_t*)(void*)out;
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = atomic_load_explicit(&p->seq, memory_order_acquire);
+        if (s1 & 1) continue;
+        for (size_t i = 0; i < AIOPQUIC_PATH_BODY_WORDS; i++) {
+            dst[i] = __atomic_load_n(&p->w[i], __ATOMIC_RELAXED);
+        }
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&p->seq, memory_order_relaxed) == s1) return 1;
+    }
+    return 0;
+}
+
+/* Slot i's cell, or NULL: sweeps off, slot past the limit, or no chunk
+ * yet. Any thread. */
+static inline aiopquic_path_snap_t* aiopquic_path_snap_cell(
+        aiopquic_ctx_t* ctx, uint32_t i) {
+    aiopquic_path_snap_t** dir = ctx->path_snaps;
+    uint32_t c = i >> AIOPQUIC_PATH_SNAP_CHUNK_BITS;
+    if (dir == NULL || c >= AIOPQUIC_PATH_SNAP_CHUNKS) return NULL;
+    aiopquic_path_snap_t* chunk = __atomic_load_n(&dir[c], __ATOMIC_ACQUIRE);
+    return chunk != NULL
+        ? &chunk[i & ((1u << AIOPQUIC_PATH_SNAP_CHUNK_BITS) - 1)] : NULL;
+}
+
+/* Slot i's cell, its chunk allocated on first use; NULL as above or out
+ * of memory. Worker only. */
+static aiopquic_path_snap_t* aiopquic_path_snap_cell_make(aiopquic_ctx_t* ctx,
+                                                          uint32_t i) {
+    aiopquic_path_snap_t* p = aiopquic_path_snap_cell(ctx, i);
+    uint32_t c = i >> AIOPQUIC_PATH_SNAP_CHUNK_BITS;
+    if (p != NULL || ctx->path_snaps == NULL || c >= AIOPQUIC_PATH_SNAP_CHUNKS) {
+        return p;
+    }
+    aiopquic_path_snap_t* chunk = (aiopquic_path_snap_t*)calloc(
+        (size_t)1 << AIOPQUIC_PATH_SNAP_CHUNK_BITS, sizeof(*chunk));
+    if (chunk == NULL) return NULL;
+    __atomic_store_n(&ctx->path_snaps[c], chunk, __ATOMIC_RELEASE);
+    return &chunk[i & ((1u << AIOPQUIC_PATH_SNAP_CHUNK_BITS) - 1)];
+}
+
+/* handle's swept snapshot into *out: 1, or 0 when there is none. Any
+ * thread. */
+static inline int aiopquic_path_snap_get(aiopquic_ctx_t* ctx,
+                                         const void* handle,
+                                         aiopquic_path_body_t* out) {
+    uintptr_t i = (uintptr_t)handle & AIOPQUIC_CNX_SLOT_MASK;
+    if (handle == NULL) return 0;
+    aiopquic_path_snap_t* p = aiopquic_path_snap_cell(ctx, (uint32_t)i);
+    return p != NULL && aiopquic_path_snap_read(p, out) && out->handle == handle;
+}
+
+/* Turn sweeps on, every interval_us. Before the network thread starts.
+ * 0, or -1 out of memory. */
+static inline int aiopquic_path_refresh_enable(aiopquic_ctx_t* ctx,
+                                               uint64_t interval_us) {
+    if (ctx->path_snaps == NULL) {
+        ctx->path_snaps = (aiopquic_path_snap_t**)calloc(
+            AIOPQUIC_PATH_SNAP_CHUNKS, sizeof(*ctx->path_snaps));
+        if (ctx->path_snaps == NULL) return -1;
+    }
+    ctx->path_refresh_us = interval_us;
+    ctx->path_sweep_due = 0;
+    return 0;
+}
+
+static inline void aiopquic_path_snaps_free(aiopquic_ctx_t* ctx) {
+    if (ctx->path_snaps == NULL) return;
+    for (uint32_t c = 0; c < AIOPQUIC_PATH_SNAP_CHUNKS; c++) {
+        free(ctx->path_snaps[c]);
+    }
+    free(ctx->path_snaps);
+    ctx->path_snaps = NULL;
+}
+
 /* aiopquic_now_ns() is defined in stream_ctx.h (included above). */
 
 /* Create a TransportContext with independent TX and RX SPSC ring
@@ -899,6 +1042,7 @@ static inline aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
 #endif
     pthread_mutex_init(&ctx->start_lock, NULL);
     pthread_cond_init(&ctx->start_cond, NULL);
+    ctx->path_sweep_due = UINT64_MAX;
 
     return ctx;
 }
@@ -943,6 +1087,7 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
         free(ctx->live_cnxs.slots);
         free(ctx->cnx_index.keys);
         free(ctx->cnx_index.vals);
+        aiopquic_path_snaps_free(ctx);
         aiopquic_chain_drop_cnx(ctx, NULL);
         if (ctx->alpn_list) {
             for (size_t i = 0; i < ctx->alpn_list_count; i++)
@@ -1057,18 +1202,48 @@ typedef struct {
     uint64_t send_mtu_changed_us;
 } aiopquic_cnx_snapshot_t;
 
-static void aiopquic_send_mtu_note(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
-                                   aiopquic_cnx_slot_t* e);
+static void aiopquic_path_take(aiopquic_ctx_t* ctx, aiopquic_cnx_slot_t* e,
+                               aiopquic_path_body_t* b);
 
-/* Worker thread only. */
-static inline void aiopquic_cnx_snapshot_mtu(aiopquic_ctx_t* ctx,
-                                             picoquic_cnx_t* cnx,
-                                             aiopquic_cnx_slot_t* e,
-                                             aiopquic_cnx_snapshot_t* s) {
+/* Counts a send_mtu change in s, publishes its path state when sweeps are
+ * on. e: cnx's slot, or NULL. Worker thread only. */
+static inline void aiopquic_cnx_snapshot_path(aiopquic_ctx_t* ctx,
+                                              picoquic_cnx_t* cnx,
+                                              aiopquic_cnx_slot_t* e,
+                                              aiopquic_cnx_snapshot_t* s) {
     if (e == NULL || e->cnx != cnx) return;
-    aiopquic_send_mtu_note(ctx, cnx, e);
-    s->send_mtu_changes = e->send_mtu_changes;
-    s->send_mtu_changed_us = e->send_mtu_changed_us;
+    aiopquic_path_body_t b;
+    memset(&b, 0, sizeof(b));
+    b.q = s->path_quality;
+    b.time_us = s->time_us;
+    b.cc_state = s->cc_state;
+    b.cc_param = s->cc_param;
+    b.send_mtu = s->send_mtu;
+    b.send_mtu_max_tried = s->send_mtu_max_tried;
+    b.mtu_probe_sent = s->mtu_probe_sent;
+    aiopquic_path_take(ctx, e, &b);
+    s->send_mtu_changes = b.send_mtu_changes;
+    s->send_mtu_changed_us = b.send_mtu_changed_us;
+}
+
+/* The path fields of a snapshot, for a sweep pass at picoquic time now.
+ * Worker thread only. */
+static inline void aiopquic_path_body_fill(picoquic_cnx_t* cnx, uint64_t now,
+                                           aiopquic_path_body_t* b) {
+    memset(b, 0, sizeof(*b));
+    picoquic_get_default_path_quality(cnx, &b->q);
+    b->time_us = now;
+    if (cnx->nb_paths > 0 && cnx->path[0]->congestion_alg_state != NULL
+            && cnx->congestion_alg != NULL
+            && cnx->congestion_alg->alg_observe != NULL) {
+        cnx->congestion_alg->alg_observe(cnx->path[0], &b->cc_state,
+                                         &b->cc_param);
+    }
+    if (cnx->nb_paths > 0 && cnx->path[0] != NULL) {
+        b->send_mtu = (uint32_t)cnx->path[0]->send_mtu;
+        b->send_mtu_max_tried = (uint32_t)cnx->path[0]->send_mtu_max_tried;
+        b->mtu_probe_sent = cnx->path[0]->mtu_probe_sent;
+    }
 }
 
 /* Worker thread only. */
@@ -1130,7 +1305,7 @@ static inline const uint8_t* aiopquic_cnx_snapshot_first(
         ? aiopquic_cnx_index_find(&ctx->cnx_index, cnx) : UINT32_MAX;
     aiopquic_cnx_slot_t* e = found != UINT32_MAX
         ? &ctx->live_cnxs.slots[found] : NULL;
-    aiopquic_cnx_snapshot_mtu(ctx, cnx, e, snap);
+    aiopquic_cnx_snapshot_path(ctx, cnx, e, snap);
     if (e == NULL || e->peer_cert == NULL) {
         return (const uint8_t*)snap;
     }
@@ -1186,44 +1361,91 @@ static inline int aiopquic_rx_push(aiopquic_ctx_t* ctx,
     return 0;
 }
 
-/* Count a change of the default path's send_mtu since the last look and
- * queue SPSC_EVT_PATH_MTU_CHANGED. Worker thread only. */
-static __attribute__((noinline, cold)) void aiopquic_send_mtu_note(
-        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx, aiopquic_cnx_slot_t* e) {
-    picoquic_path_t* path = cnx->path[0];
-    uint32_t mtu = (uint32_t)path->send_mtu;
-    if (mtu == e->send_mtu_seen) return;
-    spsc_entry_t ev = {0};
-    ev.event_type = SPSC_EVT_PATH_MTU_CHANGED;
-    ev.cnx = e->handle;
-    ev.stream_id = path->unique_path_id;
-    e->send_mtu_changes++;
-    e->send_mtu_changed_us = picoquic_get_quic_time(cnx->quic);
-    ev.error_code = (uint64_t)e->send_mtu_changes << 32
-        | (uint64_t)(e->send_mtu_seen & 0xFFFF) << 16 | (mtu & 0xFFFF);
-    e->send_mtu_seen = mtu;
-    (void)aiopquic_rx_push(ctx, &ev, NULL, 0);
+/* Counts a change of b's send_mtu since the last look at e's connection
+ * and stamps b with the count; with sweeps on, queues one
+ * SPSC_EVT_PATH_MTU_CHANGED per change. Then publishes b as e's swept
+ * snapshot. Worker thread only. */
+static void aiopquic_path_take(aiopquic_ctx_t* ctx, aiopquic_cnx_slot_t* e,
+                               aiopquic_path_body_t* b) {
+    uint32_t mtu = b->send_mtu;
+    if (mtu != 0 && mtu != e->send_mtu_seen) {
+        e->send_mtu_changes++;
+        e->send_mtu_changed_us = b->time_us;
+        if (ctx->path_snaps != NULL) {
+            spsc_entry_t ev = {0};
+            ev.event_type = SPSC_EVT_PATH_MTU_CHANGED;
+            ev.cnx = e->handle;
+            ev.stream_id = e->cnx->path[0]->unique_path_id;
+            ev.error_code = (uint64_t)e->send_mtu_changes << 32
+                | (uint64_t)(e->send_mtu_seen & 0xFFFF) << 16 | (mtu & 0xFFFF);
+            (void)aiopquic_rx_push(ctx, &ev, NULL, 0);
+        }
+        e->send_mtu_seen = mtu;
+    }
+    b->send_mtu_changes = e->send_mtu_changes;
+    b->send_mtu_changed_us = e->send_mtu_changed_us;
+    if (ctx->path_snaps == NULL) return;
+    b->handle = e->handle;
+    aiopquic_path_snap_t* p =
+        aiopquic_path_snap_cell_make(ctx, (uint32_t)(e - ctx->live_cnxs.slots));
+    if (p != NULL) aiopquic_path_snap_write(p, b);
 }
 
-/* The slow half of aiopquic_send_mtu_watch. */
-static __attribute__((noinline, cold)) void aiopquic_send_mtu_seen(
-        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx, uint32_t* seen) {
-    *seen = (uint32_t)cnx->path[0]->send_mtu;
-    uint32_t i = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
-    if (i != UINT32_MAX) {
-        aiopquic_send_mtu_note(ctx, cnx, &ctx->live_cnxs.slots[i]);
+/* One pass of the path sweep: refreshes up to AIOPQUIC_PATH_SWEEP_BATCH
+ * slots from the cursor and sets the next pass's time, so that a walk of
+ * the table takes path_refresh_us. A walk covers the slots up to the
+ * table's size as it goes; a slot freed is skipped, one reused is the new
+ * connection's. Worker thread only. */
+static __attribute__((noinline)) void aiopquic_path_sweep_step(
+        aiopquic_ctx_t* ctx, uint64_t now) {
+    aiopquic_cnx_table_t* t = &ctx->live_cnxs;
+    uint32_t i = ctx->path_sweep_cursor;
+    if (i == 0) {
+        uint32_t steps = (t->n + AIOPQUIC_PATH_SWEEP_BATCH - 1)
+                         / AIOPQUIC_PATH_SWEEP_BATCH;
+        /* On schedule, walks start an interval apart, so a late pass does
+         * not push the later walks back. */
+        uint64_t start = ctx->path_walk_start + ctx->path_refresh_us;
+        ctx->path_walk_start = (ctx->cnt_path_walks != 0 && start <= now
+                                && now - start < ctx->path_refresh_us)
+            ? start : now;
+        ctx->path_walk_gap = ctx->path_refresh_us / (steps ? steps : 1);
+        ctx->path_walk_step = 0;
+        ctx->cnt_path_walks++;
     }
+    uint32_t end = t->n - i > AIOPQUIC_PATH_SWEEP_BATCH
+        ? i + AIOPQUIC_PATH_SWEEP_BATCH : t->n;
+    uint32_t taken = 0;
+    for (; i < end; i++) {
+        aiopquic_cnx_slot_t* e = &t->slots[i];
+        if (e->cnx == NULL) continue;
+        aiopquic_path_body_t b;
+        aiopquic_path_body_fill(e->cnx, now, &b);
+        aiopquic_path_take(ctx, e, &b);
+        taken++;
+    }
+    ctx->cnt_path_sweep_steps++;
+    ctx->cnt_path_sweep_cnxs += taken;
+    if (taken > ctx->path_sweep_max_batch) ctx->path_sweep_max_batch = taken;
+    uint64_t due;
+    if (i >= t->n) {
+        ctx->path_sweep_cursor = 0;
+        due = ctx->path_walk_start + ctx->path_refresh_us;
+    } else {
+        ctx->path_sweep_cursor = i;
+        due = ctx->path_walk_start + (uint64_t)++ctx->path_walk_step
+                                     * ctx->path_walk_gap;
+    }
+    ctx->path_sweep_due = due > now ? due : now + 1;
 }
 
-/* A send fill's check: *seen is the stream's or datagram ring's copy of
- * the default path's send_mtu; the connection is looked up only when it
- * differs. Worker thread only. */
-static inline void aiopquic_send_mtu_watch(aiopquic_ctx_t* ctx,
-                                           picoquic_cnx_t* cnx,
-                                           uint32_t* seen) {
-    if (__builtin_expect((uint32_t)cnx->path[0]->send_mtu != *seen, 0)) {
-        aiopquic_send_mtu_seen(ctx, cnx, seen);
-    }
+/* Marks slot i's swept snapshot as no one's. Worker thread only. */
+static inline void aiopquic_path_snap_clear(aiopquic_ctx_t* ctx, uint32_t i) {
+    aiopquic_path_snap_t* p = aiopquic_path_snap_cell(ctx, i);
+    if (p == NULL) return;
+    aiopquic_path_body_t b;
+    memset(&b, 0, sizeof(b));
+    aiopquic_path_snap_write(p, &b);
 }
 
 /* RX events whose stream_ctx is a raw-QUIC sc. Each one queued holds a
@@ -2196,6 +2418,7 @@ static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* v_ctx) {
     if (found == UINT32_MAX) return;
     aiopquic_cnx_slot_t* e = &ctx->live_cnxs.slots[found];
     void* handle = e->handle;
+    aiopquic_path_snap_clear(ctx, found);
     aiopquic_cnx_index_del(&ctx->cnx_index, cnx);
     aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
     spsc_entry_t entry = {0};
@@ -2351,7 +2574,6 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
                 return 0;
             }
-            aiopquic_send_mtu_watch(ctx, cnx, &sc->tx_send_mtu);
             uint32_t want = (uint32_t)length;
             /* FIN first: the producer sets it after publishing the
              * tail, so an acquire of a set FIN makes every byte
@@ -2484,9 +2706,6 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
             aiopquic_dgram_table_get(&ctx->dgram_table,
                                      aiopquic_cnx_handle(ctx, cnx));
         uint32_t rec = db ? aiopquic_dgram_buf_peek_len(db) : 0;
-        if (rec != 0) {
-            aiopquic_send_mtu_watch(ctx, cnx, &db->send_mtu);
-        }
         if (rec == 0) {
             (void)picoquic_provide_datagram_buffer_ex(
                 bytes, 0, picoquic_datagram_not_active);
@@ -3034,6 +3253,15 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
             if (next_wake < tc->current_time) {
                 ctx->cnt_loop_late_us += tc->current_time - next_wake;
             }
+            /* Path sweep: one compare while off (due is UINT64_MAX) or
+             * not due before this wait ends. */
+            if (tc->current_time + (uint64_t)tc->delta_t >= ctx->path_sweep_due) {
+                if (tc->current_time >= ctx->path_sweep_due) {
+                    aiopquic_path_sweep_step(ctx, tc->current_time);
+                }
+                uint64_t until = ctx->path_sweep_due - tc->current_time;
+                if (until < (uint64_t)tc->delta_t) tc->delta_t = (int64_t)until;
+            }
             if (tc->delta_t > 0) {
                 ctx->tx_worker_armed_at = (tc->delta_t >= AIOPQUIC_TX_WAKE_LOST_US)
                     ? tc->current_time : 0;
@@ -3288,7 +3516,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                          * stale-cnx guard above. */
                         aiopquic_cnx_snapshot_t snap;
                         aiopquic_cnx_snapshot_fill(cnx, &snap);
-                        aiopquic_cnx_snapshot_mtu(
+                        aiopquic_cnx_snapshot_path(
                             ctx, cnx,
                             aiopquic_cnx_slot_of(&ctx->live_cnxs, entry->cnx),
                             &snap);

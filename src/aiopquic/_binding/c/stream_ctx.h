@@ -154,8 +154,6 @@ typedef struct {
      * the count hits zero. All call sites can use destroy() with
      * "drop my reference" semantics. */
     _Atomic(uint32_t) refcount;
-    /* Default path's send_mtu at this stream's last fill (worker only). */
-    uint32_t tx_send_mtu;
 } aiopquic_stream_ctx_t;
 
 /* Global lifecycle counters (process-wide). Used by dump_counters() to

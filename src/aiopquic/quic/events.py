@@ -84,8 +84,9 @@ class PingAcknowledged(QuicEvent):
 class PathMtuChanged(QuicEvent):
     """The connection's packet size (UDP payload bytes) changed: an MTU
     probe was acked, or picoquic fell back to the start size after losses.
-    Noticed at the connection's next stream or datagram send, or at a
-    `path_quality()` read; `changes` is the connection's count so far."""
+    Sent only with `QuicConfiguration.path_refresh_interval` set: seen at
+    the next snapshot of the connection, within one interval; `changes` is
+    the connection's count so far."""
     send_mtu: int = 0
     previous_send_mtu: int = 0
     path_id: int = 0
