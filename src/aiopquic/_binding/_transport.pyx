@@ -19,6 +19,8 @@ import os
 import socket as _socket
 import sys
 
+from aiopquic.exceptions import StreamRingFull
+
 cimport cython
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
@@ -851,6 +853,13 @@ def tx_data_bytes_queued():
     producer run-ahead that per-stream caps can't see because
     short-stream churn resets the per-stream budget every rollover."""
     return aiopquic_tx_data_bytes_queued()
+
+
+cdef inline uint32_t _sc_tx_used(uintptr_t sc_ptr) noexcept:
+    cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
+    if sc is NULL or sc.tx is NULL:
+        return 0
+    return aiopquic_stream_buf_used(sc.tx)
 
 
 cdef class StreamChunk:
@@ -2478,6 +2487,29 @@ cdef class TransportContext:
         if sc.tx is NULL:
             return 0
         return aiopquic_stream_buf_used(sc.tx)
+
+    def tx_data_backlog(self, dict scs not None, dict fin_scs=None):
+        """Bytes queued in the sc->tx rings of the sc pointers held as
+        values of scs and fin_scs, summed in one call. Entries of fin_scs
+        whose ring is empty are removed."""
+        cdef uint64_t total = 0
+        cdef uint32_t used
+        cdef list empty = None
+        for v in scs.values():
+            total += _sc_tx_used(<uintptr_t>v)
+        if fin_scs:
+            for k, v in fin_scs.items():
+                used = _sc_tx_used(<uintptr_t>v)
+                if used:
+                    total += used
+                elif empty is None:
+                    empty = [k]
+                else:
+                    empty.append(k)
+            if empty is not None:
+                for k in empty:
+                    del fin_scs[k]
+        return total
 
     def tx_data_ring_sent(self, uintptr_t sc_ptr):
         """Cumulative bytes picoquic has taken from a stream's sc->tx ring
@@ -5681,7 +5713,7 @@ cdef class WebTransportSessionState:
             <uint8_t>(1 if end_stream else 0))
         if rc == 0:
             # sc->tx full; tx_drain_pending armed inside helper.
-            raise BufferError(
+            raise StreamRingFull(
                 f"WT TX ring full (stream={stream_id}, "
                 f"need={data_len})"
             )

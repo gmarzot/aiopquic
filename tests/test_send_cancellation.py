@@ -1,10 +1,11 @@
-"""Both drained-send implementations own and reap their child wait tasks."""
+"""Both drained-send implementations leave no waiter behind on any exit."""
 import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from aiopquic.asyncio.webtransport import WebTransportSession
+from aiopquic.exceptions import StreamRingFull
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import QuicConnection
 
@@ -39,22 +40,30 @@ def sender(kind):
 
 
 @pytest.mark.parametrize('kind', ['raw', 'wt'])
-@pytest.mark.parametrize('outcome', ['cancel', 'stream-drain', 'ring-drain', 'close'])
-async def test_send_reaps_both_waiters_on_every_exit(kind, outcome):
+@pytest.mark.parametrize('full', ['stream', 'ring'])
+@pytest.mark.parametrize('outcome', ['cancel', 'drain', 'close'])
+async def test_send_leaves_no_waiter_on_every_exit(kind, full, outcome,
+                                                   monkeypatch):
+    # The fake sc has no TX ring to read.
+    monkeypatch.setattr('aiopquic.quic.connection.stream_ctx_get_tx',
+                        lambda sc: 0)
     s = sender(kind)
     attempts = []
 
     def send(*args, **kwargs):
         attempts.append(args)
         if len(attempts) == 1:
-            raise BufferError('full')
+            raise StreamRingFull('full') if full == 'stream' else BufferError('full')
 
     s.send_stream_data = send
     stream_event = s._stream_tx_drain_events[2]
     ring_event = s._transport.tx_event_ring_drain_event
+    armed, other = ((stream_event, ring_event) if full == 'stream'
+                    else (ring_event, stream_event))
     task = asyncio.create_task(s.send_stream_data_drained(2, b'payload'))
-    waits = [await asyncio.wait_for(event.started.get(), 1)
-             for event in (stream_event, ring_event)]
+    wait = await asyncio.wait_for(armed.started.get(), 1)
+    assert wait is task, 'the writer awaits the event itself, in no child task'
+    assert other.started.empty()
     if outcome == 'cancel':
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -66,9 +75,8 @@ async def test_send_reaps_both_waiters_on_every_exit(kind, outcome):
                 s._closed = True
             else:
                 s._session_closed.set()
-        (stream_event if outcome == 'stream-drain' else ring_event).set()
+        armed.set()
         await asyncio.wait_for(task, 1)
         assert len(attempts) == (1 if outcome == 'close' else 2)
-    assert all(wait.done() for wait in waits)
     assert not stream_event.waiters
     assert not ring_event.waiters

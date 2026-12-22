@@ -116,7 +116,9 @@ connection is known and after it closes. A server has them from its first event 
 
 **TX backpressure.** `send_stream_data()` is all-or-nothing: `BufferError` commits nothing, so
 resend the same buffer; `ValueError` means one write exceeds `stream_ring_cap` (4 MiB).
-`await send_stream_data_drained()` does the waiting. For a byte budget below ring-full use
+`await send_stream_data_drained()` does the waiting. `StreamRingFull` (`aiopquic.exceptions`, a
+`BufferError`) means the stream's own ring is full and `get_tx_data_drain_event(sid)` wakes; any
+other `BufferError` from a send is the TX event ring. For a byte budget below ring-full use
 `tx_data_ring_used(sid)` with `get_tx_data_drain_event(sid)` / `set_tx_data_drain_pending()`.
 `tx_sent_bytes(sid)` is the stream's cumulative bytes picoquic has taken into packets: an offset
 has left the ring once it is exceeded.

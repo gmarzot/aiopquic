@@ -195,3 +195,34 @@ class TestDeadCnxDrop:
         finally:
             gc.enable()
             ctx.stop()
+
+
+def test_tx_data_backlog_sums_rings_and_prunes_empty_fin():
+    """tx_data_backlog equals the per-stream ring sum; FINed streams with
+    an empty ring leave fin_scs, others stay."""
+    from aiopquic._binding._transport import (
+        stream_buf_pop_to_bytes, stream_ctx_create, stream_ctx_destroy,
+        stream_ctx_get_tx, stream_ctx_send_data)
+    t = TransportContext()
+    scs = [stream_ctx_create() for _ in range(5)]
+    try:
+        for i, sc in enumerate(scs[:4]):
+            assert stream_ctx_send_data(sc, b"x" * (1000 * (i + 1)),
+                                        1 << 16, False) == 1
+        stream_buf_pop_to_bytes(stream_ctx_get_tx(scs[3]), 4000)
+        open_scs = {0: scs[0], 4: scs[1]}
+        fin_scs = {8: scs[2], 12: scs[3], 16: scs[4]}
+        expect = sum(t.tx_data_ring_used(sc) for sc in scs)
+        assert expect == 1000 + 2000 + 3000
+        assert t.tx_data_backlog(open_scs, fin_scs) == expect
+        assert fin_scs == {8: scs[2]}
+        assert open_scs == {0: scs[0], 4: scs[1]}
+        assert t.tx_data_backlog(open_scs) == 3000
+        assert t.tx_data_backlog({}, {}) == 0
+        assert t.tx_data_backlog({0: 0}) == 0
+    finally:
+        for sc in scs:
+            tx = stream_ctx_get_tx(sc)
+            if tx:
+                stream_buf_pop_to_bytes(tx, 1 << 16)
+            stream_ctx_destroy(sc)
