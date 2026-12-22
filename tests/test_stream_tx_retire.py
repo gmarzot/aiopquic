@@ -45,19 +45,6 @@ class _Sink(QuicConnectionProtocol):
             self.fins += 1
 
 
-class _CountingTransport:
-    def __init__(self, inner):
-        self._inner = inner
-        self.used_calls = 0
-
-    def tx_data_ring_used(self, sc):
-        self.used_calls += 1
-        return self._inner.tx_data_ring_used(sc)
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-
 async def _serve(port, sinks):
     def make_sink(*args, **kwargs):
         sinks.append(_Sink(*args, **kwargs))
@@ -108,15 +95,8 @@ async def test_tx_backlog_skips_drained_fin_streams():
                 while not sinks or sinks[0].fins < N:
                     await asyncio.sleep(0.01)
             assert len(cq._stream_ctxs) >= N
-            inner = cq._transport
-            counting = _CountingTransport(inner)
-            cq._transport = counting
-            try:
-                assert cq._tx_backlog() == 0
-                counting.used_calls = 0
-                assert cq._tx_backlog() == 0
-            finally:
-                cq._transport = inner
-            assert counting.used_calls == 0
+            assert len(cq._tx_fin) == N
+            assert cq._tx_backlog() == 0
+            assert not cq._tx_fin
     finally:
         server.close()
