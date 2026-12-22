@@ -849,6 +849,13 @@ def tx_data_bytes_queued():
     return aiopquic_tx_data_bytes_queued()
 
 
+cdef inline uint32_t _sc_tx_used(uintptr_t sc_ptr) noexcept:
+    cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
+    if sc is NULL or sc.tx is NULL:
+        return 0
+    return aiopquic_stream_buf_used(sc.tx)
+
+
 cdef class StreamChunk:
     """
     Owns a malloc'd byte buffer and exposes it via the Python buffer
@@ -2473,6 +2480,29 @@ cdef class TransportContext:
         if sc.tx is NULL:
             return 0
         return aiopquic_stream_buf_used(sc.tx)
+
+    def tx_data_backlog(self, dict scs not None, dict fin_scs=None):
+        """Bytes queued in the sc->tx rings of the sc pointers held as
+        values of scs and fin_scs, summed in one call. Entries of fin_scs
+        whose ring is empty are removed."""
+        cdef uint64_t total = 0
+        cdef uint32_t used
+        cdef list empty = None
+        for v in scs.values():
+            total += _sc_tx_used(<uintptr_t>v)
+        if fin_scs:
+            for k, v in fin_scs.items():
+                used = _sc_tx_used(<uintptr_t>v)
+                if used:
+                    total += used
+                elif empty is None:
+                    empty = [k]
+                else:
+                    empty.append(k)
+            if empty is not None:
+                for k in empty:
+                    del fin_scs[k]
+        return total
 
     def tx_data_ring_sent(self, uintptr_t sc_ptr):
         """Cumulative bytes picoquic has taken from a stream's sc->tx ring
