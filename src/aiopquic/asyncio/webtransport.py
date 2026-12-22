@@ -1745,6 +1745,7 @@ async def connect_webtransport(
                 ip_family=(-1 if configuration.ip_family is None
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
+                mtu_max=getattr(configuration, 'mtu_max', None) or 0,
             )
         start_kwargs["keylog_filename"] = _keylog_file(configuration)
         transport.start(**start_kwargs)
@@ -1940,6 +1941,7 @@ async def serve_webtransport(
                 ip_family=(-1 if configuration.ip_family is None
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
+                mtu_max=getattr(configuration, 'mtu_max', None) or 0,
                 client_auth=_client_auth(configuration, True),
                 ca_file=configuration.cafile,
             )

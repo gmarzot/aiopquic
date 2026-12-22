@@ -157,6 +157,7 @@ cdef extern from "picoquic.h":
         picoquic_pmtud_blocked
     void picoquic_set_default_pmtud_policy(picoquic_quic_t* quic,
                                            picoquic_pmtud_policy_enum pmtud_policy)
+    void picoquic_set_mtu_max(picoquic_quic_t* quic, uint32_t mtu_max)
     int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
     void picoquic_set_default_crypto_epoch_length(picoquic_quic_t* quic,
                                                   uint64_t crypto_epoch_length_max)
@@ -515,6 +516,9 @@ cdef extern from "c/callback.h":
         aiopquic_addr_t local_addr
         uint8_t session_resumed
         uint32_t peer_cert_len
+        uint32_t send_mtu
+        uint32_t send_mtu_max_tried
+        uint8_t mtu_probe_sent
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -1523,6 +1527,7 @@ def _decode_certificate(der):
 
 _PMTUD_POLICIES = {
     "basic": picoquic_pmtud_basic,
+    "required": picoquic_pmtud_required,
     "delayed": picoquic_pmtud_delayed,
     "blocked": picoquic_pmtud_blocked,
 }
@@ -2729,6 +2734,12 @@ cdef class TransportContext:
         flags (bits 16-20); the model bandwidth in bytes per second.
         cubic: the state and W_max in packets.
 
+        `send_mtu` is the default path's packet size, UDP payload bytes:
+        1252 (IPv4) or 1232 (IPv6) until an MTU probe is acked.
+        `send_mtu_max_tried` bounds further probes: the size of the last
+        probe lost, 0 while none was. `mtu_probe_sent`: a probe is in
+        flight.
+
         Values are as of the last worker snapshot; each call asks for a
         fresh one, and any caller's request replaces it. `time_us` is the
         worker's picoquic time when it was taken, in microseconds: a rate
@@ -2766,6 +2777,9 @@ cdef class TransportContext:
             'cc_state': s.cc_state,
             'cc_param': s.cc_param,
             'time_us': s.time_us,
+            'send_mtu': s.send_mtu,
+            'send_mtu_max_tried': s.send_mtu_max_tried,
+            'mtu_probe_sent': bool(s.mtu_probe_sent),
         }
 
     @property
@@ -4600,7 +4614,8 @@ cdef class TransportContext:
               reset_seed=None,
               ticket_key=None,
               cid_steer=None,
-              int client_auth=0):
+              int client_auth=0,
+              uint32_t mtu_max=0):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4646,8 +4661,13 @@ cdef class TransportContext:
             web_folder: Server mode with wt_path: serve files from this
                 directory to HTTP/3 GET requests outside the WT path.
             pmtud_policy: picoquic path MTU discovery policy: "basic" (probe
-                opportunistically), "delayed" (only with a lot to send) or
-                "blocked"; None keeps picoquic's default (basic).
+                when nothing else is ready to send), "required" (probe
+                ahead of data once the handshake completes), "delayed"
+                (only with a lot to send) or "blocked"; None keeps
+                picoquic's default (basic).
+            mtu_max: Largest packet MTU discovery tries, IP-level bytes
+                (UDP payload + 28 IPv4 / 48 IPv6), 1280-1536; also the
+                max_udp_payload_size advertised. 0 keeps picoquic's limits.
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
                 warning unless the host has no IPv6). A server whose port
@@ -4696,6 +4716,8 @@ cdef class TransportContext:
         if self._ctx.eventfd < 0:
             raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
+        if mtu_max != 0 and not 1280 <= mtu_max <= 1536:
+            raise ValueError(f"mtu_max {mtu_max} outside 1280..1536")
         _check_openssl()
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
@@ -4992,6 +5014,8 @@ cdef class TransportContext:
             picoquic_set_cookie_mode(self._quic, 1)
         if pmtud_policy is not None:
             picoquic_set_default_pmtud_policy(self._quic, _PMTUD_POLICIES[pmtud_policy])
+        if mtu_max != 0:
+            picoquic_set_mtu_max(self._quic, mtu_max)
         if cipher_suite != 0 and picoquic_set_cipher_suite(self._quic, cipher_suite) != 0:
             picoquic_free(self._quic)
             self._quic = NULL

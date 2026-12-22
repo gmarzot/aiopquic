@@ -321,6 +321,11 @@ does neither stops the build: drop or regenerate it.
   Clients take IPv4 or IPv6 literals and prefer a name's IPv4 address; one that cannot bind its
   local port raises `OSError`.
   `QuicConfiguration.pmtud="delayed"` keeps a mostly-receiving client from probing.
+- Packets start at 1252 bytes of UDP payload (IPv4; 1232 IPv6) and grow only when an MTU probe is
+  acked. `pmtud="basic"` (default) probes only when nothing else is ready to send, so a sender that
+  always has data can keep 1252; `"required"` probes ahead of data after the handshake.
+  `path_quality()["send_mtu"]` reports the size. `QuicConfiguration.mtu_max` caps discovery in
+  IP-level bytes (1280-1536) and is also advertised as max_udp_payload_size: set it on both ends.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;

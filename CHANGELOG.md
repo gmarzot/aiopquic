@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `path_quality()` reports the packet size in use (`send_mtu`), the largest MTU probe tried and whether one is outstanding; `QuicConfiguration.pmtud="required"` probes ahead of data after the handshake, and `QuicConfiguration.mtu_max` caps discovery (IP-level bytes, 1280-1536). Defaults are unchanged.
 - Fix: in the Linux wheels, `local_address()` of a client on a `QuicClientEngine` with several sockets reported port 0.
 - picoquic patches: the connection-deleted callback is upstream's (#2474), carried until the next picoquic sync; the per-connection application context patch is gone.
 - Mutual TLS: a server with `verify_mode` `CERT_REQUIRED` or `CERT_OPTIONAL` and `cafile` asks clients for a certificate and checks it; a client presents `load_cert_chain()`, over WebTransport too; `peer_certificate()` on `QuicConnection` and `WebTransportSession` returns the verified one. `load_cert_chain(password=)` raises `NotImplementedError` instead of ignoring the password.

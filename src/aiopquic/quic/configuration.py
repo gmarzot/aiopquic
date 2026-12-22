@@ -10,6 +10,10 @@ from collections.abc import Sequence
 QUIC_V1 = 0x00000001
 QUIC_V2 = 0x6B3343CF
 CIPHER_SUITES = (0x1301, 0x1302, 0x1303)
+# mtu_max range, IP-level bytes: picoquic's first packets are 1280 in both
+# families (1252 + 28, 1232 + 48); its packet buffers hold 1536.
+MTU_MAX_MIN = 1280
+MTU_MAX_MAX = 1536
 
 
 @dataclass
@@ -184,9 +188,24 @@ class QuicConfiguration:
     # Socket family: socket.AF_INET or socket.AF_INET6 only; None binds both
     # when the host has usable IPv6, else IPv4.
     ip_family: int | None = None
-    # picoquic path MTU discovery policy: "basic" probes opportunistically,
-    # "delayed" only once there is a lot to send, "blocked" never.
+    # picoquic path MTU discovery policy. Packets start at 1252 bytes of
+    # UDP payload (IPv4; 1232 IPv6) and grow only when a probe is acked.
+    # "basic" probes only when nothing else is ready to send, so a sender
+    # that always has data can stay at the start size; "required" probes
+    # ahead of data once the handshake completes; "delayed" only once there
+    # is a lot to send; "blocked" never. A lost probe counts as a lost
+    # packet for congestion control. path_quality() reports the size in
+    # use (send_mtu).
     pmtud: str = "basic"
+    # Largest packet path MTU discovery tries, IP-level bytes: UDP payload
+    # plus 28 (IPv4) or 48 (IPv6). 1280-1536; None keeps picoquic's limit,
+    # the peer's max_udp_payload_size (1440 for picoquic). Applies to all
+    # connections of the transport. picoquic also advertises it unchanged
+    # as our max_udp_payload_size (default 1440), so the peer may send UDP
+    # payloads of mtu_max, 28 or 48 bytes over the cap, and a peer that
+    # probes that size first loses the probe on a path of exactly mtu_max:
+    # set it on both ends.
+    mtu_max: int | None = None
 
     def __post_init__(self) -> None:
         from aiopquic._binding._transport import (
@@ -197,8 +216,13 @@ class QuicConfiguration:
                                          self.congestion_control_algorithm)
         if self.cipher_suite is not None and self.cipher_suite not in CIPHER_SUITES:
             raise ValueError(f"unsupported cipher suite {self.cipher_suite:#06x}")
-        if self.pmtud not in ("basic", "delayed", "blocked"):
+        if self.pmtud not in ("basic", "required", "delayed", "blocked"):
             raise ValueError(f"unsupported pmtud policy {self.pmtud!r}")
+        if self.mtu_max is not None and (
+                isinstance(self.mtu_max, bool) or not isinstance(self.mtu_max, int)
+                or not MTU_MAX_MIN <= self.mtu_max <= MTU_MAX_MAX):
+            raise ValueError(f"mtu_max must be an int in {MTU_MAX_MIN}..{MTU_MAX_MAX}, "
+                             f"got {self.mtu_max!r}")
         if self.ip_family not in (None, socket.AF_INET, socket.AF_INET6):
             raise ValueError(f"unsupported ip_family {self.ip_family}")
         for version in self.supported_versions or ():
