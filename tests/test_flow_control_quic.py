@@ -223,6 +223,9 @@ class _IdleTransport:
     def __init__(self):
         self.tx_event_ring_drain_event = asyncio.Event()
 
+    def set_tx_data_drain_need(self, sc, need, own_full=False):
+        pass
+
 
 class _BacklogTransport(_IdleTransport):
     """_IdleTransport whose stream rings hold `backlog` bytes in all."""

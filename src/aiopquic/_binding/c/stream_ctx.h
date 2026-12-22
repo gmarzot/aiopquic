@@ -89,12 +89,12 @@ typedef struct {
      * just defers credit by one event — the next event will
      * catch up. */
     _Atomic(uint64_t) last_fc_push_consumed;
-    /* Edge-triggered TX backpressure signal. Python sets this to 1
-     * when a send_data attempt returns 0 (sc->tx full). The picoquic
-     * worker thread CAS-clears it from 1->0 after popping bytes in
-     * prepare_to_send; the CAS winner emits one SPSC event so the
-     * blocked Python writer wakes and retries. Only one event fires
-     * per fill->drain cycle. */
+    /* Edge-triggered TX backpressure signal, armed by the asyncio
+     * thread: AIOPQUIC_TX_DRAIN_NEXT, AIOPQUIC_TX_DRAIN_FULL, or a byte
+     * need (see aiopquic_stream_ctx_tx_drain_need). The worker takes it
+     * after each pull in prepare_to_send and emits one
+     * SPSC_EVT_STREAM_TX_DRAINED when it is due; a need the ring cannot
+     * meet yet is put back. 0 = unarmed. */
     _Atomic(uint32_t) tx_drain_pending;
     /* 1 while picoquic holds the stream active or a MARK_ACTIVE for it is
      * queued. Python posts MARK_ACTIVE only on its 0->1 edge; the worker
@@ -154,6 +154,14 @@ typedef struct {
      * the count hits zero. All call sites can use destroy() with
      * "drop my reference" semantics. */
     _Atomic(uint32_t) refcount;
+    /* A STREAM_TX_DRAINED the RX event push refused (worker only): the sc
+     * is linked on its ctx's drain_owed with a reference until the event
+     * is posted, with the event's stream id, cnx handle and stream_ctx. */
+    void*    drain_owed_next;
+    void*    drain_owed_cnx;
+    void*    drain_owed_ctx;
+    uint64_t drain_owed_sid;
+    uint8_t  drain_owed;
 } aiopquic_stream_ctx_t;
 
 /* Global lifecycle counters (process-wide). Used by dump_counters() to
@@ -337,6 +345,11 @@ static inline void aiopquic_stream_ctx_ref(aiopquic_stream_ctx_t* sc) {
     atomic_fetch_add_explicit(&sc->refcount, 1, memory_order_acquire);
 }
 
+/* tx_drain_pending values. Above AIOPQUIC_TX_DRAIN_FULL the value is a
+ * need: wake once sc->tx has that many bytes free. */
+#define AIOPQUIC_TX_DRAIN_NEXT 1u   /* wake on the next pull */
+#define AIOPQUIC_TX_DRAIN_FULL 2u   /* the same, armed by a full send */
+
 /* Python-side arm for the per-stream sc->tx drain signal. Mirrors
  * the connection-global aiopquic_arm_tx_event_ring_drain_pending in
  * callback.h. Use when the Python writer wants to wait for sc->tx
@@ -348,7 +361,8 @@ static inline void aiopquic_set_tx_data_drain_pending(
     if (!sc) return;
     sc->cnt_drain_arms++;
     sc->last_drain_arm_ns = aiopquic_now_ns();
-    (void)atomic_exchange_explicit(&sc->tx_drain_pending, 1,
+    (void)atomic_exchange_explicit(&sc->tx_drain_pending,
+                                   AIOPQUIC_TX_DRAIN_NEXT,
                                    memory_order_acq_rel);
 }
 
@@ -359,12 +373,119 @@ static inline void aiopquic_clear_tx_data_drain_pending(
                           memory_order_release);
 }
 
-/* Worker, after pulling from sc->tx: 1 if a writer armed the drain
- * signal and this call took it (the caller emits STREAM_TX_DRAINED).
- * An exchange, so a writer's arm is ordered against the pull. */
-static inline int aiopquic_stream_ctx_tx_drain_take(aiopquic_stream_ctx_t* sc) {
+/* Arms meet by these rules. FULL is replaced only by the need of the
+ * writer whose send armed it (aiopquic_stream_ctx_tx_drain_size_full);
+ * where it meets any other arm it becomes NEXT, so a parked writer's
+ * smaller need is never traded for another writer's larger one. NEXT
+ * stays NEXT, and of two needs the smaller holds. */
+
+/* Asyncio thread, a send that found sc->tx full: FULL over no arm, else
+ * NEXT. */
+static inline void aiopquic_stream_ctx_tx_drain_arm_full(
+        aiopquic_stream_ctx_t* sc) {
+    uint32_t cur = atomic_load_explicit(&sc->tx_drain_pending,
+                                        memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(
+               &sc->tx_drain_pending, &cur,
+               cur == 0 ? AIOPQUIC_TX_DRAIN_FULL : AIOPQUIC_TX_DRAIN_NEXT,
+               memory_order_acq_rel, memory_order_relaxed)) {
+    }
+}
+
+/* A need as stored: capped at the ring's capacity, so an empty ring
+ * always meets it; a need of a byte or two is NEXT. */
+static inline uint32_t aiopquic_stream_ctx_tx_need_value(
+        const aiopquic_stream_ctx_t* sc, uint32_t need) {
+    uint32_t v = need < sc->tx->capacity ? need : sc->tx->capacity;
+    return v <= AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_TX_DRAIN_NEXT : v;
+}
+
+/* Asyncio thread, right after this writer's send found sc->tx full and
+ * armed FULL: replace that FULL with the write's need. Nothing else can
+ * have stored FULL since (asyncio runs nothing in between; the worker
+ * never stores it), and no recheck is needed: a pull before this took
+ * the FULL and fires, and an arm already there stays. Not a new arm. */
+static inline int aiopquic_stream_ctx_tx_drain_size_full(
+        aiopquic_stream_ctx_t* sc, uint32_t need) {
+    if (!sc || !sc->tx) return 0;
+    uint32_t full = AIOPQUIC_TX_DRAIN_FULL;
+    return atomic_compare_exchange_strong_explicit(
+        &sc->tx_drain_pending, &full,
+        aiopquic_stream_ctx_tx_need_value(sc, need),
+        memory_order_acq_rel, memory_order_relaxed);
+}
+
+/* Asyncio thread, a parked writer re-arming after a wake that freed too
+ * little: wake once `need` bytes are free. A read-modify-write like every
+ * arm, so the caller's recheck of sc->tx after it sees any pull whose
+ * take missed the arm. Counted as an arm only over no arm. */
+static inline void aiopquic_stream_ctx_tx_drain_need(
+        aiopquic_stream_ctx_t* sc, uint32_t need) {
+    if (!sc || !sc->tx) return;
+    uint32_t v = aiopquic_stream_ctx_tx_need_value(sc, need);
+    uint32_t cur = atomic_load_explicit(&sc->tx_drain_pending,
+                                        memory_order_relaxed);
+    uint32_t next;
+    do {
+        next = cur == 0 ? v
+             : cur <= AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_TX_DRAIN_NEXT
+             : cur < v ? cur : v;
+    } while (!atomic_compare_exchange_weak_explicit(
+                 &sc->tx_drain_pending, &cur, next,
+                 memory_order_acq_rel, memory_order_relaxed));
+    if (cur == 0) {
+        sc->cnt_drain_arms++;
+        sc->last_drain_arm_ns = aiopquic_now_ns();
+    }
+}
+
+/* Worker, after pulling from sc->tx: takes the drain arm and returns it,
+ * 0 if none. An exchange, so a writer's arm is ordered against the pull.
+ * A nonzero value goes to aiopquic_stream_ctx_tx_drain_due. */
+static inline uint32_t aiopquic_stream_ctx_tx_drain_take(
+        aiopquic_stream_ctx_t* sc) {
     return atomic_exchange_explicit(&sc->tx_drain_pending, 0,
-                                    memory_order_acq_rel) == 1;
+                                    memory_order_acq_rel);
+}
+
+/* Worker: put a taken need back by the rules above. Returns 1 when it
+ * went back as it was, 0 when an arm stored since kept or took its place. */
+static inline int aiopquic_stream_ctx_tx_drain_rearm(
+        aiopquic_stream_ctx_t* sc, uint32_t armed) {
+    uint32_t cur = 0;
+    for (;;) {
+        uint32_t next = cur == 0 ? armed
+                      : cur <= AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_TX_DRAIN_NEXT
+                      : cur < armed ? cur : armed;
+        if (next == cur) return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &sc->tx_drain_pending, &cur, next,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return next == armed && cur == 0;
+        }
+    }
+}
+
+/* Worker: whether a taken arm is due. A need is due once the ring has
+ * that many bytes free, or when the stream ends or a pending reset holds
+ * its tail back. */
+static inline int aiopquic_stream_ctx_tx_drain_ready(
+        const aiopquic_stream_ctx_t* sc, aiopquic_stream_buf_t* sb,
+        uint32_t armed) {
+    return armed <= AIOPQUIC_TX_DRAIN_FULL
+        || aiopquic_stream_buf_free(sb) >= armed
+        || sc->tx_reset_pending
+        || aiopquic_stream_buf_fin_pending(sb);
+}
+
+/* Worker, with an arm just taken: 1 when the wake is due (the caller
+ * emits STREAM_TX_DRAINED), else the arm is put back. */
+static inline int aiopquic_stream_ctx_tx_drain_due(
+        aiopquic_stream_ctx_t* sc, aiopquic_stream_buf_t* sb,
+        uint32_t armed) {
+    if (aiopquic_stream_ctx_tx_drain_ready(sc, sb, armed)) return 1;
+    (void)aiopquic_stream_ctx_tx_drain_rearm(sc, armed);
+    return 0;
 }
 
 /* Producer, after committing bytes or a FIN: 1 when the stream was parked
@@ -606,8 +727,7 @@ static inline int aiopquic_stream_ctx_send_data(
              * the arm took nothing and may not run again. */
             sc->cnt_drain_arms++;
             sc->last_drain_arm_ns = aiopquic_now_ns();
-            (void)atomic_exchange_explicit(&sc->tx_drain_pending, 1,
-                                           memory_order_acq_rel);
+            aiopquic_stream_ctx_tx_drain_arm_full(sc);
             head = atomic_load_explicit(&sc->tx->head, memory_order_acquire);
             free_bytes = sc->tx->capacity - (uint32_t)(tail - head);
             if (free_bytes < len) return 0;

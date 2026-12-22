@@ -47,6 +47,7 @@ class FakeRings:
         self.free = {}
         self.attempts = []
         self.arms = []
+        self.needs = []
         self.on_arm = None
 
     def push(self, stream_id, sc, data):
@@ -72,6 +73,11 @@ class FakeRings:
 
     def set_tx_data_drain_pending(self, sc):
         self.arms.append(sc)
+        if self.on_arm is not None:
+            self.on_arm(sc)
+
+    def set_tx_data_drain_need(self, sc, need, own_full=False):
+        self.needs.append((sc, need))
         if self.on_arm is not None:
             self.on_arm(sc)
 
@@ -173,6 +179,23 @@ async def test_resumes_on_event_ring_drain_only(stack):
     assert stack.rings.attempts == [4, 4]
 
 
+async def test_full_stream_ring_arms_the_write_need(stack):
+    """The worker is asked to wake the stream once the write fits; a full
+    TX event ring arms no stream need."""
+    sc = stack.open(4)
+    stack.open(8, free=NEED)
+    w4 = stack.write(4)
+    await settle()
+    assert stack.rings.needs == [(sc, NEED)]
+    stack.rings.event_ring_full = True
+    w8 = stack.write(8)
+    await settle()
+    assert stack.rings.needs == [(sc, NEED)]
+    assert stack.rings.arms == []
+    stack.close()
+    await asyncio.wait_for(asyncio.gather(w4, w8), 1)
+
+
 async def test_futile_wake_rearms_without_send(stack):
     sc = stack.open(4)
     w = stack.write(4)
@@ -185,13 +208,14 @@ async def test_futile_wake_rearms_without_send(stack):
         assert not w.done()
         assert not ev.is_set(), "the re-arm clears the Event before waiting"
     assert stack.rings.attempts == [4]
-    assert stack.rings.arms == [sc, sc, sc]
+    assert stack.rings.needs == [(sc, NEED)] * 4
 
     stack.rings.free[sc] = NEED
     ev.set()
     await asyncio.wait_for(w, 1)
     assert stack.rings.attempts == [4, 4]
-    assert stack.rings.arms == [sc, sc, sc]
+    assert stack.rings.needs == [(sc, NEED)] * 4
+    assert stack.rings.arms == []
 
 
 async def test_drain_between_check_and_arm_is_not_lost(stack):
@@ -310,7 +334,7 @@ async def test_streams_do_not_wake_each_other(stack):
     stack.rings.free[b] = 1
     stack.stream_event(8).set()
     await settle()
-    assert stack.rings.arms == [b]
+    assert stack.rings.needs == [(a, NEED), (b, NEED), (b, NEED)]
     assert not wb.done()
 
     stack.rings.free[b] = NEED
