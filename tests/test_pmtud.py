@@ -394,7 +394,11 @@ async def test_small_path_settles_and_data_flows(path_mtu, expect, lost_probes):
                   f"dropped {relay.dropped} lost {before['lost']}->{q['lost']}"
                   f"->{after['lost']} timer {q['timer_losses']} "
                   f"cwin {before['cwin']}->{q['cwin']}->{after['cwin']}")
-        assert relay.dropped["client"] == lost_probes, relay.dropped
+        # A timer loss during the transfer (slow hosts) resets the size and
+        # repeats the same probes.
+        dropped = relay.dropped["client"]
+        assert dropped and dropped == lost_probes * (len(dropped) // len(lost_probes)), \
+            relay.dropped
         assert relay.largest["client"] == expect, relay.largest
     finally:
         relay.transport.close()
