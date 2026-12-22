@@ -28,7 +28,7 @@ class ObservedEvent(asyncio.Event):
 
 def sender(kind):
     transport = SimpleNamespace(tx_event_ring_drain_event=ObservedEvent(),
-                                set_tx_data_drain_need=lambda sc, need: None)
+                                set_tx_data_drain_need=lambda *a, **k: None)
     if kind == 'raw':
         s = QuicConnection(configuration=QuicConfiguration())
         s._transport = transport

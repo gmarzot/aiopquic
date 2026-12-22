@@ -76,7 +76,7 @@ class FakeRings:
         if self.on_arm is not None:
             self.on_arm(sc)
 
-    def set_tx_data_drain_need(self, sc, need):
+    def set_tx_data_drain_need(self, sc, need, own_full=False):
         self.needs.append((sc, need))
         if self.on_arm is not None:
             self.on_arm(sc)

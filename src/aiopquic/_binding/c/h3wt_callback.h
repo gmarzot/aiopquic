@@ -1088,12 +1088,14 @@ static int aiopquic_wt_path_callback(
                 drain_entry.stream_id = sid;
                 drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;
-                if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
+                if (!(drain_armed > AIOPQUIC_TX_DRAIN_FULL
+                      && aiopquic_drain_push_fault())
+                        && aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
                 } else {
                     sc->cnt_drain_dropped++;
-                    aiopquic_stream_ctx_tx_drain_rearm(sc, drain_armed);
+                    aiopquic_drain_owe(s->bridge, sc, &drain_entry);
                 }
             }
         }
@@ -2015,6 +2017,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                 s->session_closing = 1;
                 h3zero_delete_stream_prefix(s->cnx, s->h3_ctx,
                                             s->control_stream_id);
+            }
+            if (ctx->drain_owed != NULL) {
+                aiopquic_drain_owed_drop(ctx, s);
             }
             aiopquic_wt_session_destroy(s);
         }

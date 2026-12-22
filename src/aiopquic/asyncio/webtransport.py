@@ -725,9 +725,9 @@ class WebTransportSession:
             except StreamRingFull:
                 # The send armed only sc->tx_drain_pending; ask the worker
                 # to wake us once the write fits, not on its next pull. A
-                # pull before this takes the send's own arm and wakes us.
+                # pull before this took the send's own arm and wakes us.
                 self._transport.set_tx_data_drain_need(
-                    self._stream_tx_ctxs.get(stream_id, 0), need)
+                    self._stream_tx_ctxs.get(stream_id, 0), need, own_full=True)
                 wake = sc_event
             except BufferError:
                 # The send armed only tx_event_ring_drain_pending.

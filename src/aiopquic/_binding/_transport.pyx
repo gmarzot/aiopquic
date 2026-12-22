@@ -21,6 +21,10 @@ import sys
 
 from aiopquic.exceptions import StreamRingFull
 
+# sc->tx_drain_pending values below a need (stream_ctx.h).
+_TX_DRAIN_FULL = 2
+_TX_DRAIN_NAMES = {0: "none", 1: "next", 2: "full"}
+
 cimport cython
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
@@ -444,6 +448,7 @@ cdef extern from "c/callback.h":
         aiopquic_cnx_table_t live_cnxs
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
+        uint64_t cnt_drain_owed_posted
         uint64_t worker_set_chain_applied
         uint64_t worker_set_chain_rejected
         uint64_t worker_set_chain_last_err
@@ -662,6 +667,8 @@ cdef extern from "c/stream_ctx.h":
     void aiopquic_clear_tx_data_drain_pending(
         aiopquic_stream_ctx_t* sc)
     void aiopquic_stream_ctx_tx_drain_need(
+        aiopquic_stream_ctx_t* sc, uint32_t need)
+    int aiopquic_stream_ctx_tx_drain_size_full(
         aiopquic_stream_ctx_t* sc, uint32_t need)
     uint32_t aiopquic_stream_ctx_tx_drain_take(aiopquic_stream_ctx_t* sc)
     int aiopquic_stream_ctx_tx_drain_due(
@@ -2216,6 +2223,7 @@ cdef class TransportContext:
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
             'live_cnxs': self._ctx.live_cnxs.live,
             'tx_park_kept_active': self._ctx.cnt_tx_park_kept_active,
+            'drain_owed_posted': self._ctx.cnt_drain_owed_posted,
             'tx_mark_active_skipped': self._ctx.cnt_tx_mark_active_skipped,
             'tx_wrong_direction_dropped': self._ctx.cnt_tx_wrong_direction_dropped,
             'tx_reattach_after_close': self._ctx.cnt_tx_reattach_after_close,
@@ -2312,6 +2320,7 @@ cdef class TransportContext:
             'last_drain_arm_ns': sc.last_drain_arm_ns,
             'last_drain_fire_ns': sc.last_drain_fire_ns,
             'tx_used_now': aiopquic_stream_buf_used(sc.tx) if sc.tx is not NULL else 0,
+            'tx_free_now': aiopquic_stream_buf_free(sc.tx) if sc.tx is not NULL else 0,
             'tx_drain_pending_now': sc.tx_drain_pending,
         }
 
@@ -2375,17 +2384,22 @@ cdef class TransportContext:
                 arm_ns = sc['last_drain_arm_ns']
                 fire_ns = sc['last_drain_fire_ns']
                 tx_used = sc['tx_used_now']
+                tx_free = sc['tx_free_now']
                 pending = sc['tx_drain_pending_now']
-                # Status flag — STUCK if there's an outstanding arm
-                # OR pending=1 with sc->tx still holding bytes.
+                # A need the ring cannot meet yet is a writer waiting for
+                # room. Any other arm left since the last fire is STUCK.
                 status = ""
-                if arm_ns > fire_ns and arm_ns > 0:
+                if pending > _TX_DRAIN_FULL and tx_free < pending:
+                    status = "  waiting for room"
+                elif arm_ns > fire_ns and arm_ns > 0:
                     delta_ms = (now_ns - arm_ns) / 1e6
                     status = f"  ** STUCK arm {delta_ms:.1f}ms ago **"
                     stuck.append((sid, delta_ms, tx_used))
+                armed = _TX_DRAIN_NAMES.get(pending, f"need={pending}")
                 print(f"  sid={sid:<5} sc=0x{sc_ptr:x} "
                       f"arms={arms} fires={fires} dropped={dropped} "
-                      f"tx_used={tx_used} pending={pending}{status}",
+                      f"tx_used={tx_used} tx_free={tx_free} "
+                      f"pending={armed}{status}",
                       file=file, flush=True)
             if stuck:
                 print(f"  ** {len(stuck)} stream(s) with outstanding arm — "
@@ -2507,19 +2521,27 @@ cdef class TransportContext:
         cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
         aiopquic_set_tx_data_drain_pending(sc)
 
-    def set_tx_data_drain_need(self, uintptr_t sc_ptr, uint32_t need):
+    def set_tx_data_drain_need(self, uintptr_t sc_ptr, uint32_t need,
+                               bint own_full=False):
         """Arm the per-stream sc->tx drain signal for a writer that needs
         `need` bytes free: the worker fires SPSC_EVT_STREAM_TX_DRAINED
         once sc->tx has that much room (capped at its capacity, so an
         empty ring always fires), or when the stream ends or a pending
-        reset holds its tail. A next-drain arm from
-        set_tx_data_drain_pending stays; of two needs the smaller holds.
-        Recheck the ring after the arm, as with set_tx_data_drain_pending.
+        reset holds its tail. A next-drain arm stays; of two needs the
+        smaller holds. Recheck the ring after the arm, as with
+        set_tx_data_drain_pending.
+
+        own_full: called right after this writer's send raised
+        StreamRingFull, with no await in between: only replace the
+        next-drain arm that send left, and no recheck is needed.
         """
         if sc_ptr == 0:
             return
         cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
-        aiopquic_stream_ctx_tx_drain_need(sc, need)
+        if own_full:
+            aiopquic_stream_ctx_tx_drain_size_full(sc, need)
+        else:
+            aiopquic_stream_ctx_tx_drain_need(sc, need)
 
     def clear_tx_data_drain_pending(self, uintptr_t sc_ptr):
         """Clear the per-stream sc->tx drain signal. Called by the
@@ -6043,25 +6065,54 @@ def _wt_packet_train_mode(WebTransportSessionState st):
 
 
 cdef extern from "c/litmus.h":
-    int64_t aiopquic_litmus_run(int kind, uint64_t rounds) nogil
+    int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
+                                uint64_t* classes) nogil
+    int AIOPQUIC_LITMUS_CLASSES
 
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
     'tx_drain': 3, 'tx_ring': 4, 'dgram': 5, 'rx_drained': 6,
-    'tx_need': 7, 'tx_refill': 8,
+    'tx_need': 7, 'tx_refill': 8, 'tx_mixed': 9,
 }
+
+# Outcome classes of the need rounds, in litmus.h order.
+_LITMUS_CLASSES = (
+    'take_none', 'take_next', 'take_full', 'take_need',
+    'rearm_won', 'rearm_lost', 'saw_pull', 'waits',
+    'size_won', 'size_lost',
+)
 
 
 def _litmus(str kind, uint64_t n):
     """Race one wake protocol's two sides on two threads for n rounds.
     Returns the number of lost wakes (test only)."""
+    return _litmus_classes(kind, n)[0]
+
+
+def _litmus_classes(str kind, uint64_t n):
+    """As _litmus, also returning how many rounds reached each outcome
+    class of the need rounds: (lost, {class: rounds}) (test only)."""
     cdef int k = _LITMUS_KINDS[kind]
     cdef int64_t lost
+    cdef uint64_t classes[16]
+    assert AIOPQUIC_LITMUS_CLASSES == len(_LITMUS_CLASSES) <= 16
+    memset(classes, 0, sizeof(classes))
     with nogil:
-        lost = aiopquic_litmus_run(k, n)
+        lost = aiopquic_litmus_run(k, n, classes)
     if lost < 0:
         raise MemoryError("litmus setup failed")
-    return lost
+    return lost, {name: classes[i] for i, name in enumerate(_LITMUS_CLASSES)}
+
+
+cdef extern from "c/callback.h":
+    uint32_t aiopquic_drain_push_faults_set(uint32_t n)
+
+
+def _drain_push_faults(uint32_t n):
+    """Refuse the next n RX pushes of a due need's STREAM_TX_DRAINED, as
+    when the RX overflow cannot allocate; returns the count left from an
+    earlier call (test only)."""
+    return aiopquic_drain_push_faults_set(n)
 
 
 def _tx_drain_take(uintptr_t sc_ptr, int reset_pending=-1):

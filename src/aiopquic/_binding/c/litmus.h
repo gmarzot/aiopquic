@@ -23,11 +23,28 @@ enum {
     AIOPQUIC_LITMUS_RX_DRAINED = 6,  /* late notify_rx for a drained entry vs clear_rx */
     AIOPQUIC_LITMUS_TX_NEED = 7,     /* full send + need arm vs worker pulls */
     AIOPQUIC_LITMUS_TX_REFILL = 8,   /* need re-arm + recheck vs worker pulls */
+    AIOPQUIC_LITMUS_TX_MIXED = 9,    /* NEXT arm over a parked need vs put-back */
 };
 
-/* Write size of the TX_NEED and TX_REFILL rounds; the worker frees it in
- * two pulls of half. */
+/* Write size of the need rounds; the worker frees it in two pulls of
+ * half. */
 #define AIOPQUIC_LITMUS_NEED 16u
+
+/* Outcomes the need rounds count, so a run shows it reached each side of
+ * every race and not only that no wake was lost. */
+enum {
+    AIOPQUIC_LITMUS_C_TAKE_NONE = 0,  /* a take found no arm */
+    AIOPQUIC_LITMUS_C_TAKE_NEXT,
+    AIOPQUIC_LITMUS_C_TAKE_FULL,
+    AIOPQUIC_LITMUS_C_TAKE_NEED,
+    AIOPQUIC_LITMUS_C_REARM_WON,      /* a need went back as it was */
+    AIOPQUIC_LITMUS_C_REARM_LOST,     /* an arm stored meanwhile kept or took its place */
+    AIOPQUIC_LITMUS_C_SAW_PULL,       /* the producer saw the room and does not wait */
+    AIOPQUIC_LITMUS_C_WAITS,          /* the producer waits */
+    AIOPQUIC_LITMUS_C_SIZE_WON,       /* the need replaced its send's FULL */
+    AIOPQUIC_LITMUS_C_SIZE_LOST,      /* a take had that FULL first */
+    AIOPQUIC_LITMUS_CLASSES
+};
 
 typedef struct {
     _Atomic(uint32_t) count;
@@ -57,6 +74,9 @@ typedef struct {
     int waits;      /* producer will wait for a wake */
     int woke;       /* producer posted a wake itself */
     uint64_t lost;
+    uint32_t pseed, cseed;      /* skew seeds inside a side's race */
+    uint32_t pcls, ccls;        /* outcome bits of the round, per side */
+    uint64_t classes[AIOPQUIC_LITMUS_CLASSES];
 } aiopquic_litmus_t;
 
 static inline uint32_t aiopquic_litmus_rand(uint32_t* s) {
@@ -129,7 +149,8 @@ static inline void aiopquic_litmus_setup(aiopquic_litmus_t* L) {
     }
     case AIOPQUIC_LITMUS_TX_DRAIN:
     case AIOPQUIC_LITMUS_TX_NEED:
-    case AIOPQUIC_LITMUS_TX_REFILL: {
+    case AIOPQUIC_LITMUS_TX_REFILL:
+    case AIOPQUIC_LITMUS_TX_MIXED: {
         uint8_t fill[64] = {0};
         uint8_t tmp[64];
         uint32_t left = aiopquic_stream_buf_used(L->sc->tx);
@@ -142,7 +163,10 @@ static inline void aiopquic_litmus_setup(aiopquic_litmus_t* L) {
             (void)aiopquic_stream_buf_push(L->sc->tx, fill,
                                            f < sizeof(fill) ? f : (uint32_t)sizeof(fill));
         }
-        atomic_store(&L->sc->tx_drain_pending, 0);
+        /* TX_MIXED: a writer is parked with its need armed. */
+        atomic_store(&L->sc->tx_drain_pending,
+                     L->kind == AIOPQUIC_LITMUS_TX_MIXED
+                         ? AIOPQUIC_LITMUS_NEED : 0);
         break;
     }
     case AIOPQUIC_LITMUS_TX_RING:
@@ -200,20 +224,35 @@ static inline void aiopquic_litmus_produce(aiopquic_litmus_t* L) {
         break;
     }
     case AIOPQUIC_LITMUS_TX_NEED: {
-        /* send_stream_data_drained's first park: the full send arms, the
-         * need replaces that arm, then it waits without a recheck. */
+        /* send_stream_data_drained's first park: the full send arms FULL,
+         * the need replaces that FULL, then it waits without a recheck. */
         uint8_t b[AIOPQUIC_LITMUS_NEED] = {0};
         if (aiopquic_stream_ctx_send_data(
                 L->sc, b, sizeof(b), L->sc->tx->capacity, 0) == 0) {
-            aiopquic_stream_ctx_tx_drain_need(L->sc, sizeof(b));
+            aiopquic_litmus_skew(&L->pseed);
+            L->pcls |= 1u << (aiopquic_stream_ctx_tx_drain_size_full(
+                                  L->sc, sizeof(b))
+                              ? AIOPQUIC_LITMUS_C_SIZE_WON
+                              : AIOPQUIC_LITMUS_C_SIZE_LOST);
             L->waits = 1;
         }
+        L->pcls |= 1u << (L->waits ? AIOPQUIC_LITMUS_C_WAITS
+                                   : AIOPQUIC_LITMUS_C_SAW_PULL);
         break;
     }
     case AIOPQUIC_LITMUS_TX_REFILL:
         /* Its re-arm after a wake that freed too little. */
         aiopquic_stream_ctx_tx_drain_need(L->sc, AIOPQUIC_LITMUS_NEED);
         L->waits = aiopquic_stream_buf_free(L->sc->tx) < AIOPQUIC_LITMUS_NEED;
+        L->pcls |= 1u << (L->waits ? AIOPQUIC_LITMUS_C_WAITS
+                                   : AIOPQUIC_LITMUS_C_SAW_PULL);
+        break;
+    case AIOPQUIC_LITMUS_TX_MIXED:
+        /* A byte budget's next-drain arm over the parked need. */
+        aiopquic_set_tx_data_drain_pending(L->sc);
+        L->waits = aiopquic_stream_buf_free(L->sc->tx) < AIOPQUIC_LITMUS_NEED;
+        L->pcls |= 1u << (L->waits ? AIOPQUIC_LITMUS_C_WAITS
+                                   : AIOPQUIC_LITMUS_C_SAW_PULL);
         break;
     case AIOPQUIC_LITMUS_TX_RING:
         /* The TransportContext.send_stream_data pre-check. */
@@ -268,18 +307,29 @@ static inline int aiopquic_litmus_consume(aiopquic_litmus_t* L) {
                        && aiopquic_stream_ctx_tx_drain_due(L->sc, L->sc->tx, armed));
     }
     case AIOPQUIC_LITMUS_TX_NEED:
-    case AIOPQUIC_LITMUS_TX_REFILL: {
-        /* Two pulls, each followed by the worker's take: only the second
-         * frees the whole need. */
+    case AIOPQUIC_LITMUS_TX_REFILL:
+    case AIOPQUIC_LITMUS_TX_MIXED: {
+        /* Two pulls, each followed by the worker's take and, for a need
+         * not due, its put-back (aiopquic_stream_ctx_tx_drain_due, with a
+         * skew before the put-back): only the second frees the need. */
         uint8_t tmp[AIOPQUIC_LITMUS_NEED / 2];
         int fired = 0;
         for (int i = 0; i < 2; i++) {
             aiopquic_stream_buf_pop(L->sc->tx, tmp, sizeof(tmp));
             uint32_t armed = aiopquic_stream_ctx_tx_drain_take(L->sc);
-            if (armed != 0
-                    && aiopquic_stream_ctx_tx_drain_due(L->sc, L->sc->tx, armed)) {
+            L->ccls |= 1u << (armed == 0 ? AIOPQUIC_LITMUS_C_TAKE_NONE
+                            : armed == AIOPQUIC_TX_DRAIN_NEXT ? AIOPQUIC_LITMUS_C_TAKE_NEXT
+                            : armed == AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_LITMUS_C_TAKE_FULL
+                            : AIOPQUIC_LITMUS_C_TAKE_NEED);
+            if (armed == 0) continue;
+            if (aiopquic_stream_ctx_tx_drain_ready(L->sc, L->sc->tx, armed)) {
                 fired = 1;
+                continue;
             }
+            aiopquic_litmus_skew(&L->cseed);
+            L->ccls |= 1u << (aiopquic_stream_ctx_tx_drain_rearm(L->sc, armed)
+                              ? AIOPQUIC_LITMUS_C_REARM_WON
+                              : AIOPQUIC_LITMUS_C_REARM_LOST);
         }
         return 0x20 | fired;
     }
@@ -323,6 +373,11 @@ static inline int aiopquic_litmus_check(aiopquic_litmus_t* L, int c) {
     case AIOPQUIC_LITMUS_TX_REFILL:
     case AIOPQUIC_LITMUS_DGRAM:
         return L->waits && !(c & 1);
+    case AIOPQUIC_LITMUS_TX_MIXED:
+        /* The second pull frees the need, so the parked writer is lost
+         * too when nothing fired and nothing stays armed. */
+        return !(c & 1) && (L->waits
+            || atomic_load(&L->sc->tx_drain_pending) == 0);
     case AIOPQUIC_LITMUS_RX_DRAINED: {
         /* pending=1 with no wake to read: every later push skips its write. */
         int pending = __atomic_load_n(&ctx->rx_notify_pending, __ATOMIC_SEQ_CST);
@@ -354,12 +409,16 @@ static void* aiopquic_litmus_producer(void* arg) {
 }
 
 /* Runs `rounds` rounds of `kind`; returns lost wakes, or -1 on setup
- * failure. Blocks the caller until both threads finish. */
-static inline int64_t aiopquic_litmus_run(int kind, uint64_t rounds) {
+ * failure, and adds each outcome's count of rounds to classes (NULL for
+ * none). Blocks the caller until both threads finish. */
+static inline int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
+                                          uint64_t* classes) {
     aiopquic_litmus_t L;
     memset(&L, 0, sizeof(L));
     L.kind = kind;
     L.rounds = rounds;
+    L.pseed = 0x85ebca6bu;
+    L.cseed = 0xc2b2ae35u;
     L.ctx = aiopquic_ctx_create(16, 64, 50);
     L.sc = aiopquic_stream_ctx_create();
     L.db = aiopquic_dgram_buf_create(64, 8);
@@ -388,9 +447,18 @@ static inline int64_t aiopquic_litmus_run(int kind, uint64_t rounds) {
         int c = aiopquic_litmus_consume(&L);
         aiopquic_litmus_barrier_wait(&L.bar);
         L.lost += (uint64_t)aiopquic_litmus_check(&L, c);
+        for (int k = 0; k < AIOPQUIC_LITMUS_CLASSES; k++) {
+            if ((L.pcls | L.ccls) & (1u << k)) L.classes[k]++;
+        }
+        L.pcls = L.ccls = 0;
         aiopquic_litmus_setup(&L);
     }
     pthread_join(th, NULL);
+    if (classes != NULL) {
+        for (int k = 0; k < AIOPQUIC_LITMUS_CLASSES; k++) {
+            classes[k] += L.classes[k];
+        }
+    }
     int64_t lost = (int64_t)L.lost;
     aiopquic_ctx_destroy(L.ctx);
     aiopquic_stream_ctx_destroy(L.sc);

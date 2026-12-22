@@ -2,12 +2,14 @@
 once its write fits, not at every pull from the ring: the worker's rule on
 real stream rings, then over raw QUIC and WebTransport connections."""
 import asyncio
+import io
 import os
 
 import pytest
 
 from aiopquic._binding._transport import (
-    TransportContext, _tx_drain_take, stream_buf_free, stream_buf_pop_to_bytes,
+    TransportContext, _drain_push_faults, _tx_drain_take, stream_buf_free,
+    stream_buf_pop_to_bytes,
     stream_buf_set_fin, stream_buf_used, stream_ctx_create, stream_ctx_destroy,
     stream_ctx_ensure_tx, stream_ctx_get_tx, stream_ctx_send_data,
 )
@@ -15,9 +17,12 @@ from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
 from aiopquic.asyncio.webtransport import (
-    WebTransportError, connect_webtransport, serve_webtransport)
+    WebTransportError, WebTransportSession, connect_webtransport,
+    serve_webtransport)
 from aiopquic.exceptions import StreamRingFull
 from aiopquic.quic.configuration import QuicConfiguration
+from aiopquic.quic.connection import (
+    _EVT_ALMOST_READY, _TX_CLOSE, _TX_STOP_SENDING, QuicConnection)
 from aiopquic.quic.events import (
     StreamDataReceived, WebTransportNewStream, WebTransportStreamDataReceived)
 
@@ -75,7 +80,7 @@ def full_send(sc, n=NEED):
 def test_need_fires_at_the_first_pull_with_room(ring):
     t, sc, tx = ring
     full_send(sc)
-    t.set_tx_data_drain_need(sc, NEED)
+    t.set_tx_data_drain_need(sc, NEED, own_full=True)
     assert pending(t, sc) == NEED
     while True:
         stream_buf_pop_to_bytes(tx, PULL)
@@ -145,12 +150,31 @@ def test_tiny_need_is_the_next_pull(ring):
     assert pending(t, sc) == NEXT
 
 
-def test_need_replaces_a_full_sends_arm(ring):
+def test_first_park_replaces_only_its_own_full_arm(ring):
+    """The need replaces the FULL its own send just armed, and is not a new
+    arm; if a pull took that FULL first, nothing is armed."""
     t, sc, tx = ring
     full_send(sc)
     assert pending(t, sc) == FULL
-    t.set_tx_data_drain_need(sc, NEED)
+    arms = t.stream_counters(sc)["drain_arms"]
+    t.set_tx_data_drain_need(sc, NEED, own_full=True)
     assert pending(t, sc) == NEED
+    assert t.stream_counters(sc)["drain_arms"] == arms
+    t.clear_tx_data_drain_pending(sc)
+    full_send(sc)
+    stream_buf_pop_to_bytes(tx, 1)
+    assert _tx_drain_take(sc) == FULL
+    t.set_tx_data_drain_need(sc, NEED, own_full=True)
+    assert pending(t, sc) == 0
+
+
+def test_rearm_keeps_another_senders_next_pull(ring):
+    """A FULL a re-arming writer finds is another send's: it stays a
+    next-pull wake."""
+    t, sc, tx = ring
+    full_send(sc)
+    t.set_tx_data_drain_need(sc, NEED)
+    assert pending(t, sc) == NEXT
 
 
 def test_next_pull_arm_is_kept(ring):
@@ -160,17 +184,28 @@ def test_next_pull_arm_is_kept(ring):
     t.set_tx_data_drain_need(sc, NEED)
     assert pending(t, sc) == NEXT
     full_send(sc)
-    t.set_tx_data_drain_need(sc, NEED)
+    t.set_tx_data_drain_need(sc, NEED, own_full=True)
     assert pending(t, sc) == NEXT
     stream_buf_pop_to_bytes(tx, 1)
     assert _tx_drain_take(sc) == NEXT
 
 
-def test_later_arms_replace_a_need(ring):
+def test_full_send_over_a_parked_need_is_next_pull(ring):
+    """A second writer's full send over a parked need arms NEXT, which its
+    own need does not replace: the first writer is not left waiting for
+    the second writer's larger need."""
     t, sc, tx = ring
     t.set_tx_data_drain_need(sc, NEED)
-    full_send(sc)
-    assert pending(t, sc) == FULL
+    full_send(sc, CAP)
+    assert pending(t, sc) == NEXT
+    t.set_tx_data_drain_need(sc, CAP, own_full=True)
+    assert pending(t, sc) == NEXT
+    stream_buf_pop_to_bytes(tx, PULL)
+    assert _tx_drain_take(sc) == NEXT
+
+
+def test_later_next_pull_arm_replaces_a_need(ring):
+    t, sc, tx = ring
     t.set_tx_data_drain_need(sc, NEED)
     t.set_tx_data_drain_pending(sc)
     assert pending(t, sc) == NEXT
@@ -194,6 +229,101 @@ def test_need_without_a_ring_is_a_no_op():
         assert pending(t, sc) == 0
     finally:
         stream_ctx_destroy(sc)
+
+
+# --- Two writers on one stream, the worker driven by the test --------------
+
+class _SimWorker:
+    """Real stream rings behind a QuicConnection or WebTransportSession; the
+    test pulls in the worker's place, so the pulls can stop at a chosen
+    byte, as when the peer stops granting credit."""
+
+    tx_event_ring_capacity = 0
+    tx_event_ring_count = 0
+
+    def __init__(self, kind, monkeypatch, loop):
+        self.t = TransportContext()
+        self.tx_event_ring_drain_event = asyncio.Event()
+        self.sc = stream_ctx_create()
+        stream_ctx_ensure_tx(self.sc, CAP)
+        self.tx = stream_ctx_get_tx(self.sc)
+        if kind == "raw":
+            s = QuicConnection(configuration=QuicConfiguration(
+                tx_max_queued_bytes=0))
+            s._transport = self
+            s._stream_ctxs[4] = self.sc
+        else:
+            monkeypatch.setattr(
+                "aiopquic.asyncio.webtransport.stream_ctx_mark_gone",
+                lambda sc: None)
+            s = WebTransportSession(self, "client", self)
+            s._session_ready = loop.create_future()
+            s._session_ready.set_result(None)
+            s._stream_tx_ctxs[4] = self.sc
+        s.tx_event_ring_fill = lambda: 0
+        self.s = s
+
+    def tx_send_atomic(self, stream_id, data, end_stream, cnx_ptr, sc, cap,
+                       priority=-1, chain=None, order=None):
+        return 0 if stream_ctx_send_data(sc, data, CAP, end_stream) == 1 else 2
+
+    def push_stream_data(self, stream_id, sc, data, end_stream,
+                         stream_ring_cap=0):
+        if stream_ctx_send_data(sc, data, CAP, end_stream) != 1:
+            raise StreamRingFull("stream ring full")
+
+    def set_tx_data_drain_need(self, sc, need, own_full=False):
+        self.t.set_tx_data_drain_need(sc, need, own_full)
+
+    def set_tx_data_drain_pending(self, sc):
+        self.t.set_tx_data_drain_pending(sc)
+
+    def arm_tx_event_ring_drain_pending(self):
+        return True
+
+    def pull(self, n):
+        """One pull and the worker's drain check, its wake delivered as
+        STREAM_TX_DRAINED would be."""
+        stream_buf_pop_to_bytes(self.tx, n)
+        if _tx_drain_take(self.sc):
+            ev = self.s._stream_tx_drain_events.get(4)
+            if ev is not None:
+                ev.set()
+
+    def close(self):
+        stream_buf_pop_to_bytes(self.tx, CAP)
+        stream_ctx_destroy(self.sc)
+
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("kind", ["raw", "wt"])
+async def test_small_need_is_not_traded_for_a_larger_one(kind, monkeypatch):
+    """W1 parks needing 10 KiB, then W2 needing the whole ring. The pulls
+    stop after 50 KiB, as when the peer grants that much more credit and no
+    more: W1 must finish, W2 stays parked."""
+    sim = _SimWorker(kind, monkeypatch, asyncio.get_running_loop())
+    try:
+        assert stream_ctx_send_data(sim.sc, bytes(CAP), CAP, False) == 1
+        w1 = asyncio.create_task(
+            sim.s.send_stream_data_drained(4, bytes(10 * 1024)))
+        await _settle()
+        w2 = asyncio.create_task(sim.s.send_stream_data_drained(4, bytes(CAP)))
+        await _settle()
+        assert not w1.done() and not w2.done()
+        for _ in range(50 * 1024 // PULL):
+            sim.pull(PULL)
+            await _settle()
+        assert w1.done(), sim.t.stream_counters(sim.sc)
+        await w1
+        assert not w2.done()
+        w2.cancel()
+        await asyncio.gather(w2, return_exceptions=True)
+    finally:
+        sim.close()
 
 
 # --- Over connections ---------------------------------------------------------
@@ -378,6 +508,30 @@ async def test_write_of_a_whole_ring(kind):
 
 @needs_certs
 @pytest.mark.parametrize("kind", sorted(STACKS))
+async def test_refused_wake_is_posted_without_another_pull(kind):
+    """A whole-ring write is due only on the pull that empties the ring,
+    after which the stream parks. When the RX push refuses that wake, it is
+    posted before the worker waits, and the write still goes out."""
+    async with STACKS[kind]() as s:
+        sid = await s.stream()
+        blocks = _blocks(6, 6, RING)
+        _drain_push_faults(len(blocks))
+        try:
+            for b in blocks:
+                await asyncio.wait_for(
+                    s.conn.send_stream_data_drained(sid, b), 10)
+        finally:
+            left = _drain_push_faults(0)
+        await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
+        await s.wait_fins(1)
+        assert bytes(s.got[sid]) == b"".join(blocks)
+        posted = s.conn._transport.counters["drain_owed_posted"]
+        assert left < len(blocks) and posted >= len(blocks) - left, (
+            left, posted)
+
+
+@needs_certs
+@pytest.mark.parametrize("kind", sorted(STACKS))
 async def test_writers_with_different_needs_and_two_streams(kind):
     """Three writers of different sizes on one stream and one on another:
     every write lands whole, each stream's wakes stay its own, and neither
@@ -503,19 +657,35 @@ async def test_chain_keeps_order_under_need_wakes(tmp_path, kind):
 
 # --- A parked writer whose ring cannot drain --------------------------------
 
-class _Holder(QuicConnectionProtocol):
-    """Keeps every chunk it receives, so the sender gets no more credit."""
+# A server whose RX ring nobody drains: past its first 64 KiB window it
+# grants no more credit. An application that keeps the chunks it reads does
+# not stall a sender: reading a chunk releases its credit.
+PEER_WINDOW = 64 * 1024
 
-    made = []
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.kept = []
-        _Holder.made.append(self)
+async def _stalled_peer(port):
+    """The stalled server and, once the client is connected, its handle for
+    the connection: its RX ring is drained only before any stream data."""
+    peer = TransportContext()
+    peer.start(port=port, cert_file=CERT_FILE, key_file=KEY_FILE,
+               is_client=False, rx_data_ring_cap=PEER_WINDOW, alpn=ALPN)
 
-    def quic_event_received(self, event):
-        if isinstance(event, StreamDataReceived):
-            self.kept.append(event.data)
+    async def handle():
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        while loop.time() < deadline:
+            for ev in peer.drain_rx():
+                if ev[0] == _EVT_ALMOST_READY and ev[5]:
+                    return ev[5]
+            await asyncio.sleep(0.005)
+        raise AssertionError("stalled peer saw no connection")
+    return peer, handle
+
+
+def _raw_client_cfg():
+    return QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
+                             server_name=SNI, cafile=CA_FILE,
+                             stream_ring_cap=RING, tx_max_queued_bytes=0)
 
 
 async def _until(pred, timeout=5.0):
@@ -528,7 +698,8 @@ async def _until(pred, timeout=5.0):
 
 async def _park(conn, sid, sc_of):
     """Fill sid's ring, then park a drained write of half a ring on it, its
-    need armed with the worker."""
+    need armed with the worker. The ring cannot free that much: the peer's
+    credit stops it."""
     for _ in range(64):
         try:
             conn.send_stream_data(sid, bytes(16 * 1024))
@@ -536,12 +707,17 @@ async def _park(conn, sid, sc_of):
             break
     else:
         raise AssertionError("stream ring never filled")
+    # The refused send's next-pull arm has no waiter here.
+    conn.clear_tx_data_drain_pending(sid)
     writer = asyncio.create_task(
         conn.send_stream_data_drained(sid, bytes(RING // 2)))
     t = conn._transport
-    await _until(lambda: t.stream_counters(sc_of(sid))[
-        "tx_drain_pending_now"] == RING // 2)
-    assert not writer.done()
+
+    def need_armed():
+        assert not writer.done(), t.stream_counters(sc_of(sid))
+        return t.stream_counters(sc_of(sid))[
+            "tx_drain_pending_now"] == RING // 2
+    await _until(need_armed)
     return writer
 
 
@@ -552,41 +728,73 @@ async def test_raw_parked_need_wakes_on_stream_and_connection_end(event):
     """The worker never fires the need (the peer gives no credit); each end
     of the stream or connection still wakes the writer, which raises on a
     stream end and returns on a connection end."""
-    _Holder.made.clear()
     port = next_port()
-    cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN],
-                            max_stream_data=64 * 1024)
-    cfg.load_cert_chain(CERT_FILE, KEY_FILE)
-    server = await serve("127.0.0.1", port, configuration=cfg,
-                         create_protocol=_Holder)
+    peer, peer_handle = await _stalled_peer(port)
     try:
-        ccfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
-                                 server_name=SNI, cafile=CA_FILE,
-                                 stream_ring_cap=RING, tx_max_queued_bytes=0)
-        async with connect("127.0.0.1", port, configuration=ccfg) as client:
+        async with connect("127.0.0.1", port,
+                           configuration=_raw_client_cfg()) as client:
+            handle = await peer_handle()
             q = client._quic
             sid = q.get_next_available_stream_id(is_unidirectional=True)
             writer = await _park(q, sid, lambda s: q._stream_ctxs.get(s, 0))
-            await _until(lambda: _Holder.made and _Holder.made[0].kept)
-            peer = _Holder.made[0]
             if event == "reset":
                 q.reset_stream(sid, 0x10)
             elif event == "reset_at":
                 assert q.reset_stream_at_negotiated()
                 q.reset_stream(sid, 0x10, reliable_size=RING)
             elif event == "stop_sending":
-                peer._quic.stop_stream(sid, 0x20)
+                peer.push_tx_event(_TX_STOP_SENDING, sid, error_code=0x20,
+                                   cnx_ptr=handle)
+                peer.wake_up()
             elif event == "close":
                 q.close()
             else:
-                peer.close()
+                peer.push_tx_event(_TX_CLOSE, 0, cnx_ptr=handle)
+                peer.wake_up()
             if event in ("close", "peer_close"):
                 assert await asyncio.wait_for(writer, 5) is None
             else:
                 with pytest.raises(ConnectionError):
                     await asyncio.wait_for(writer, 5)
     finally:
-        server.close()
+        peer.stop()
+
+
+def _dump_line(t, sid, sc):
+    out = io.StringIO()
+    t.dump_counters(file=out, stream_ctxs={sid: sc})
+    return next(ln for ln in out.getvalue().splitlines()
+                if ln.strip().startswith(f"sid={sid} "))
+
+
+@needs_certs
+async def test_dump_tells_a_waiting_writer_from_a_stuck_arm():
+    """A parked writer's need shows with the ring's free space and is not
+    flagged STUCK; a next-pull arm no pull can serve is."""
+    port = next_port()
+    peer, peer_handle = await _stalled_peer(port)
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_raw_client_cfg()) as client:
+            await peer_handle()
+            q = client._quic
+            sid = q.get_next_available_stream_id(is_unidirectional=True)
+            writer = await _park(q, sid, lambda s: q._stream_ctxs.get(s, 0))
+            sc, t = q._stream_ctxs[sid], q._transport
+            line = _dump_line(t, sid, sc)
+            free = int(line.split("tx_free=")[1].split()[0])
+            assert f"need={RING // 2}" in line and free < RING // 2, line
+            assert "waiting for room" in line and "STUCK" not in line, line
+            # Once the peer's window is spent no pull can serve this arm.
+            await _until(lambda: q.tx_sent_bytes(sid) >= PEER_WINDOW)
+            q.set_tx_data_drain_pending(sid)
+            line = _dump_line(t, sid, sc)
+            assert "pending=next" in line and "STUCK" in line, line
+            q.reset_stream(sid, 0x10)
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(writer, 5)
+    finally:
+        peer.stop()
 
 
 @needs_certs
