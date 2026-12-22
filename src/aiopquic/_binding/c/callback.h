@@ -886,14 +886,25 @@ static inline void aiopquic_path_snap_write(aiopquic_path_snap_t* p,
     atomic_store_explicit(&p->seq, seq + 2, memory_order_release);
 }
 
-/* Any thread. 1 with a consistent copy in *out; 0 if every try raced a
- * write. */
+#if defined(__x86_64__) || defined(__i386__)
+#define AIOPQUIC_CPU_RELAX() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#define AIOPQUIC_CPU_RELAX() __asm__ __volatile__("yield")
+#else
+#define AIOPQUIC_CPU_RELAX() ((void)0)
+#endif
+
+/* Any thread. 1 with a consistent copy in *out; 0 if the writer stayed
+ * in the way, e.g. preempted mid-write. */
 static inline int aiopquic_path_snap_read(aiopquic_path_snap_t* p,
                                           aiopquic_path_body_t* out) {
     uint64_t* dst = (uint64_t*)(void*)out;
-    for (int tries = 0; tries < 64; tries++) {
+    for (uint32_t tries = 0; tries < 16384; tries++) {
         uint32_t s1 = atomic_load_explicit(&p->seq, memory_order_acquire);
-        if (s1 & 1) continue;
+        if (s1 & 1) {
+            AIOPQUIC_CPU_RELAX();
+            continue;
+        }
         for (size_t i = 0; i < AIOPQUIC_PATH_BODY_WORDS; i++) {
             dst[i] = __atomic_load_n(&p->w[i], __ATOMIC_RELAXED);
         }
