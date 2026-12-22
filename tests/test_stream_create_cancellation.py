@@ -29,6 +29,9 @@ class Transport:
             self.on_arm()
         return self.arm_result
 
+    def tx_data_backlog(self, scs, fin_scs=None):
+        return 0
+
 
 class State:
     def __init__(self):
