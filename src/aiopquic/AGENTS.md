@@ -326,6 +326,11 @@ does neither stops the build: drop or regenerate it.
   always has data can keep 1252; `"required"` probes ahead of data after the handshake.
   `path_quality()["send_mtu"]` reports the size. `QuicConfiguration.mtu_max` caps discovery in
   IP-level bytes (1280-1536) and is also advertised as max_udp_payload_size: set it on both ends.
+  Losses can send picoquic back to the start size, after which it probes again. Each change is
+  one `PathMtuChanged` event (`send_mtu`, `previous_send_mtu`, `path_id`, `changes`) and counts in
+  `path_quality()["send_mtu_changes"]` (last at `send_mtu_changed_us`, picoquic time). It is noticed
+  at the connection's next stream or datagram send, or at a `path_quality()` read: a connection that
+  sends nothing reports it late, and changes that undo each other in between are not seen.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;

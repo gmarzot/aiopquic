@@ -33,7 +33,7 @@ from aiopquic.quic.configuration import (
 )
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import SharedPort, worker_count
-from aiopquic.quic.connection import drain_and_route
+from aiopquic.quic.connection import _path_mtu_changed, drain_and_route
 from aiopquic._binding._transport import (
     TransportContext, WebTransportSessionState,
     FANOUT_WT_DATAGRAM, FANOUT_WT_STREAM,
@@ -58,6 +58,7 @@ _EVT_STREAM_TX_DRAINED = 15
 _EVT_STREAM_DESTROY = 17
 _EVT_WT_STREAM_DESTROY = 18
 _EVT_DATAGRAM_TX_DRAINED = 19
+_EVT_PATH_MTU_CHANGED = 23
 
 # Must match spsc_ring.h SPSC_EVT_WT_* values.
 _EVT_WT_SESSION_READY = 64
@@ -1361,6 +1362,8 @@ class WebTransportSession:
             q = self._stream_inbox.get(sid)
             if q is not None:
                 q.destroyed = True
+        elif evt_type == _EVT_PATH_MTU_CHANGED:
+            self._event_queue.put_nowait(_path_mtu_changed(sid, error_code))
 
 
 # =====================================================================
@@ -1495,6 +1498,12 @@ class _Dispatcher:
         stream_ctx_ptr = ev[6]
         if evt_type == _EVT_WT_NEW_SESSION and self._acceptor is not None:
             self._spawn_server_session(ev)
+            return
+        if evt_type == _EVT_PATH_MTU_CHANGED:
+            # A connection event: every session on the connection.
+            for session in list(self._sessions.values()):
+                if session.cnx_ptr == ev[5]:
+                    session._on_event(ev)
             return
         session = self._sessions.get(stream_ctx_ptr)
         if session is not None:

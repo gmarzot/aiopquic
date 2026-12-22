@@ -519,6 +519,8 @@ cdef extern from "c/callback.h":
         uint32_t send_mtu
         uint32_t send_mtu_max_tried
         uint8_t mtu_probe_sent
+        uint32_t send_mtu_changes
+        uint64_t send_mtu_changed_us
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -2738,7 +2740,11 @@ cdef class TransportContext:
         1252 (IPv4) or 1232 (IPv6) until an MTU probe is acked.
         `send_mtu_max_tried` bounds further probes: the size of the last
         probe lost, 0 while none was. `mtu_probe_sent`: a probe is in
-        flight.
+        flight. `send_mtu_changes` counts the changes of `send_mtu` the
+        worker noticed, at a stream or datagram send of the connection or
+        at a snapshot; `send_mtu_changed_us` is when the last was noticed
+        (picoquic time, as `time_us`; 0 before any). Each also queues a
+        `PathMtuChanged` event.
 
         Values are as of the last worker snapshot; each call asks for a
         fresh one, and any caller's request replaces it. `time_us` is the
@@ -2780,6 +2786,8 @@ cdef class TransportContext:
             'send_mtu': s.send_mtu,
             'send_mtu_max_tried': s.send_mtu_max_tried,
             'mtu_probe_sent': bool(s.mtu_probe_sent),
+            'send_mtu_changes': s.send_mtu_changes,
+            'send_mtu_changed_us': s.send_mtu_changed_us,
         }
 
     @property

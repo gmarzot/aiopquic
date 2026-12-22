@@ -195,7 +195,8 @@ class QuicConfiguration:
     # ahead of data once the handshake completes; "delayed" only once there
     # is a lot to send; "blocked" never. A lost probe counts as a lost
     # packet for congestion control. path_quality() reports the size in
-    # use (send_mtu).
+    # use (send_mtu) and counts its changes (send_mtu_changes); each change
+    # is also a PathMtuChanged event.
     pmtud: str = "basic"
     # Largest packet path MTU discovery tries, IP-level bytes: UDP payload
     # plus 28 (IPv4) or 48 (IPv6). 1280-1536; None keeps picoquic's limit,

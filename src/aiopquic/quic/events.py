@@ -80,6 +80,18 @@ class PingAcknowledged(QuicEvent):
     uid: int = 0
 
 
+@dataclass
+class PathMtuChanged(QuicEvent):
+    """The connection's packet size (UDP payload bytes) changed: an MTU
+    probe was acked, or picoquic fell back to the start size after losses.
+    Noticed at the connection's next stream or datagram send, or at a
+    `path_quality()` read; `changes` is the connection's count so far."""
+    send_mtu: int = 0
+    previous_send_mtu: int = 0
+    path_id: int = 0
+    changes: int = 0
+
+
 # ---- WebTransport events --------------------------------------------
 # Surfaced to the asyncio side from picoquic's H3+WT machinery via
 # our path callback (h3wt_callback.h). Decoupled from QuicEvent so a

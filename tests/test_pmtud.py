@@ -17,7 +17,8 @@ from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
 from aiopquic.asyncio.webtransport import connect_webtransport, serve_webtransport
 from aiopquic.quic.configuration import QuicConfiguration
-from aiopquic.quic.events import StreamDataReceived
+from aiopquic.asyncio.client import QuicClientEngine
+from aiopquic.quic.events import PathMtuChanged, StreamDataReceived
 
 try:
     from ._ports import next_port
@@ -54,14 +55,19 @@ class Echo(QuicConnectionProtocol):
     """Echoes each stream back; keeps the last instance for its path_quality."""
 
     last = None
+    all = []
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         Echo.last = self
+        Echo.all.append(self)
         self._out = {}
+        self.mtu_events = []
 
     def quic_event_received(self, event):
-        if isinstance(event, StreamDataReceived):
+        if isinstance(event, PathMtuChanged):
+            self.mtu_events.append(event)
+        elif isinstance(event, StreamDataReceived):
             self._out.setdefault(event.stream_id, bytearray()).extend(event.data)
             if event.end_stream:
                 data = bytes(self._out.pop(event.stream_id))
@@ -74,9 +80,12 @@ class Client(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self.received = bytearray()
         self.done = asyncio.get_running_loop().create_future()
+        self.mtu_events = []
 
     def quic_event_received(self, event):
-        if isinstance(event, StreamDataReceived):
+        if isinstance(event, PathMtuChanged):
+            self.mtu_events.append(event)
+        elif isinstance(event, StreamDataReceived):
             self.received.extend(event.data)
             if event.end_stream and not self.done.done():
                 self.done.set_result(None)
@@ -151,6 +160,7 @@ async def _fresh(conn):
 async def _server(scfg, path_mtu=None):
     server_port, relay_port = next_port(), next_port()
     Echo.last = None
+    Echo.all = []
     server = await serve("127.0.0.1", server_port, configuration=scfg,
                          create_protocol=Echo)
     _, relay = await asyncio.get_running_loop().create_datagram_endpoint(
@@ -429,5 +439,256 @@ async def test_webtransport_reports_send_mtu(policy, expect):
                         q["mtu_probe_sent"]) == (START, 0, False), q
             await _reach(wt, send_mtu=expect)
             await _reach(sessions[0], send_mtu=expect)
+    finally:
+        server.close()
+
+
+# -- size changes: count, time and PathMtuChanged ----------------------------
+
+def _changes(events):
+    return [(e.previous_send_mtu, e.send_mtu, e.changes, e.path_id) for e in events]
+
+
+def _assert_chain(events, q, sizes):
+    """One event per change, in order, each from the size before it: the
+    first grows from the start size; the count and size match a later read.
+    Losses through the test relay can send picoquic back to the start size
+    and grow again, so a run may hold more than one change."""
+    assert events, q
+    assert events[0].previous_send_mtu == START, _changes(events)
+    for i, e in enumerate(events):
+        assert e.changes == i + 1 and e.path_id == 0, _changes(events)
+        assert e.previous_send_mtu != e.send_mtu, _changes(events)
+        assert {e.previous_send_mtu, e.send_mtu} <= sizes, _changes(events)
+        if i:
+            assert e.previous_send_mtu == events[i - 1].send_mtu, _changes(events)
+    assert q["send_mtu_changes"] == len(events), (q, _changes(events))
+    assert q["send_mtu"] == events[-1].send_mtu, (q, _changes(events))
+
+
+async def _transfer(client, size=1024 * 1024):
+    quic = client._quic
+    payload = os.urandom(size)
+    await _send_all(quic, quic.get_next_available_stream_id(), payload)
+    await asyncio.wait_for(client.done, 15)
+    assert bytes(client.received) == payload
+
+
+@pytest.mark.parametrize("policy", ["basic", "required", "blocked"])
+async def test_change_count_starts_at_zero(policy):
+    server, relay, port = await _server(_cfg(False, policy))
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_cfg(True, policy)) as client:
+            q = client._quic.path_quality()
+            assert (q["send_mtu_changes"], q["send_mtu_changed_us"]) == (0, 0), q
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+async def test_sender_is_told_once_without_polling():
+    # The sender's own stream sends notice the change: no path_quality call
+    # until the transfer is done. The echoing server notices its own.
+    server, relay, port = await _server(_cfg(False, "required"))
+    try:
+        async with connect("127.0.0.1", port, configuration=_cfg(True, "required"),
+                           create_protocol=Client, wait_connected=False) as client:
+            await _transfer(client)
+            # Noticed by the sends alone, before the read below.
+            assert client.mtu_events[:1] == [PathMtuChanged(PEER_DEFAULT, START, 0, 1)]
+            assert Echo.last.mtu_events[:1] == [PathMtuChanged(PEER_DEFAULT, START, 0, 1)]
+            q = await _fresh(client._quic)
+            _assert_chain(client.mtu_events, q, {START, PEER_DEFAULT})
+            _assert_chain(Echo.last.mtu_events, await _fresh(Echo.last._quic),
+                          {START, PEER_DEFAULT})
+            assert 0 < q["send_mtu_changed_us"] <= q["time_us"], q
+            print(f"\n[sender] client {_changes(client.mtu_events)} "
+                  f"server {_changes(Echo.last.mtu_events)}")
+        assert relay.largest == {"client": PEER_DEFAULT, "server": PEER_DEFAULT}
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+async def test_idle_connection_change_seen_at_read():
+    # An idle connection sends nothing: the change shows at a read, once.
+    server, relay, port = await _server(_cfg(False, "required"))
+    try:
+        async with connect("127.0.0.1", port, configuration=_cfg(True, "required"),
+                           create_protocol=Client) as client:
+            quic = client._quic
+            q, _ = await _reach(quic, send_mtu=PEER_DEFAULT)
+            assert q["send_mtu_changes"] == 1, q
+            for _ in range(3):
+                await _fresh(quic)
+            assert _changes(client.mtu_events) == [(START, PEER_DEFAULT, 1, 0)]
+            assert quic.path_quality()["send_mtu_changed_us"] == q["send_mtu_changed_us"]
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+async def test_blocked_reports_no_change():
+    server, relay, port = await _server(_cfg(False, "blocked"))
+    try:
+        async with connect("127.0.0.1", port, configuration=_cfg(True, "blocked"),
+                           create_protocol=Client) as client:
+            await _transfer(client)
+            q = await _fresh(client._quic)
+            assert (q["send_mtu"], q["send_mtu_changes"], q["send_mtu_changed_us"]) \
+                == (START, 0, 0), q
+            sq = await _fresh(Echo.last._quic)
+            assert sq["send_mtu_changes"] == 0, sq
+            assert client.mtu_events == [] and Echo.last.mtu_events == []
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+@pytest.mark.parametrize("path_mtu,expect,tried",
+                         [(1300, [], 1400),
+                          (1450, [(START, 1400, 1, 0)], PEER_DEFAULT)])
+async def test_small_path_change_sequence(path_mtu, expect, tried):
+    # Lost probes change no size: 1300 keeps the start size, 1450 settles
+    # at 1400 in one change.
+    server, relay, port = await _server(_cfg(False, "required"), path_mtu)
+    try:
+        async with connect("127.0.0.1", port, configuration=_cfg(True, "required"),
+                           create_protocol=Client) as client:
+            quic = client._quic
+            await _reach(quic, send_mtu=expect[-1][1] if expect else START,
+                         mtu_probe_sent=False, send_mtu_max_tried=tried)
+            await _transfer(client)
+            q = await _fresh(quic)
+            if expect:
+                assert _changes(client.mtu_events)[:1] == expect
+                _assert_chain(client.mtu_events, q, {START, expect[0][1]})
+            else:
+                assert client.mtu_events == [] and q["send_mtu_changes"] == 0, q
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+async def test_path_shrinks_mid_connection():
+    # The path drops to 1300 after discovery: full-size losses send picoquic
+    # back to the start size, and its new probes are lost.
+    server, relay, port = await _server(_cfg(False, "required"))
+    try:
+        async with connect("127.0.0.1", port, configuration=_cfg(True, "required"),
+                           create_protocol=Client) as client:
+            quic = client._quic
+            await _reach(quic, send_mtu=PEER_DEFAULT)
+            relay.path_mtu = 1300
+            await _transfer(client, 4 * 1024 * 1024)
+            q = await _fresh(quic)
+            print(f"\n[shrink] {_changes(client.mtu_events)} {q['send_mtu']} "
+                  f"tried {q['send_mtu_max_tried']} lost {q['lost']}")
+            assert _changes(client.mtu_events) == [(START, PEER_DEFAULT, 1, 0),
+                                                   (PEER_DEFAULT, START, 2, 0)]
+            assert (q["send_mtu"], q["send_mtu_changes"]) == (START, 2), q
+    finally:
+        relay.transport.close()
+        server.close()
+
+
+async def test_two_connections_keep_their_own_counts():
+    # One client engine, one server: one connection through a 1300 path
+    # (no change), one direct (one change), on both ends.
+    server_port = next_port()
+    Echo.all = []
+    server = await serve("127.0.0.1", server_port,
+                         configuration=_cfg(False, "required"), create_protocol=Echo)
+    loop = asyncio.get_running_loop()
+    relays = []
+    for path_mtu in (1300, None):
+        port = next_port()
+        _, r = await loop.create_datagram_endpoint(
+            lambda m=path_mtu: Relay(server_port, m), local_addr=("127.0.0.1", port))
+        relays.append((port, r))
+    engine = QuicClientEngine()
+    try:
+        async with connect("127.0.0.1", relays[0][0], configuration=_cfg(True, "required"),
+                           create_protocol=Client, engine=engine) as small, \
+                connect("127.0.0.1", relays[1][0], configuration=_cfg(True, "required"),
+                        create_protocol=Client, engine=engine) as direct:
+            await _reach(direct._quic, send_mtu=PEER_DEFAULT)
+            await _reach(small._quic, send_mtu_max_tried=1400, mtu_probe_sent=False)
+            await _transfer(small)
+            await _transfer(direct)
+            qs, qd = await _fresh(small._quic), await _fresh(direct._quic)
+            assert (qs["send_mtu"], qs["send_mtu_changes"]) == (START, 0), qs
+            assert small.mtu_events == []
+            _assert_chain(direct.mtu_events, qd, {START, PEER_DEFAULT})
+            assert len(Echo.all) == 2
+            ends = {}
+            for e in Echo.all:
+                ends[e.mtu_events == []] = (e, await _fresh(e._quic))
+            assert set(ends) == {True, False}, [_changes(e.mtu_events) for e in Echo.all]
+            assert ends[True][1]["send_mtu_changes"] == 0, ends[True][1]
+            _assert_chain(ends[False][0].mtu_events, ends[False][1], {START, PEER_DEFAULT})
+    finally:
+        engine.close()
+        for _, r in relays:
+            r.transport.close()
+        server.close()
+
+
+async def _next_mtu_event(session, timeout=5.0):
+    events = session.events()
+    try:
+        async with asyncio.timeout(timeout):
+            async for ev in events:
+                if isinstance(ev, PathMtuChanged):
+                    return ev
+    finally:
+        await events.aclose()
+
+
+def _queued_mtu_events(session):
+    return [e for e in session._event_queue._queue if isinstance(e, PathMtuChanged)]
+
+
+@pytest.mark.parametrize("policy", ["blocked", "required"])
+async def test_webtransport_change_count_and_event(policy):
+    port = next_port()
+    sessions = []
+
+    async def handler(session):
+        sessions.append(session)
+        # The server session's stream sends notice the change: it is never
+        # read before its event is.
+        sid = await session.create_stream(bidir=False)
+        session.send_stream_data(sid, b"s" * 512 * 1024, end_stream=True)
+        await session._session_closed.wait()
+
+    server = await serve_webtransport(
+        "127.0.0.1", port, "/wt", handler=handler, cert_file=CERT_FILE,
+        key_file=KEY_FILE, configuration=_wt_cfg(False, policy))
+    try:
+        async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI,
+                                        ca_file=CA_FILE,
+                                        configuration=_wt_cfg(True, policy)) as wt:
+            q = wt.path_quality()
+            assert (q["send_mtu_changes"], q["send_mtu_changed_us"]) == (0, 0), q
+            await _eventually(lambda: bool(sessions))
+            if policy == "required":
+                ev = await _next_mtu_event(sessions[0])
+                assert ev == PathMtuChanged(PEER_DEFAULT, START, 0, 1)
+                q, _ = await _reach(wt, send_mtu=PEER_DEFAULT, send_mtu_changes=1)
+                assert q["send_mtu_changed_us"] > 0, q
+                ev = await _next_mtu_event(wt)
+                assert ev == PathMtuChanged(PEER_DEFAULT, START, 0, 1)
+                sq = await _fresh(sessions[0])
+                assert (sq["send_mtu"], sq["send_mtu_changes"]) == (PEER_DEFAULT, 1), sq
+                assert _queued_mtu_events(wt) == _queued_mtu_events(sessions[0]) == []
+            else:
+                await _eventually(
+                    lambda: sessions[0].path_quality()["bytes_sent"] > 512 * 1024)
+                sq, q = await _fresh(sessions[0]), await _fresh(wt)
+                assert (sq["send_mtu"], sq["send_mtu_changes"]) == (START, 0), sq
+                assert (q["send_mtu"], q["send_mtu_changes"]) == (START, 0), q
+                assert _queued_mtu_events(wt) == _queued_mtu_events(sessions[0]) == []
     finally:
         server.close()

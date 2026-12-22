@@ -1041,6 +1041,7 @@ static int aiopquic_wt_path_callback(
         }
         aiopquic_stream_ctx_t* sc = link->sc;
         aiopquic_stream_buf_t* sb = sc->tx;
+        aiopquic_send_mtu_watch(s->bridge, cnx, &sc->tx_send_mtu);
         uint32_t want = (uint32_t)length;
         /* FIN before the tail; see the raw prepare_to_send path. */
         int fin_after = aiopquic_stream_buf_fin_pending(sb);
@@ -1131,6 +1132,7 @@ static int aiopquic_wt_path_callback(
             (void)h3zero_provide_datagram_buffer(bytes, 0, 0);
             break;
         }
+        aiopquic_send_mtu_watch(s->bridge, cnx, &db->send_mtu);
         if (rec > (uint32_t)length) {
             db->head_deferred++;
             (void)h3zero_provide_datagram_buffer(bytes, 0, 1);

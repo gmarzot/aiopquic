@@ -59,6 +59,7 @@ typedef struct {
     uint64_t records_popped;    /* worker */
     uint64_t bytes_popped;      /* worker: payload bytes provided */
     uint64_t head_deferred;     /* worker: head didn't fit this packet */
+    uint32_t send_mtu;          /* worker: default path's send_mtu at the last fill */
 } aiopquic_dgram_buf_t;
 
 /* Rings allocated and not yet freed, process-wide. */

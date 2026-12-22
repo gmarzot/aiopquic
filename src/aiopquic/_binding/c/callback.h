@@ -115,6 +115,11 @@ typedef struct {
      * (peer_cert_len bytes); owned. */
     uint8_t*        peer_cert;
     uint32_t        peer_cert_len;
+    /* Default path's send_mtu as last noticed, its changes and the
+     * picoquic time of the last one. */
+    uint32_t        send_mtu_seen;
+    uint32_t        send_mtu_changes;
+    uint64_t        send_mtu_changed_us;
 } aiopquic_cnx_slot_t;
 
 /* Worker thread only. */
@@ -637,6 +642,13 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     t->slots[i].handle = handle;
     t->slots[i].peer_cert = NULL;
     t->slots[i].peer_cert_len = 0;
+    /* picoquic's first packet size for the peer's family. */
+    struct sockaddr* peer = NULL;
+    picoquic_get_peer_addr(cnx, &peer);
+    t->slots[i].send_mtu_seen = (peer != NULL && peer->sa_family == AF_INET6)
+        ? PICOQUIC_INITIAL_MTU_IPV6 : PICOQUIC_INITIAL_MTU_IPV4;
+    t->slots[i].send_mtu_changes = 0;
+    t->slots[i].send_mtu_changed_us = 0;
     if (aiopquic_cnx_index_put(&ctx->cnx_index, cnx, i) != 0) {
         t->slots[i].cnx = NULL;
         t->slots[i].handle = (void*)(uintptr_t)t->free_head;
@@ -1040,7 +1052,24 @@ typedef struct {
     uint32_t send_mtu;
     uint32_t send_mtu_max_tried;
     uint8_t mtu_probe_sent;
+    /* send_mtu changes noticed and the picoquic time of the last one. */
+    uint32_t send_mtu_changes;
+    uint64_t send_mtu_changed_us;
 } aiopquic_cnx_snapshot_t;
+
+static void aiopquic_send_mtu_note(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+                                   aiopquic_cnx_slot_t* e);
+
+/* Worker thread only. */
+static inline void aiopquic_cnx_snapshot_mtu(aiopquic_ctx_t* ctx,
+                                             picoquic_cnx_t* cnx,
+                                             aiopquic_cnx_slot_t* e,
+                                             aiopquic_cnx_snapshot_t* s) {
+    if (e == NULL || e->cnx != cnx) return;
+    aiopquic_send_mtu_note(ctx, cnx, e);
+    s->send_mtu_changes = e->send_mtu_changes;
+    s->send_mtu_changed_us = e->send_mtu_changed_us;
+}
 
 /* Worker thread only. */
 static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
@@ -1101,6 +1130,7 @@ static inline const uint8_t* aiopquic_cnx_snapshot_first(
         ? aiopquic_cnx_index_find(&ctx->cnx_index, cnx) : UINT32_MAX;
     aiopquic_cnx_slot_t* e = found != UINT32_MAX
         ? &ctx->live_cnxs.slots[found] : NULL;
+    aiopquic_cnx_snapshot_mtu(ctx, cnx, e, snap);
     if (e == NULL || e->peer_cert == NULL) {
         return (const uint8_t*)snap;
     }
@@ -1154,6 +1184,46 @@ static inline int aiopquic_rx_push(aiopquic_ctx_t* ctx,
     }
     aiopquic_notify_rx(ctx);
     return 0;
+}
+
+/* Count a change of the default path's send_mtu since the last look and
+ * queue SPSC_EVT_PATH_MTU_CHANGED. Worker thread only. */
+static __attribute__((noinline, cold)) void aiopquic_send_mtu_note(
+        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx, aiopquic_cnx_slot_t* e) {
+    picoquic_path_t* path = cnx->path[0];
+    uint32_t mtu = (uint32_t)path->send_mtu;
+    if (mtu == e->send_mtu_seen) return;
+    spsc_entry_t ev = {0};
+    ev.event_type = SPSC_EVT_PATH_MTU_CHANGED;
+    ev.cnx = e->handle;
+    ev.stream_id = path->unique_path_id;
+    e->send_mtu_changes++;
+    e->send_mtu_changed_us = picoquic_get_quic_time(cnx->quic);
+    ev.error_code = (uint64_t)e->send_mtu_changes << 32
+        | (uint64_t)(e->send_mtu_seen & 0xFFFF) << 16 | (mtu & 0xFFFF);
+    e->send_mtu_seen = mtu;
+    (void)aiopquic_rx_push(ctx, &ev, NULL, 0);
+}
+
+/* The slow half of aiopquic_send_mtu_watch. */
+static __attribute__((noinline, cold)) void aiopquic_send_mtu_seen(
+        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx, uint32_t* seen) {
+    *seen = (uint32_t)cnx->path[0]->send_mtu;
+    uint32_t i = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
+    if (i != UINT32_MAX) {
+        aiopquic_send_mtu_note(ctx, cnx, &ctx->live_cnxs.slots[i]);
+    }
+}
+
+/* A send fill's check: *seen is the stream's or datagram ring's copy of
+ * the default path's send_mtu; the connection is looked up only when it
+ * differs. Worker thread only. */
+static inline void aiopquic_send_mtu_watch(aiopquic_ctx_t* ctx,
+                                           picoquic_cnx_t* cnx,
+                                           uint32_t* seen) {
+    if (__builtin_expect((uint32_t)cnx->path[0]->send_mtu != *seen, 0)) {
+        aiopquic_send_mtu_seen(ctx, cnx, seen);
+    }
 }
 
 /* RX events whose stream_ctx is a raw-QUIC sc. Each one queued holds a
@@ -2281,6 +2351,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 (void)picoquic_provide_stream_data_buffer(bytes, 0, 0, 0);
                 return 0;
             }
+            aiopquic_send_mtu_watch(ctx, cnx, &sc->tx_send_mtu);
             uint32_t want = (uint32_t)length;
             /* FIN first: the producer sets it after publishing the
              * tail, so an acquire of a set FIN makes every byte
@@ -2413,6 +2484,9 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
             aiopquic_dgram_table_get(&ctx->dgram_table,
                                      aiopquic_cnx_handle(ctx, cnx));
         uint32_t rec = db ? aiopquic_dgram_buf_peek_len(db) : 0;
+        if (rec != 0) {
+            aiopquic_send_mtu_watch(ctx, cnx, &db->send_mtu);
+        }
         if (rec == 0) {
             (void)picoquic_provide_datagram_buffer_ex(
                 bytes, 0, picoquic_datagram_not_active);
@@ -3214,6 +3288,10 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                          * stale-cnx guard above. */
                         aiopquic_cnx_snapshot_t snap;
                         aiopquic_cnx_snapshot_fill(cnx, &snap);
+                        aiopquic_cnx_snapshot_mtu(
+                            ctx, cnx,
+                            aiopquic_cnx_slot_of(&ctx->live_cnxs, entry->cnx),
+                            &snap);
                         spsc_entry_t out = {0};
                         out.event_type = SPSC_EVT_CNX_SNAPSHOT;
                         out.cnx = entry->cnx;

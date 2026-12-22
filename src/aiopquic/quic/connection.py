@@ -45,7 +45,7 @@ from .configuration import (
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
     ProtocolNegotiated, StreamDataReceived, StreamReset,
-    StopSendingReceived, DatagramFrameReceived,
+    StopSendingReceived, DatagramFrameReceived, PathMtuChanged,
 )
 from aiopquic._binding._transport import (
     TransportContext,
@@ -93,6 +93,15 @@ _EVT_STREAM_DESTROY = 17
 _EVT_DATAGRAM_TX_DRAINED = 19
 _EVT_CNX_STACK = 20
 _EVT_CNX_DELETED = 22
+_EVT_PATH_MTU_CHANGED = 23
+
+
+def _path_mtu_changed(path_id: int, code: int) -> PathMtuChanged:
+    """PathMtuChanged from SPSC_EVT_PATH_MTU_CHANGED's fields."""
+    return PathMtuChanged(send_mtu=code & 0xFFFF,
+                          previous_send_mtu=(code >> 16) & 0xFFFF,
+                          path_id=path_id, changes=code >> 32)
+
 
 # TX event types
 _TX_STREAM_DATA = 128
@@ -551,6 +560,8 @@ class QuicConnection:
             self._datagrams_acked += 1
         elif evt_type == _EVT_DATAGRAM_LOST:
             self._datagrams_lost += 1
+        elif evt_type == _EVT_PATH_MTU_CHANGED:
+            self._events.append(_path_mtu_changed(stream_id, error_code))
         elif evt_type == _EVT_STREAM_DESTROY:
             # Stream fully retired by picoquic — drop our cached
             # pointer so the dict doesn't accumulate stale entries.
@@ -845,6 +856,8 @@ class QuicConnection:
             self._datagrams_acked += 1
         elif evt_type == _EVT_DATAGRAM_LOST:
             self._datagrams_lost += 1
+        elif evt_type == _EVT_PATH_MTU_CHANGED:
+            self._events.append(_path_mtu_changed(stream_id, error_code))
         elif evt_type == _EVT_STREAM_DESTROY:
             stream_ctx_mark_gone(stream_ctx_ptr)
             self._sc_owned.discard(stream_ctx_ptr)
@@ -1630,9 +1643,10 @@ class QuicEngine:
             return  # engine-level event, not per-cnx
         conn = self._connections.get(cnx_ptr)
         if conn is None:
-            if evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE):
+            if evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE, _EVT_PATH_MTU_CHANGED):
                 # picoquic reports a peer's close as application_close,
-                # then close: the connection left on the first.
+                # then close: the connection left on the first. A size
+                # change never creates a connection.
                 return
             conn = QuicConnection(
                 configuration=self._configuration,
