@@ -1059,7 +1059,7 @@ static int aiopquic_wt_path_callback(
             bytes, to_send, is_fin, still_active);
         if (buf && to_send > 0) {
             aiopquic_stream_buf_pop(sb, buf, to_send);
-            aiopquic_tx_data_bytes_pulled_add(to_send);
+            aiopquic_ctx_pulled(s->bridge, to_send);
             if (aiopquic_wt_debug_enabled()) {
                 fprintf(stderr, "[wt-debug] provide sid=%llu len=%u "
                         "is_fin=%d still_active=%d hex=",

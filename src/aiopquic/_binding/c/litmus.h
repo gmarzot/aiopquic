@@ -497,4 +497,115 @@ static inline int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
     return lost;
 }
 
+/* Pulled-bytes slots: writer threads add to their own contexts' slots,
+ * `shared` of them on the shared slot, and a churn thread creates,
+ * pulls on and destroys contexts, while this thread sums. Counts sums
+ * that went back or ran past the bytes to be added; *end_diff is the
+ * final sum less the first less every byte added, *sums the sums taken
+ * while writers ran. -1 on setup failure. */
+#define AIOPQUIC_PULL_LITMUS_MAXW 8
+
+typedef struct {
+    aiopquic_ctx_t* ctx;      /* NULL: the churn thread */
+    uint64_t adds;
+    uint32_t seed;
+    _Atomic(int)* go;
+    _Atomic(int) done;
+} aiopquic_pull_writer_t;
+
+static inline uint32_t aiopquic_pull_step(uint32_t* seed) {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    return 1 + *seed % 1500;
+}
+
+static inline uint64_t aiopquic_pull_writer_total(uint64_t adds, uint32_t seed) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < adds; i++) total += aiopquic_pull_step(&seed);
+    return total;
+}
+
+static void* aiopquic_pull_writer(void* arg) {
+    aiopquic_pull_writer_t* w = (aiopquic_pull_writer_t*)arg;
+    uint32_t seed = w->seed;
+    while (!atomic_load(w->go)) {}
+    if (w->ctx != NULL) {
+        for (uint64_t i = 0; i < w->adds; i++) {
+            aiopquic_ctx_pulled(w->ctx, aiopquic_pull_step(&seed));
+        }
+    } else {
+        for (uint64_t i = 0; i < w->adds; i += 64) {
+            aiopquic_ctx_t* c = aiopquic_ctx_create(16, 64, 50);
+            if (c == NULL) break;
+            for (uint64_t k = i; k < i + 64 && k < w->adds; k++) {
+                aiopquic_ctx_pulled(c, aiopquic_pull_step(&seed));
+            }
+            aiopquic_ctx_destroy(c);
+        }
+    }
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+static inline int64_t aiopquic_tx_pulled_litmus(uint32_t owned, uint32_t shared,
+                                                uint64_t adds, int64_t* end_diff,
+                                                uint64_t* sums) {
+    uint32_t nw = owned + shared;
+    if (nw + 1 > AIOPQUIC_PULL_LITMUS_MAXW) return -1;
+    aiopquic_pull_writer_t W[AIOPQUIC_PULL_LITMUS_MAXW];
+    pthread_t th[AIOPQUIC_PULL_LITMUS_MAXW];
+    uint32_t fill[AIOPQUIC_TX_PULL_SLOTS];
+    uint32_t nfill = 0;
+    _Atomic(int) go = 0;
+    memset(W, 0, sizeof(W));
+    for (uint32_t i = 0; i < owned; i++) {
+        W[i].ctx = aiopquic_ctx_create(16, 64, 50);
+    }
+    /* Fill the table so the next contexts land on the shared slot. */
+    for (;;) {
+        uint32_t s = aiopquic_tx_pull_slot_claim();
+        if (s == AIOPQUIC_TX_PULL_SHARED) break;
+        fill[nfill++] = s;
+    }
+    for (uint32_t i = owned; i < nw; i++) {
+        W[i].ctx = aiopquic_ctx_create(16, 64, 50);
+    }
+    for (uint32_t i = 0; i < nfill; i++) aiopquic_tx_pull_slot_release(fill[i]);
+    uint64_t expect = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i <= nw; i++) {
+        if (i < nw && W[i].ctx == NULL) ok = 0;
+        W[i].adds = adds;
+        W[i].seed = 0x9e3779b9u + 7919u * i;
+        W[i].go = &go;
+        expect += aiopquic_pull_writer_total(adds, W[i].seed);
+    }
+    uint32_t started = 0;
+    for (; ok && started <= nw; started++) {
+        if (pthread_create(&th[started], NULL, aiopquic_pull_writer,
+                           &W[started]) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    uint64_t first = aiopquic_tx_data_bytes_pulled_load();
+    uint64_t prev = first;
+    int64_t bad = 0;
+    atomic_store(&go, 1);
+    for (;;) {
+        int all = 1;
+        for (uint32_t i = 0; i < started; i++) all &= atomic_load(&W[i].done);
+        uint64_t sum = aiopquic_tx_data_bytes_pulled_load();
+        if (sum < prev || sum > first + expect) bad++;
+        prev = sum;
+        if (all) break;
+        (*sums)++;
+    }
+    for (uint32_t i = 0; i < started; i++) pthread_join(th[i], NULL);
+    *end_diff = (int64_t)(aiopquic_tx_data_bytes_pulled_load() - first - expect);
+    for (uint32_t i = 0; i < nw; i++) aiopquic_ctx_destroy(W[i].ctx);
+    return ok ? bad : -1;
+}
+
 #endif /* AIOPQUIC_LITMUS_H */

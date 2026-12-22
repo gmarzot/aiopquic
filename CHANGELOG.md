@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- The TX gate's pulled-bytes total is kept per transport context: a worker filling a packet no longer does an atomic add on one counter that every worker and the event loop touch, which cost more with each worker. Same gate decisions. Fix: WebTransport bytes taken into packets are counted in `prepare_to_send_pulled_bytes` (`counters`, `worker_prepare_to_send_pulled_bytes`); only raw QUIC was.
 - Fix: a WebTransport session released after h3zero freed its CONNECT stream no longer leaves a peer stream that had delivered only its header pointing at the freed session; a later reset or data on that stream read freed memory. The stream is now ended with WT_SESSION_GONE, as when CONNECT is still there.
 - `send_stream_data()` raises `StreamRingFull`, a `BufferError` from `aiopquic.exceptions`, when the stream's own ring is full. `send_stream_data_drained()` then awaits that stream's drain event alone, or on any other `BufferError` the TX event ring's, without a task per wait, and a stream wake that frees less than the write needs re-arms without retrying the send.
 - `send_stream_data_drained()` parked on a full stream ring is woken once its write fits or the ring empties, not at every pull from the ring: a writer that keeps the ring full is woken once or twice per write instead of up to once a packet. Other wakes (`set_tx_data_drain_pending()`, a plain `send_stream_data()` that found the ring full) still fire on the next pull.

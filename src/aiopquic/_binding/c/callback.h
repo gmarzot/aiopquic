@@ -610,6 +610,7 @@ typedef struct {
      * the AIOPQUIC_DRAIN_FAULT_* kinds in drain_push_fault_kinds. */
     _Atomic(uint32_t) drain_push_faults;
     _Atomic(uint32_t) drain_push_fault_kinds;
+    uint32_t        tx_pull_slot;            /* aiopquic_tx_pull_slots index */
 } aiopquic_ctx_t;
 
 #define AIOPQUIC_DRAIN_FAULT_NEXT 1u
@@ -979,8 +980,22 @@ static inline aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
 #endif
     pthread_mutex_init(&ctx->start_lock, NULL);
     pthread_cond_init(&ctx->start_cond, NULL);
+    ctx->tx_pull_slot = aiopquic_tx_pull_slot_claim();
 
     return ctx;
+}
+
+/* Give the pulled-bytes slot back once the worker is joined for good; a
+ * later pull, if any, lands on the shared slot. */
+static inline void aiopquic_ctx_release_pull_slot(aiopquic_ctx_t* ctx) {
+    aiopquic_tx_pull_slot_release(ctx->tx_pull_slot);
+    ctx->tx_pull_slot = AIOPQUIC_TX_PULL_SHARED;
+}
+
+/* Bytes the worker took from an sc->tx ring into a packet. */
+static inline void aiopquic_ctx_pulled(aiopquic_ctx_t* ctx, uint32_t n) {
+    ctx->worker_prepare_to_send_pulled_bytes += n;
+    aiopquic_tx_pulled_add(ctx->tx_pull_slot, n);
 }
 
 /* Close the wake fds and mark them closed (-1), so a later close cannot
@@ -1030,6 +1045,7 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
                 free(ctx->alpn_list[i]);
             free(ctx->alpn_list);
         }
+        aiopquic_ctx_release_pull_slot(ctx);
         free(ctx);
     }
 }
@@ -2412,8 +2428,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 bytes, to_send, is_fin, is_still_active);
             if (buf && to_send > 0) {
                 aiopquic_stream_buf_pop(sb, buf, to_send);
-                ctx->worker_prepare_to_send_pulled_bytes += to_send;
-                aiopquic_tx_data_bytes_pulled_add(to_send);
+                aiopquic_ctx_pulled(ctx, to_send);
             } else {
                 /* prepare_to_send invoked with no bytes to pull —
                  * either sc->tx empty (worker faster than producer)

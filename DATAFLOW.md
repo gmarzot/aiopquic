@@ -149,7 +149,8 @@ Latency contributed by a queue = its depth ÷ drain rate.
 Sender-side mirror of QUIC's receive-side model:
 `tx_max_inflight_bytes` ↔ MAX_STREAM_DATA, `tx_max_queued_bytes` ↔
 MAX_DATA. Aggregate counters:
-`tx_data_bytes_pushed/pulled/discarded` (`stream_ctx.h`);
+`tx_data_bytes_pushed/pulled/discarded` (`stream_ctx.h`; pulled is one
+single-writer slot per transport context, summed on read);
 `discarded` credits bytes abandoned at stream teardown so the gate
 cannot drift.
 

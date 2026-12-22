@@ -29,6 +29,7 @@
 
 #include "stream_buf.h"
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
@@ -179,35 +180,91 @@ static inline void aiopquic_chunks_alive_inc(void) {
 /* Aggregate TX data-ring byte flow (process-wide). pushed is
  * incremented by the Cython push sites (asyncio thread) on every
  * successful sc->tx commit; pulled by the worker prepare/provide
- * drain paths (single writer per transport worker thread);
+ * drain paths (one counter per transport context, below);
  * discarded by stream_ctx final-free when an sc->tx ring still
  * holds bytes (reset/abandon — those bytes will never be pulled).
  * Live queued bytes across all streams and transports:
  *   queued = pushed - pulled - discarded
- * This is the O(1) primitive behind the aiopquic aggregate TX gate
+ * This is the primitive behind the aiopquic aggregate TX gate
  * (QuicConfiguration.tx_max_queued_bytes). Per-stream caps are
  * structurally bypassed by short-stream churn — each fresh stream
  * resets the per-stream budget — so saturation hardening needs an
  * aggregate measure that survives stream rollover. */
 static _Atomic(uint64_t) aiopquic_cnt_tx_data_bytes_pushed = 0;
-static _Atomic(uint64_t) aiopquic_cnt_tx_data_bytes_pulled = 0;
 static _Atomic(uint64_t) aiopquic_cnt_tx_data_bytes_discarded = 0;
+
+/* Pulled bytes, one slot per transport context, each on its own
+ * 128-byte line (Apple Silicon's line; on x86 the pair the adjacent-line
+ * prefetcher fetches together). The context's worker is the only writer,
+ * so a pull is a plain load and store. Contexts beyond the table share
+ * the last slot with atomic adds. A slot keeps its total when released
+ * and its next owner adds to it, so the sum never goes back. */
+#define AIOPQUIC_TX_PULL_SLOTS 64
+#define AIOPQUIC_TX_PULL_SHARED AIOPQUIC_TX_PULL_SLOTS
+typedef struct {
+    _Alignas(128) _Atomic(uint64_t) v;
+} aiopquic_tx_pull_slot_t;
+static aiopquic_tx_pull_slot_t aiopquic_tx_pull_slots[AIOPQUIC_TX_PULL_SLOTS + 1];
+/* Slots the reader sums: one past the highest ever claimed. */
+static _Atomic(uint32_t) aiopquic_tx_pull_hi = 0;
+static uint64_t aiopquic_tx_pull_owned = 0;   /* under the lock */
+static pthread_mutex_t aiopquic_tx_pull_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t aiopquic_tx_pull_slot_claim(void) {
+    uint32_t i = AIOPQUIC_TX_PULL_SHARED;
+    pthread_mutex_lock(&aiopquic_tx_pull_lock);
+    if (~aiopquic_tx_pull_owned) {
+        i = (uint32_t)__builtin_ctzll(~aiopquic_tx_pull_owned);
+        aiopquic_tx_pull_owned |= 1ULL << i;
+    }
+    if (i + 1 > atomic_load_explicit(&aiopquic_tx_pull_hi,
+                                     memory_order_relaxed)) {
+        atomic_store_explicit(&aiopquic_tx_pull_hi, i + 1,
+                              memory_order_release);
+    }
+    pthread_mutex_unlock(&aiopquic_tx_pull_lock);
+    return i;
+}
+
+/* Only once the owner's worker has stopped for good. */
+static inline void aiopquic_tx_pull_slot_release(uint32_t i) {
+    if (i >= AIOPQUIC_TX_PULL_SLOTS) return;
+    pthread_mutex_lock(&aiopquic_tx_pull_lock);
+    aiopquic_tx_pull_owned &= ~(1ULL << i);
+    pthread_mutex_unlock(&aiopquic_tx_pull_lock);
+}
+
+/* The slot owner's worker only. */
+static inline void aiopquic_tx_pulled_add(uint32_t slot, uint64_t n) {
+    _Atomic(uint64_t)* v = &aiopquic_tx_pull_slots[slot].v;
+    if (__builtin_expect(slot != AIOPQUIC_TX_PULL_SHARED, 1)) {
+        atomic_store_explicit(
+            v, atomic_load_explicit(v, memory_order_relaxed) + n,
+            memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(v, n, memory_order_relaxed);
+    }
+}
 
 static inline void aiopquic_tx_data_bytes_pushed_add(uint64_t n) {
     atomic_fetch_add_explicit(&aiopquic_cnt_tx_data_bytes_pushed, n,
-                               memory_order_relaxed);
-}
-static inline void aiopquic_tx_data_bytes_pulled_add(uint64_t n) {
-    atomic_fetch_add_explicit(&aiopquic_cnt_tx_data_bytes_pulled, n,
                                memory_order_relaxed);
 }
 static inline uint64_t aiopquic_tx_data_bytes_pushed_load(void) {
     return atomic_load_explicit(&aiopquic_cnt_tx_data_bytes_pushed,
                                  memory_order_relaxed);
 }
+/* Every slot only grows, so the sum trails the true total by the pulls
+ * in progress and never leads it. */
 static inline uint64_t aiopquic_tx_data_bytes_pulled_load(void) {
-    return atomic_load_explicit(&aiopquic_cnt_tx_data_bytes_pulled,
-                                 memory_order_relaxed);
+    uint32_t hi = atomic_load_explicit(&aiopquic_tx_pull_hi,
+                                       memory_order_acquire);
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < hi; i++) {
+        sum += atomic_load_explicit(&aiopquic_tx_pull_slots[i].v,
+                                    memory_order_relaxed);
+    }
+    return sum;
 }
 static inline uint64_t aiopquic_tx_data_bytes_discarded_load(void) {
     return atomic_load_explicit(&aiopquic_cnt_tx_data_bytes_discarded,

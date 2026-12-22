@@ -458,12 +458,15 @@ cdef extern from "c/callback.h":
         uint64_t cnt_chain_promotes
         uint64_t cnt_chain_preempts
         uint64_t cnt_chain_drops
+        uint32_t tx_pull_slot
 
     aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
                                           uint32_t rx_cap,
                                           uint32_t low_water_pct)
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
     void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
+    void aiopquic_ctx_release_pull_slot(aiopquic_ctx_t* ctx)
+    void aiopquic_ctx_pulled(aiopquic_ctx_t* ctx, uint32_t n)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
     int aiopquic_client_auth_install(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
                                      const char* ca_file, int optional)
@@ -858,10 +861,11 @@ def check_congestion_control_options(options, name):
 def tx_data_bytes_queued():
     """Process-wide bytes committed to per-stream sc->tx data rings
     and not yet pulled by a picoquic worker (nor discarded at stream
-    teardown): pushed - pulled - discarded, three relaxed atomic
-    loads. The O(1) primitive behind the aggregate TX gate — bounds
-    producer run-ahead that per-stream caps can't see because
-    short-stream churn resets the per-stream budget every rollover."""
+    teardown): pushed - pulled - discarded, from relaxed loads; pulled
+    sums one counter per transport context. The primitive behind the
+    aggregate TX gate — bounds producer run-ahead that per-stream caps
+    can't see because short-stream churn resets the per-stream budget
+    every rollover."""
     return aiopquic_tx_data_bytes_queued()
 
 
@@ -2126,6 +2130,7 @@ cdef class TransportContext:
         # After picoquic_free: its close callbacks still write the wake fd.
         if ran and self._ctx is not NULL:
             aiopquic_ctx_close_wake(self._ctx)
+            aiopquic_ctx_release_pull_slot(self._ctx)
         self._started = False
 
     @property
@@ -2194,7 +2199,8 @@ cdef class TransportContext:
             or rx_overflow_depth_now) while asyncio sleeps: a lost RX wake.
             loop_callbacks still moving: the worker is running
           prepare_to_send_calls vs prepare_to_send_pulled_bytes: worker
-            actually drained sc->tx vs ran with nothing to send
+            actually drained sc->tx vs ran with nothing to send (calls
+            count raw QUIC only; pulled bytes include WebTransport)
           last_tx_event_ring_arm_ns > last_tx_event_ring_fire_ns: an arm without
             matching fire is currently pending (still in flight or lost)
         """
@@ -4617,10 +4623,23 @@ cdef class TransportContext:
 
     @property
     def worker_prepare_to_send_pulled_bytes(self):
-        """Worker thread: cumulative bytes pulled from sc->tx rings via
-        prepare_to_send. Should equal total bytes Python pushed across
-        all streams once everything is drained."""
+        """Worker thread: cumulative bytes pulled from sc->tx rings into
+        packets, raw QUIC and WebTransport. Should equal total bytes
+        Python pushed across all streams once everything is drained."""
         return self._ctx.worker_prepare_to_send_pulled_bytes
+
+    @property
+    def _tx_pull_slot(self):
+        """Index of this context's pulled-bytes slot; 64 is the shared
+        one (test only)."""
+        return self._ctx.tx_pull_slot
+
+    def _tx_pulled_add(self, uint32_t n):
+        """Count n bytes pulled on this context, as its worker does; only
+        while no worker runs (test only)."""
+        if self._started:
+            raise RuntimeError("the worker owns the counter")
+        aiopquic_ctx_pulled(self._ctx, n)
 
     @property
     def worker_rx_event_drops(self):
@@ -6102,6 +6121,23 @@ cdef extern from "c/litmus.h":
     int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
                                 uint64_t* classes) nogil
     int AIOPQUIC_LITMUS_CLASSES
+    int64_t aiopquic_tx_pulled_litmus(uint32_t owned, uint32_t shared,
+                                      uint64_t adds, int64_t* end_diff,
+                                      uint64_t* sums) nogil
+
+
+def _tx_pulled_litmus(uint32_t owned, uint32_t shared, uint64_t adds):
+    """Sum the pulled-bytes slots while owned + shared writer threads and
+    a context churn thread add adds pulls each. Returns (bad sums, final
+    sum less first less bytes added, sums taken while writers ran); needs
+    no other worker running in the process (test only)."""
+    cdef int64_t bad, diff = 0
+    cdef uint64_t sums = 0
+    with nogil:
+        bad = aiopquic_tx_pulled_litmus(owned, shared, adds, &diff, &sums)
+    if bad < 0:
+        raise MemoryError("litmus setup failed")
+    return bad, diff, sums
 
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
