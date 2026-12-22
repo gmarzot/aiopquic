@@ -34,11 +34,12 @@ from aiopquic.quic.configuration import (
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
 from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.quic.connection import drain_and_route
+from aiopquic.exceptions import StreamRingFull
 from aiopquic._binding._transport import (
     TransportContext, WebTransportSessionState,
     FANOUT_WT_DATAGRAM, FANOUT_WT_STREAM,
-    dgram_ring_mark_closed, stream_ctx_mark_gone,
-    tx_data_bytes_queued,
+    dgram_ring_mark_closed, stream_buf_free, stream_ctx_get_tx,
+    stream_ctx_mark_gone, tx_data_bytes_queued,
 )
 from aiopquic.quic.events import (
     WebTransportSessionRefused,
@@ -647,10 +648,11 @@ class WebTransportSession:
           - send: atomic push to sc->tx + MARK_ACTIVE under one GIL hold.
           - soft post-send yield: `await asyncio.sleep(0)` when
             `tx_event_ring_fill > soft_yield_at` (default 0.5).
-          - BufferError retry: await whichever drain event the Cython
-            side armed (sc->tx-full arms per-stream event; TX-ring-full
-            arms connection-global event). asyncio.wait FIRST_COMPLETED
-            on both wakes us on whichever fires.
+          - BufferError retry: await the one drain event the failed
+            send armed: the stream's event on StreamRingFull, the
+            connection-global ring event otherwise. After a stream
+            wake that freed less than len(data), re-arm and wait again
+            without retrying the send.
 
         Application-level policies (byte budgets, fairness) belong
         above this layer. The canonical per-stream byte-budget
@@ -665,6 +667,8 @@ class WebTransportSession:
         """
         sc_event = self.get_tx_data_drain_event(stream_id)
         ring_event = self._transport.tx_event_ring_drain_event
+        need = len(data) if data else 0
+        refill = False
         while True:
             # Close-time guard: SESSION_CLOSED / per-stream-terminal
             # handlers set every drain event explicitly to unpark
@@ -674,6 +678,22 @@ class WebTransportSession:
             # caller. Return cleanly instead.
             if self.session_closed:
                 return
+            # A stream wake that freed less than the write needs: re-arm
+            # (clear-arm-recheck) and wait again instead of a failing send.
+            # A gone stream has no sc and falls through to the send.
+            if refill:
+                refill = False
+                sc = self._stream_tx_ctxs.get(stream_id, 0)
+                tx = stream_ctx_get_tx(sc) if sc else 0
+                if tx and stream_buf_free(tx) < need:
+                    sc_event.clear()
+                    self._transport.set_tx_data_drain_pending(sc)
+                    if stream_buf_free(tx) < need:
+                        await sc_event.wait()
+                        if self.session_closed:
+                            return
+                        refill = True
+                        continue
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
             # event, NOT the per-stream sc->tx event (which is only
@@ -699,25 +719,18 @@ class WebTransportSession:
                 if self.tx_event_ring_fill() > soft_yield_at:
                     await asyncio.sleep(0)
                 return
+            except StreamRingFull:
+                # The send armed only sc->tx_drain_pending.
+                wake = sc_event
             except BufferError:
-                # Cython side armed the appropriate signal:
-                # - sc->tx full → per-stream sc->tx_drain_pending
-                # - TX event ring full → connection-global tx_event_ring_drain_pending
-                # Events were cleared BEFORE the call so no lost wakeup.
-                sc_wait = asyncio.create_task(sc_event.wait())
-                ring_wait = asyncio.create_task(ring_event.wait())
-                try:
-                    await asyncio.wait(
-                        [sc_wait, ring_wait],
-                        return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in (sc_wait, ring_wait):
-                        task.cancel()
-                    await asyncio.gather(sc_wait, ring_wait, return_exceptions=True)
-                # Re-check close after the wait — the session-close
-                # handler may have set our events to unpark us cleanly.
-                if self.session_closed:
-                    return
+                # The send armed only tx_event_ring_drain_pending.
+                wake = ring_event
+            await wake.wait()
+            # Re-check close after the wait — the session-close
+            # handler may have set our events to unpark us cleanly.
+            if self.session_closed:
+                return
+            refill = wake is sc_event
 
     def reset_stream(self, stream_id: int, error_code: int = 0,
                      reliable_size: int = 0) -> None:

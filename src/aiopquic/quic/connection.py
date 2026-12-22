@@ -10,6 +10,8 @@ import os
 from collections import deque
 from enum import IntEnum
 
+from aiopquic.exceptions import StreamRingFull
+
 logger = logging.getLogger(__name__)
 
 
@@ -930,7 +932,7 @@ class QuicConnection:
                 f"TX event ring full (stream={stream_id})"
             )
         if rc == 2:
-            raise BufferError(
+            raise StreamRingFull(
                 f"per-stream send ring full "
                 f"(stream={stream_id}, need={len(data) if data else 0})"
             )
@@ -968,10 +970,11 @@ class QuicConnection:
           - send: atomic push to sc->tx + MARK_ACTIVE under one GIL hold.
           - soft post-send yield: await asyncio.sleep(0) when
             tx_event_ring_fill > soft_yield_at (default 0.5).
-          - BufferError retry: await whichever drain event the Cython
-            side armed (sc->tx-full arms per-stream event; TX-ring-full
-            arms connection-global event). asyncio.wait FIRST_COMPLETED
-            on both wakes us on whichever fires.
+          - BufferError retry: await the one drain event the failed
+            send armed: the stream's event on StreamRingFull, the
+            connection-global ring event otherwise. After a stream
+            wake that freed less than len(data), re-arm and wait again
+            without retrying the send.
 
         Application-level policies (byte budgets, fairness) belong
         above this layer. The canonical per-stream byte-budget
@@ -1026,6 +1029,8 @@ class QuicConnection:
         # on the loop, so none can arrive between BufferError and creation.
         sc_event = self._stream_tx_drain_events.get(stream_id)
         ring_event = self._transport.tx_event_ring_drain_event
+        need = len(data) if data else 0
+        refill = False
         while True:
             # Close-time guard: _EVT_CLOSE / _EVT_APP_CLOSE handlers
             # set every per-stream event and the ring event explicitly
@@ -1047,6 +1052,21 @@ class QuicConnection:
             if (sc_event is not None
                     and self._stream_tx_drain_events.get(stream_id) is not sc_event):
                 raise ConnectionError(f"stream {stream_id} is gone")
+            # A stream wake that freed less than the write needs: re-arm
+            # (clear-arm-recheck) and wait again instead of a failing send.
+            if refill:
+                refill = False
+                sc = self._stream_ctxs.get(stream_id, 0)
+                tx = stream_ctx_get_tx(sc) if sc else 0
+                if tx and stream_buf_free(tx) < need:
+                    sc_event.clear()
+                    self._transport.set_tx_data_drain_pending(sc)
+                    if stream_buf_free(tx) < need:
+                        await sc_event.wait()
+                        if self._closed:
+                            return
+                        refill = True
+                        continue
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
             # event, NOT the per-stream sc->tx event (which is only
@@ -1073,27 +1093,20 @@ class QuicConnection:
                 if self.tx_event_ring_fill() > soft_yield_at:
                     await asyncio.sleep(0)
                 return
-            except BufferError:
-                # Cython side armed the appropriate signal:
-                # - sc->tx full → per-stream sc->tx_drain_pending
-                # - TX event ring full → connection-global tx_event_ring_drain_pending
-                # Events were cleared BEFORE the call so no lost wakeup.
+            except StreamRingFull:
+                # The send armed only sc->tx_drain_pending.
                 if sc_event is None:
                     sc_event = self.get_tx_data_drain_event(stream_id)
-                sc_wait = asyncio.create_task(sc_event.wait())
-                ring_wait = asyncio.create_task(ring_event.wait())
-                try:
-                    await asyncio.wait(
-                        [sc_wait, ring_wait],
-                        return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in (sc_wait, ring_wait):
-                        task.cancel()
-                    await asyncio.gather(sc_wait, ring_wait, return_exceptions=True)
-                # Re-check close after the wait — the close handler
-                # may have set our events to unpark us cleanly.
-                if self._closed:
-                    return
+                wake = sc_event
+            except BufferError:
+                # The send armed only tx_event_ring_drain_pending.
+                wake = ring_event
+            await wake.wait()
+            # Re-check close after the wait — the close handler
+            # may have set our events to unpark us cleanly.
+            if self._closed:
+                return
+            refill = wake is sc_event
 
     def send_datagram_frame(self, data: bytes) -> int:
         """Queue one datagram for the pull-model send path.
