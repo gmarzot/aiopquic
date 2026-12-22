@@ -2,12 +2,14 @@
 once its write fits, not at every pull from the ring: the worker's rule on
 real stream rings, then over raw QUIC and WebTransport connections."""
 import asyncio
+import gc
 import io
 import os
 
 import pytest
 
 from aiopquic._binding._transport import (
+    DRAIN_FAULT_FULL, DRAIN_FAULT_NEED, DRAIN_FAULT_NEXT, DRAIN_FAULT_OWED,
     TransportContext, _drain_push_faults, _tx_drain_take, stream_buf_free,
     stream_buf_pop_to_bytes,
     stream_buf_set_fin, stream_buf_used, stream_ctx_create, stream_ctx_destroy,
@@ -17,8 +19,8 @@ from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
 from aiopquic.asyncio.webtransport import (
-    WebTransportError, WebTransportSession, connect_webtransport,
-    serve_webtransport)
+    WebTransportClient, WebTransportError, WebTransportSession,
+    connect_webtransport, serve_webtransport)
 from aiopquic.exceptions import StreamRingFull
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import (
@@ -515,19 +517,54 @@ async def test_refused_wake_is_posted_without_another_pull(kind):
     async with STACKS[kind]() as s:
         sid = await s.stream()
         blocks = _blocks(6, 6, RING)
-        _drain_push_faults(len(blocks))
+        t = s.conn._transport
+        _drain_push_faults(t, len(blocks), DRAIN_FAULT_NEED)
         try:
             for b in blocks:
                 await asyncio.wait_for(
                     s.conn.send_stream_data_drained(sid, b), 10)
         finally:
-            left = _drain_push_faults(0)
+            left = _drain_push_faults(t, 0)
         await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
         await s.wait_fins(1)
         assert bytes(s.got[sid]) == b"".join(blocks)
         posted = s.conn._transport.counters["drain_owed_posted"]
         assert left < len(blocks) and posted >= len(blocks) - left, (
             left, posted)
+
+
+@needs_certs
+@pytest.mark.parametrize("arm", ["full", "next"])
+@pytest.mark.parametrize("kind", sorted(STACKS))
+async def test_refused_next_pull_wake_is_posted(kind, arm):
+    """A refused FULL or NEXT wake is posted the same way: a plain send's
+    waiter, or a byte budget's, still wakes."""
+    async with STACKS[kind]() as s:
+        sid = await s.stream()
+        t = s.conn._transport
+        ev = s.conn.get_tx_data_drain_event(sid)
+        ev.clear()
+        _drain_push_faults(
+            t, 1, DRAIN_FAULT_FULL if arm == "full" else DRAIN_FAULT_NEXT)
+        try:
+            s.conn.send_stream_data(sid, bytes(RING))
+            if arm == "full":
+                for _ in range(64):
+                    try:
+                        s.conn.send_stream_data(sid, bytes(16 * 1024))
+                    except StreamRingFull:
+                        break
+                else:
+                    raise AssertionError("stream ring never filled")
+            else:
+                s.conn.set_tx_data_drain_pending(sid)
+                assert s.conn.tx_data_ring_used(sid) > 0
+            await asyncio.wait_for(ev.wait(), 10)
+        finally:
+            left = _drain_push_faults(t, 0)
+        assert left == 0 and t.counters["drain_owed_posted"] >= 1
+        await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
+        await s.wait_fins(1)
 
 
 @needs_certs
@@ -758,6 +795,90 @@ async def test_raw_parked_need_wakes_on_stream_and_connection_end(event):
                     await asyncio.wait_for(writer, 5)
     finally:
         peer.stop()
+
+
+ALL_DRAIN_FAULTS = (DRAIN_FAULT_NEXT | DRAIN_FAULT_FULL | DRAIN_FAULT_NEED
+                    | DRAIN_FAULT_OWED)
+
+
+async def _hold_owed_wake(conn, sid, sc_of):
+    """Arm a next-pull wake on a stream with bytes queued, and refuse every
+    push of it, so it stays owed."""
+    t = conn._transport
+    _drain_push_faults(t, 1 << 30, ALL_DRAIN_FAULTS)
+    conn.send_stream_data(sid, bytes(RING))
+    conn.set_tx_data_drain_pending(sid)
+    sc = sc_of(sid)
+    await _until(lambda: t.stream_counters(sc)["drain_dropped"] >= 1)
+    assert t.counters["drain_owed_dropped"] == 0
+
+
+@needs_certs
+@pytest.mark.parametrize("end", ["close", "peer_close"])
+async def test_raw_owed_wake_is_dropped_with_its_connection(end):
+    """An owed wake whose connection closes here, or is closed by the peer
+    and deleted, is forgotten with its stream reference; it is never
+    posted."""
+    port = next_port()
+    peer, peer_handle = await _stalled_peer(port)
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_raw_client_cfg()) as client:
+            handle = await peer_handle()
+            q = client._quic
+            t = q._transport
+            sid = q.get_next_available_stream_id(is_unidirectional=True)
+            try:
+                await _hold_owed_wake(q, sid, lambda s: q._stream_ctxs.get(s, 0))
+                if end == "close":
+                    q.close()
+                else:
+                    peer.push_tx_event(_TX_CLOSE, 0, cnx_ptr=handle)
+                    peer.wake_up()
+                await _until(lambda: t.counters["drain_owed_dropped"] == 1)
+            finally:
+                _drain_push_faults(t, 0)
+            assert t.counters["drain_owed_posted"] == 0
+    finally:
+        peer.stop()
+
+
+@needs_certs
+async def test_wt_owed_wake_is_dropped_with_its_session():
+    """An owed wake of a WebTransport session is forgotten when the session
+    is released, before the session is freed, while its connection lives;
+    it is never posted."""
+    port = next_port()
+
+    async def handler(session):
+        async for _ in session.events():
+            pass
+
+    server = await serve_webtransport(
+        "127.0.0.1", port, "/wt", handler=handler, cert_file=CERT_FILE,
+        key_file=KEY_FILE)
+    t = TransportContext()
+    t.start(is_client=True, alpn="h3", ca_file=CA_FILE)
+    try:
+        try:
+            wt = WebTransportClient(t, "127.0.0.1", port, "/wt", sni=SNI)
+            await wt.open(timeout=5.0)
+            wt.stream_ring_cap = RING
+            sid = await wt.create_stream(bidir=False)
+            await _hold_owed_wake(wt, sid,
+                                  lambda s: wt._stream_tx_ctxs.get(s, 0))
+            # Freeing the session's state releases it on the worker.
+            await wt.detach()
+            wt = None
+            gc.collect()
+            await _until(lambda: t.counters["drain_owed_released"] == 1)
+        finally:
+            _drain_push_faults(t, 0)
+        assert t.counters["drain_owed_dropped"] == 0
+        assert t.counters["drain_owed_posted"] == 0
+    finally:
+        t.stop()
+        server.close()
 
 
 def _dump_line(t, sid, sc):

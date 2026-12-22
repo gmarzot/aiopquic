@@ -24,6 +24,7 @@ enum {
     AIOPQUIC_LITMUS_TX_NEED = 7,     /* full send + need arm vs worker pulls */
     AIOPQUIC_LITMUS_TX_REFILL = 8,   /* need re-arm + recheck vs worker pulls */
     AIOPQUIC_LITMUS_TX_MIXED = 9,    /* NEXT arm over a parked need vs put-back */
+    AIOPQUIC_LITMUS_TX_TWO = 10,     /* a second writer's full send over a parked need */
 };
 
 /* Write size of the need rounds; the worker frees it in two pulls of
@@ -75,6 +76,7 @@ typedef struct {
     int woke;       /* producer posted a wake itself */
     uint64_t lost;
     uint32_t pseed, cseed;      /* skew seeds inside a side's race */
+    uint64_t round;
     uint32_t pcls, ccls;        /* outcome bits of the round, per side */
     uint64_t classes[AIOPQUIC_LITMUS_CLASSES];
 } aiopquic_litmus_t;
@@ -150,7 +152,8 @@ static inline void aiopquic_litmus_setup(aiopquic_litmus_t* L) {
     case AIOPQUIC_LITMUS_TX_DRAIN:
     case AIOPQUIC_LITMUS_TX_NEED:
     case AIOPQUIC_LITMUS_TX_REFILL:
-    case AIOPQUIC_LITMUS_TX_MIXED: {
+    case AIOPQUIC_LITMUS_TX_MIXED:
+    case AIOPQUIC_LITMUS_TX_TWO: {
         uint8_t fill[64] = {0};
         uint8_t tmp[64];
         uint32_t left = aiopquic_stream_buf_used(L->sc->tx);
@@ -163,10 +166,17 @@ static inline void aiopquic_litmus_setup(aiopquic_litmus_t* L) {
             (void)aiopquic_stream_buf_push(L->sc->tx, fill,
                                            f < sizeof(fill) ? f : (uint32_t)sizeof(fill));
         }
-        /* TX_MIXED: a writer is parked with its need armed. */
-        atomic_store(&L->sc->tx_drain_pending,
-                     L->kind == AIOPQUIC_LITMUS_TX_MIXED
-                         ? AIOPQUIC_LITMUS_NEED : 0);
+        /* TX_MIXED, TX_TWO: a writer is parked with its need armed;
+         * every other TX_REFILL round, one whose need is larger. */
+        uint32_t parked = 0;
+        if (L->kind == AIOPQUIC_LITMUS_TX_MIXED
+                || L->kind == AIOPQUIC_LITMUS_TX_TWO) {
+            parked = AIOPQUIC_LITMUS_NEED;
+        } else if (L->kind == AIOPQUIC_LITMUS_TX_REFILL && (L->round & 1)) {
+            parked = 2 * AIOPQUIC_LITMUS_NEED;
+        }
+        atomic_store(&L->sc->tx_drain_pending, parked);
+        L->round++;
         break;
     }
     case AIOPQUIC_LITMUS_TX_RING:
@@ -247,6 +257,22 @@ static inline void aiopquic_litmus_produce(aiopquic_litmus_t* L) {
         L->pcls |= 1u << (L->waits ? AIOPQUIC_LITMUS_C_WAITS
                                    : AIOPQUIC_LITMUS_C_SAW_PULL);
         break;
+    case AIOPQUIC_LITMUS_TX_TWO: {
+        /* A second writer's whole-ring write: its full send, then its
+         * need in place of that send's FULL. */
+        uint8_t b[64] = {0};
+        uint32_t cap = L->sc->tx->capacity;
+        if (aiopquic_stream_ctx_send_data(L->sc, b, cap, cap, 0) == 0) {
+            aiopquic_litmus_skew(&L->pseed);
+            L->pcls |= 1u << (aiopquic_stream_ctx_tx_drain_size_full(L->sc, cap)
+                              ? AIOPQUIC_LITMUS_C_SIZE_WON
+                              : AIOPQUIC_LITMUS_C_SIZE_LOST);
+            L->waits = 1;
+        }
+        L->pcls |= 1u << (L->waits ? AIOPQUIC_LITMUS_C_WAITS
+                                   : AIOPQUIC_LITMUS_C_SAW_PULL);
+        break;
+    }
     case AIOPQUIC_LITMUS_TX_MIXED:
         /* A byte budget's next-drain arm over the parked need. */
         aiopquic_set_tx_data_drain_pending(L->sc);
@@ -308,7 +334,8 @@ static inline int aiopquic_litmus_consume(aiopquic_litmus_t* L) {
     }
     case AIOPQUIC_LITMUS_TX_NEED:
     case AIOPQUIC_LITMUS_TX_REFILL:
-    case AIOPQUIC_LITMUS_TX_MIXED: {
+    case AIOPQUIC_LITMUS_TX_MIXED:
+    case AIOPQUIC_LITMUS_TX_TWO: {
         /* Two pulls, each followed by the worker's take and, for a need
          * not due, its put-back (aiopquic_stream_ctx_tx_drain_due, with a
          * skew before the put-back): only the second frees the need. */
@@ -373,6 +400,10 @@ static inline int aiopquic_litmus_check(aiopquic_litmus_t* L, int c) {
     case AIOPQUIC_LITMUS_TX_REFILL:
     case AIOPQUIC_LITMUS_DGRAM:
         return L->waits && !(c & 1);
+    case AIOPQUIC_LITMUS_TX_TWO:
+        /* The second pull frees the parked writer's need: the second
+         * writer's larger one must not have taken its place. */
+        return !(c & 1);
     case AIOPQUIC_LITMUS_TX_MIXED:
         /* The second pull frees the need, so the parked writer is lost
          * too when nothing fired and nothing stays armed. */

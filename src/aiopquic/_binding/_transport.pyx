@@ -449,6 +449,8 @@ cdef extern from "c/callback.h":
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
         uint64_t cnt_drain_owed_posted
+        uint64_t cnt_drain_owed_dropped
+        uint64_t cnt_drain_owed_released
         uint64_t worker_set_chain_applied
         uint64_t worker_set_chain_rejected
         uint64_t worker_set_chain_last_err
@@ -2224,6 +2226,8 @@ cdef class TransportContext:
             'live_cnxs': self._ctx.live_cnxs.live,
             'tx_park_kept_active': self._ctx.cnt_tx_park_kept_active,
             'drain_owed_posted': self._ctx.cnt_drain_owed_posted,
+            'drain_owed_dropped': self._ctx.cnt_drain_owed_dropped,
+            'drain_owed_released': self._ctx.cnt_drain_owed_released,
             'tx_mark_active_skipped': self._ctx.cnt_tx_mark_active_skipped,
             'tx_wrong_direction_dropped': self._ctx.cnt_tx_wrong_direction_dropped,
             'tx_reattach_after_close': self._ctx.cnt_tx_reattach_after_close,
@@ -6072,7 +6076,7 @@ cdef extern from "c/litmus.h":
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
     'tx_drain': 3, 'tx_ring': 4, 'dgram': 5, 'rx_drained': 6,
-    'tx_need': 7, 'tx_refill': 8, 'tx_mixed': 9,
+    'tx_need': 7, 'tx_refill': 8, 'tx_mixed': 9, 'tx_two': 10,
 }
 
 # Outcome classes of the need rounds, in litmus.h order.
@@ -6105,14 +6109,22 @@ def _litmus_classes(str kind, uint64_t n):
 
 
 cdef extern from "c/callback.h":
-    uint32_t aiopquic_drain_push_faults_set(uint32_t n)
+    uint32_t aiopquic_drain_push_faults_set(aiopquic_ctx_t* ctx, uint32_t n,
+                                            uint32_t kinds)
+
+# Kinds of drain-wake push _drain_push_faults refuses (callback.h).
+DRAIN_FAULT_NEXT = 1
+DRAIN_FAULT_FULL = 2
+DRAIN_FAULT_NEED = 4
+DRAIN_FAULT_OWED = 8
 
 
-def _drain_push_faults(uint32_t n):
-    """Refuse the next n RX pushes of a due need's STREAM_TX_DRAINED, as
-    when the RX overflow cannot allocate; returns the count left from an
-    earlier call (test only)."""
-    return aiopquic_drain_push_faults_set(n)
+def _drain_push_faults(TransportContext t, uint32_t n,
+                       uint32_t kinds=DRAIN_FAULT_NEED):
+    """Refuse the next n STREAM_TX_DRAINED pushes of the given kinds on t's
+    worker, as when the RX overflow cannot allocate; returns the count left
+    from an earlier call (test only)."""
+    return aiopquic_drain_push_faults_set(t._ctx, n, kinds)
 
 
 def _tx_drain_take(uintptr_t sc_ptr, int reset_pending=-1):

@@ -1088,8 +1088,7 @@ static int aiopquic_wt_path_callback(
                 drain_entry.stream_id = sid;
                 drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;
-                if (!(drain_armed > AIOPQUIC_TX_DRAIN_FULL
-                      && aiopquic_drain_push_fault())
+                if (!aiopquic_drain_push_fault(s->bridge, drain_armed)
                         && aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();

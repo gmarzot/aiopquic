@@ -26,10 +26,12 @@ def test_no_lost_wake(kind):
 NEED_OUTCOMES = {
     "tx_need": ["take_none", "take_full", "take_need", "rearm_won",
                 "saw_pull", "waits", "size_won", "size_lost"],
-    "tx_refill": ["take_none", "take_need", "rearm_won", "saw_pull",
-                  "waits"],
+    "tx_refill": ["take_none", "take_need", "rearm_won", "rearm_lost",
+                  "saw_pull", "waits"],
     "tx_mixed": ["take_next", "take_need", "rearm_won", "rearm_lost",
                  "saw_pull", "waits"],
+    "tx_two": ["take_next", "take_need", "rearm_won",
+               "rearm_lost", "size_won", "size_lost", "waits"],
 }
 
 

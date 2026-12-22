@@ -604,23 +604,48 @@ typedef struct {
      * (worker only). */
     aiopquic_stream_ctx_t* drain_owed;
     uint64_t        cnt_drain_owed_posted;
+    uint64_t        cnt_drain_owed_dropped;  /* forgotten: cnx gone or closing */
+    uint64_t        cnt_drain_owed_released; /* forgotten: WT session released */
+    /* Test only: refuse the next drain_push_faults drain-wake pushes of
+     * the AIOPQUIC_DRAIN_FAULT_* kinds in drain_push_fault_kinds. */
+    _Atomic(uint32_t) drain_push_faults;
+    _Atomic(uint32_t) drain_push_fault_kinds;
 } aiopquic_ctx_t;
 
-/* Test only: refuse the next n pushes of a due need's STREAM_TX_DRAINED,
- * as when the RX overflow cannot allocate. */
-static _Atomic(uint32_t) aiopquic_drain_push_faults = 0;
+#define AIOPQUIC_DRAIN_FAULT_NEXT 1u
+#define AIOPQUIC_DRAIN_FAULT_FULL 2u
+#define AIOPQUIC_DRAIN_FAULT_NEED 4u
+#define AIOPQUIC_DRAIN_FAULT_OWED 8u   /* the later post of an owed wake */
 
-static inline uint32_t aiopquic_drain_push_faults_set(uint32_t n) {
-    return atomic_exchange_explicit(&aiopquic_drain_push_faults, n,
+/* Asyncio thread, test only: refuse the next n pushes of these kinds;
+ * returns the count left from before. */
+static inline uint32_t aiopquic_drain_push_faults_set(aiopquic_ctx_t* ctx,
+                                                      uint32_t n,
+                                                      uint32_t kinds) {
+    atomic_store_explicit(&ctx->drain_push_fault_kinds, kinds,
+                          memory_order_relaxed);
+    return atomic_exchange_explicit(&ctx->drain_push_faults, n,
                                     memory_order_relaxed);
 }
 
-static inline int aiopquic_drain_push_fault(void) {
-    uint32_t n = atomic_load_explicit(&aiopquic_drain_push_faults,
+/* Worker: 1 when a test asked to refuse the push of a fired arm, or of
+ * an owed wake for armed 0. Normally one relaxed load of a zero count. */
+static inline int aiopquic_drain_push_fault(aiopquic_ctx_t* ctx,
+                                            uint32_t armed) {
+    uint32_t n = atomic_load_explicit(&ctx->drain_push_faults,
                                       memory_order_relaxed);
+    if (n == 0) return 0;
+    uint32_t kind = armed == 0 ? AIOPQUIC_DRAIN_FAULT_OWED
+                  : armed == AIOPQUIC_TX_DRAIN_NEXT ? AIOPQUIC_DRAIN_FAULT_NEXT
+                  : armed == AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_DRAIN_FAULT_FULL
+                  : AIOPQUIC_DRAIN_FAULT_NEED;
+    if ((atomic_load_explicit(&ctx->drain_push_fault_kinds,
+                              memory_order_relaxed) & kind) == 0) {
+        return 0;
+    }
     while (n != 0) {
         if (atomic_compare_exchange_weak_explicit(
-                &aiopquic_drain_push_faults, &n, n - 1,
+                &ctx->drain_push_faults, &n, n - 1,
                 memory_order_relaxed, memory_order_relaxed)) {
             return 1;
         }
@@ -660,6 +685,7 @@ static inline void aiopquic_drain_owed_drop(aiopquic_ctx_t* ctx,
     aiopquic_stream_ctx_t** pp = &ctx->drain_owed;
     while (*pp) {
         if (session == NULL || (*pp)->drain_owed_ctx == session) {
+            ctx->cnt_drain_owed_released++;
             aiopquic_drain_owed_unlink(pp);
         } else {
             pp = (aiopquic_stream_ctx_t**)&(*pp)->drain_owed_next;
@@ -1843,11 +1869,14 @@ static void aiopquic_drain_owed_post(aiopquic_ctx_t* ctx) {
             e.stream_id = sc->drain_owed_sid;
             e.cnx = sc->drain_owed_cnx;
             e.stream_ctx = sc->drain_owed_ctx;
-            if (aiopquic_rx_push(ctx, &e, NULL, 0) != 0) {
+            if (aiopquic_drain_push_fault(ctx, 0)
+                    || aiopquic_rx_push(ctx, &e, NULL, 0) != 0) {
                 pp = (aiopquic_stream_ctx_t**)&sc->drain_owed_next;
                 continue;
             }
             ctx->cnt_drain_owed_posted++;
+        } else {
+            ctx->cnt_drain_owed_dropped++;
         }
         aiopquic_drain_owed_unlink(pp);
     }
@@ -2417,8 +2446,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = stream_id;
                 drain_entry.cnx = aiopquic_cnx_handle(ctx, cnx);
-                if (!(drain_armed > AIOPQUIC_TX_DRAIN_FULL
-                      && aiopquic_drain_push_fault())
+                if (!aiopquic_drain_push_fault(ctx, drain_armed)
                         && aiopquic_rx_push(ctx, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
