@@ -118,7 +118,7 @@ class QuicConfiguration:
     congestion_control_options: str | None = None
     # When pacing holds a connection back, wait for up to 10 packets of
     # credit and send them in one train: fewer sends, burstier pacing.
-    packet_train_mode: bool = False
+    batching: bool = False
     # SPSC TX/RX event ring capacity (entries — must be a power of 2).
     # Each event is an ~64 B notification between the picoquic worker
     # thread and the asyncio drain. None defers to the compile-time

@@ -4717,7 +4717,7 @@ cdef class TransportContext:
               bint reset_stream_at=True,
               uint32_t client_sockets=0,
               congestion_control_options=None,
-              bint packet_train_mode=False,
+              bint batching=False,
               bint is_port_shared=False,
               reset_seed=None,
               ticket_key=None,
@@ -4803,7 +4803,7 @@ cdef class TransportContext:
                 picoquic's default (newreno).
             congestion_control_options: Option string for that algorithm,
                 passed to picoquic as is, e.g. "Q0.02" for bbr.
-            packet_train_mode: When pacing holds a connection back, wait
+            batching: When pacing holds a connection back, wait
                 for up to 10 packets of credit and send them together.
             max_datagram_frame_size: Max DATAGRAM frame size (0 = disabled).
             wt_path: Server-mode WebTransport path (e.g. "/moq").
@@ -5038,7 +5038,7 @@ cdef class TransportContext:
                 picoquic_set_default_congestion_algorithm_ex(
                     self._quic, picoquic_get_congestion_algorithm(_c_cc),
                     self._cc_options)
-        if packet_train_mode:
+        if batching:
             picoquic_set_packet_train_mode(self._quic, 1)
 
         cdef bytes _b_log
@@ -6131,12 +6131,12 @@ def _wt_path0_cwin(WebTransportSessionState st):
     return aiopquic_test_cnx_path0_cwin(st._wt.cnx)
 
 
-def _packet_train_mode(uintptr_t cnx_ptr):
+def _batching(uintptr_t cnx_ptr):
     """1 if a connection's context paces in packet trains, else 0 (test only)."""
     return aiopquic_test_cnx_packet_train_mode(_cnx_of(cnx_ptr))
 
 
-def _wt_packet_train_mode(WebTransportSessionState st):
+def _wt_batching(WebTransportSessionState st):
     """Packet train mode of a WT session's context, -1 for none (test only)."""
     if st._wt is NULL:
         return -1

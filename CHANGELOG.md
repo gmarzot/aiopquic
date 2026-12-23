@@ -93,8 +93,9 @@
 - `WebTransportSession.create_stream()` takes `initial`, `end_stream` and `priority`: the stream's first
   bytes, FIN and priority travel with the create, so the stream header and the first data leave in one
   send instead of two.
-- `QuicConfiguration.packet_train_mode` (off by default): when pacing holds a connection back,
-  picoquic sends up to 10 packets in one train instead of one or two, so fewer sends per packet.
+- `QuicConfiguration.batching` (off by default; named `packet_train_mode` in rc1-rc6): when pacing
+  holds a connection back, picoquic sends up to 10 packets together instead of one or two, so
+  fewer sends per packet.
 - `serve`, `serve_dispatch`, `serve_webtransport`: `workers=N` (Linux) runs N picoquic contexts on
   one port; they share the reset seed and ticket key.
 
