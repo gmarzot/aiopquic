@@ -1,6 +1,5 @@
 /*
- * Lost-wake litmus harness (test only), and a torn-read check of the
- * path snapshot sequence lock.
+ * Lost-wake litmus harness (test only).
  *
  * Each round puts one wake protocol in the state just before a race,
  * runs the two sides on two threads with a random skew, and checks the
@@ -496,105 +495,6 @@ static inline int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
     aiopquic_stream_ctx_destroy(L.sc);
     aiopquic_dgram_buf_unref(L.db);
     return lost;
-}
-
-/* Path snapshot sequence lock: the worker side writes `rounds` bodies,
- * each word of write g equal to g; the reader side reads until the writer
- * ends and counts copies mixing two writes. */
-typedef struct {
-    aiopquic_path_snap_t* p;
-    uint64_t rounds;
-    _Atomic(int) done;
-} aiopquic_litmus_snap_t;
-
-static void* aiopquic_litmus_snap_writer(void* arg) {
-    aiopquic_litmus_snap_t* L = (aiopquic_litmus_snap_t*)arg;
-    aiopquic_path_body_t b;
-    uint64_t* w = (uint64_t*)(void*)&b;
-    uint32_t seed = 0x3c6ef372u;
-    for (uint64_t g = 1; g <= L->rounds; g++) {
-        for (size_t i = 0; i < AIOPQUIC_PATH_BODY_WORDS; i++) w[i] = g;
-        aiopquic_path_snap_write(L->p, &b);
-        aiopquic_litmus_skew(&seed);
-    }
-    atomic_store(&L->done, 1);
-    return NULL;
-}
-
-/* Returns torn copies, or -1 on setup failure; *reads: consistent copies,
- * *busy: reads that gave up racing writes. */
-static inline int64_t aiopquic_litmus_path_snap(uint64_t rounds,
-                                                uint64_t* reads,
-                                                uint64_t* busy) {
-    aiopquic_litmus_snap_t L;
-    memset(&L, 0, sizeof(L));
-    L.rounds = rounds;
-    L.p = (aiopquic_path_snap_t*)calloc(1, sizeof(*L.p));
-    if (L.p == NULL) return -1;
-    pthread_t th;
-    if (pthread_create(&th, NULL, aiopquic_litmus_snap_writer, &L) != 0) {
-        free(L.p);
-        return -1;
-    }
-    int64_t torn = 0;
-    uint64_t last = 0;
-    *reads = *busy = 0;
-    while (!atomic_load(&L.done)) {
-        aiopquic_path_body_t b;
-        if (!aiopquic_path_snap_read(L.p, &b)) {
-            (*busy)++;
-            continue;
-        }
-        const uint64_t* w = (const uint64_t*)(const void*)&b;
-        int bad = w[0] < last;
-        for (size_t i = 1; i < AIOPQUIC_PATH_BODY_WORDS; i++) bad |= w[i] != w[0];
-        torn += bad;
-        last = w[0];
-        (*reads)++;
-    }
-    pthread_join(th, NULL);
-    free(L.p);
-    return torn;
-}
-
-/* The sweep schedule alone, over n slots: passes every period_us (a loop
- * that never wakes for the sweep), or at each due time when period_us is
- * 0, for duration_us. Returns the longest a slot went between visits after
- * its first, us, or -1 if a slot was never visited; *visits: slot visits. */
-static inline int64_t aiopquic_path_sweep_sim(uint32_t n, uint64_t interval_us,
-                                              uint64_t period_us,
-                                              uint64_t duration_us,
-                                              uint32_t batch_max,
-                                              uint64_t* visits) {
-    uint64_t* last = (uint64_t*)calloc(n ? n : 1, sizeof(*last));
-    if (last == NULL) return -2;
-    uint64_t t0 = 1000000, t = t0, due = 0, walk_start = 0, walks = 0, gap = 0;
-    uint32_t cursor = 0;
-    *visits = 0;
-    while (t < t0 + duration_us) {
-        if (t >= due) {
-            if (cursor == 0) {
-                walk_start = aiopquic_path_walk_start(walk_start, interval_us, walks, t);
-                walks++;
-            }
-            uint32_t take = aiopquic_path_sweep_plan(n, cursor, walk_start,
-                                                     interval_us, t, batch_max);
-            due = aiopquic_path_sweep_due(n, cursor + take, walk_start, interval_us, t);
-            for (uint32_t i = cursor; i < cursor + take; i++) {
-                if (last[i] != 0 && t - last[i] > gap) gap = t - last[i];
-                last[i] = t;
-                (*visits)++;
-            }
-            cursor = cursor + take >= n ? 0 : cursor + take;
-        }
-        t = period_us ? t + period_us : (due > t ? due : t + 1);
-    }
-    for (uint32_t i = 0; i < n; i++) {
-        if (last[i] == 0) { gap = (uint64_t)-1; break; }
-        if (t - last[i] > gap) gap = t - last[i];
-    }
-    free(last);
-    return gap == (uint64_t)-1 ? -1 : (int64_t)gap;
 }
 
 #endif /* AIOPQUIC_LITMUS_H */

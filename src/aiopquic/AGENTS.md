@@ -327,19 +327,9 @@ does neither stops the build: drop or regenerate it.
 - Packets start at 1252 bytes of UDP payload (IPv4; 1232 IPv6) and grow only when an MTU probe is
   acked. `pmtud="basic"` (default) probes only when nothing else is ready to send, so a sender that
   always has data can keep 1252; `"required"` probes ahead of data after the handshake.
-  `path_quality()["send_mtu"]` reports the size. `QuicConfiguration.mtu_max` caps discovery in
-  IP-level bytes (1280-1536) and is also advertised as max_udp_payload_size: set it on both ends.
-  Losses can send picoquic back to the start size, after which it probes again. A change counts in
-  `path_quality()["send_mtu_changes"]` (last at `send_mtu_changed_us`, picoquic time) at the next
-  snapshot of the connection; changes that undo each other between two snapshots are not seen.
-- `QuicConfiguration.path_refresh_interval` (seconds, off by default): the network thread
-  refreshes every connection's snapshot once per interval, 8 connections per loop pass (up to 64
-  within 40 us when the loop falls behind), so `path_quality()` reads it with no round trip
-  (values at most an interval old; `path_quality(fresh=True)` also asks for a new one, seen at a
-  later call), and each packet-size change is one `PathMtuChanged` event (`send_mtu`,
-  `previous_send_mtu`, `path_id`, `changes`) within an interval, sent or idle. Off: each `path_quality()` asks the thread for a snapshot and
-  returns the previous one, changes are counted at those snapshots, and no event is sent. The
-  sweep never runs in the send path: the cost is one compare per loop pass.
+  `path_quality()["send_mtu"]` is the size; `send_mtu_changes` (last at `send_mtu_changed_us`)
+  counts changes seen from one `path_quality()` snapshot to the next, so changes that undo each
+  other between two reads are not seen. Nothing is added on the send path.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;

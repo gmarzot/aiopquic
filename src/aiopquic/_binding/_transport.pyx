@@ -163,7 +163,8 @@ cdef extern from "picoquic.h":
         picoquic_pmtud_blocked
     void picoquic_set_default_pmtud_policy(picoquic_quic_t* quic,
                                            picoquic_pmtud_policy_enum pmtud_policy)
-    void picoquic_set_mtu_max(picoquic_quic_t* quic, uint32_t mtu_max)
+    int PICOQUIC_INITIAL_MTU_IPV4
+    int PICOQUIC_INITIAL_MTU_IPV6
     int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
     void picoquic_set_default_crypto_epoch_length(picoquic_quic_t* quic,
                                                   uint64_t crypto_epoch_length_max)
@@ -459,12 +460,6 @@ cdef extern from "c/callback.h":
         uint64_t cnt_chain_promotes
         uint64_t cnt_chain_preempts
         uint64_t cnt_chain_drops
-        void* path_snaps
-        uint64_t path_refresh_us
-        uint64_t cnt_path_walks
-        uint64_t cnt_path_sweep_steps
-        uint64_t cnt_path_sweep_cnxs
-        uint64_t path_sweep_max_batch
 
     aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
                                           uint32_t rx_cap,
@@ -536,20 +531,6 @@ cdef extern from "c/callback.h":
         uint8_t mtu_probe_sent
         uint32_t send_mtu_changes
         uint64_t send_mtu_changed_us
-    ctypedef struct aiopquic_path_body_t:
-        void* handle
-        picoquic_path_quality_t q
-        uint64_t time_us
-        uint64_t cc_state
-        uint64_t cc_param
-        uint64_t send_mtu_changed_us
-        uint32_t send_mtu
-        uint32_t send_mtu_max_tried
-        uint32_t send_mtu_changes
-        uint32_t mtu_probe_sent
-    int aiopquic_path_snap_get(aiopquic_ctx_t* ctx, const void* handle,
-                               aiopquic_path_body_t* out) nogil
-    int aiopquic_path_refresh_enable(aiopquic_ctx_t* ctx, uint64_t interval_us)
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -1946,36 +1927,23 @@ cdef inline void _fanout_unref(fanout_dest_t* e) noexcept:
         aiopquic_stream_ctx_destroy(<aiopquic_stream_ctx_t*>e.ptr)
 
 
-cdef dict _path_quality_dict(const aiopquic_path_body_t* b):
-    cdef const picoquic_path_quality_t* q = &b.q
-    return {
-        'receive_rate_estimate': q.receive_rate_estimate,
-        'pacing_rate': q.pacing_rate,
-        'cwin': q.cwin,
-        'rtt': q.rtt,
-        'rtt_sample': q.rtt_sample,
-        'rtt_variant': q.rtt_variant,
-        'rtt_min': q.rtt_min,
-        'rtt_max': q.rtt_max,
-        'sent': q.sent,
-        'lost': q.lost,
-        'timer_losses': q.timer_losses,
-        'spurious_losses': q.spurious_losses,
-        'max_spurious_rtt': q.max_spurious_rtt,
-        'max_reorder_delay': q.max_reorder_delay,
-        'max_reorder_gap': q.max_reorder_gap,
-        'bytes_in_transit': q.bytes_in_transit,
-        'bytes_sent': q.bytes_sent,
-        'bytes_received': q.bytes_received,
-        'cc_state': b.cc_state,
-        'cc_param': b.cc_param,
-        'time_us': b.time_us,
-        'send_mtu': b.send_mtu,
-        'send_mtu_max_tried': b.send_mtu_max_tried,
-        'mtu_probe_sent': bool(b.mtu_probe_sent),
-        'send_mtu_changes': b.send_mtu_changes,
-        'send_mtu_changed_us': b.send_mtu_changed_us,
-    }
+cdef inline void _count_mtu_change(object prev, aiopquic_cnx_snapshot_t* s):
+    """Carries the send_mtu change count from the cnx's previous snapshot
+    (bytes, or None before its first) into s, counting one if the size
+    moved."""
+    cdef const aiopquic_cnx_snapshot_t* p
+    cdef uint32_t seen
+    if prev is None:
+        seen = (PICOQUIC_INITIAL_MTU_IPV6 if s.peer_addr.family == 6
+                else PICOQUIC_INITIAL_MTU_IPV4)
+    else:
+        p = <const aiopquic_cnx_snapshot_t*><const char*>prev
+        seen = p.send_mtu
+        s.send_mtu_changes = p.send_mtu_changes
+        s.send_mtu_changed_us = p.send_mtu_changed_us
+    if s.send_mtu != 0 and seen != 0 and s.send_mtu != seen:
+        s.send_mtu_changes += 1
+        s.send_mtu_changed_us = s.time_us
 
 
 cdef class TransportContext:
@@ -2071,9 +2039,6 @@ cdef class TransportContext:
     cdef dict _peer_certs
     cdef list _snapshot_drops
     cdef set _refresh_posted
-    # path_quality(fresh=True) under path_refresh_interval: per cnx, the
-    # swept snapshot's time_us when it last asked; asks again once newer.
-    cdef dict _fresh_asked
     # References the last drain_rx batch holds; see release_batch().
     cdef batch_ref_t* _batch_refs
     cdef size_t _batch_refs_n
@@ -2119,7 +2084,6 @@ cdef class TransportContext:
         self._peer_certs = {}
         self._snapshot_drops = []
         self._refresh_posted = set()
-        self._fresh_asked = {}
         self._batch_refs = NULL
         self._batch_refs_n = 0
         self._batch_refs_cap = 0
@@ -2253,9 +2217,6 @@ cdef class TransportContext:
           loop_late_us / loop_late_checks: how overdue the next connection's
             wake was, on average, before each wait: the network thread falling
             behind its own schedule, whatever is taking its CPU
-          path_walks / path_sweep_steps / path_sweep_cnxs: path_refresh_interval
-            sweeps: walks of the connection table begun, passes, connections
-            refreshed; path_sweep_max_batch: most connections one pass refreshed
           rx_notify_pending_now 1 with events queued (rx_event_ring_count_now
             or rx_overflow_depth_now) while asyncio sleeps: a lost RX wake.
             loop_callbacks still moving: the worker is running
@@ -2321,10 +2282,6 @@ cdef class TransportContext:
             'loop_callbacks': self._ctx.cnt_loop_cb,
             'loop_late_checks': self._ctx.cnt_loop_late_checks,
             'loop_late_us': self._ctx.cnt_loop_late_us,
-            'path_walks': self._ctx.cnt_path_walks,
-            'path_sweep_steps': self._ctx.cnt_path_sweep_steps,
-            'path_sweep_cnxs': self._ctx.cnt_path_sweep_cnxs,
-            'path_sweep_max_batch': self._ctx.path_sweep_max_batch,
             'rx_data_event_coalesced': self._ctx.cnt_rx_data_event_coalesced,
             'rx_byte_ring_overflow': self._ctx.worker_rx_byte_ring_overflow,
             'last_tx_event_ring_arm_ns': self._ctx.last_tx_event_ring_arm_ns,
@@ -2668,8 +2625,9 @@ cdef class TransportContext:
         """Cache a snapshot; a first snapshot may carry the peer's
         certificate DER after the struct."""
         cdef Py_ssize_t n = sizeof(aiopquic_cnx_snapshot_t)
-        cdef const aiopquic_cnx_snapshot_t* s = <const aiopquic_cnx_snapshot_t*>buf
+        cdef aiopquic_cnx_snapshot_t* s = <aiopquic_cnx_snapshot_t*>buf
         if length >= n and length == n + s.peer_cert_len:
+            _count_mtu_change(self._cnx_snapshots.get(cnx_ptr), s)
             self._cnx_snapshots[cnx_ptr] = PyBytes_FromStringAndSize(
                 <char*>buf, n)
             if s.peer_cert_len:
@@ -2681,7 +2639,6 @@ cdef class TransportContext:
         """Drop a closed cnx's snapshot at the next drain, so this drain's
         handlers still read final values. Skipped if a later event of the
         cnx has replaced it by then."""
-        self._fresh_asked.pop(cnx_ptr, None)
         snap = self._cnx_snapshots.get(cnx_ptr)
         if snap is not None:
             self._snapshot_drops.append((cnx_ptr, snap))
@@ -2702,28 +2659,22 @@ cdef class TransportContext:
                 self._peer_certs.pop(cnx_ptr, None)
         self._snapshot_drops = []
 
-    cdef bint _push_refresh(self, uintptr_t cnx_ptr):
-        """Ask the worker for a fresh snapshot; False when not running or
-        the TX event ring is full."""
-        cdef spsc_entry_t entry
-        if self._thread_ctx is NULL:
-            return False
-        memset(&entry, 0, sizeof(entry))
-        entry.event_type = SPSC_EVT_TX_CNX_REFRESH
-        entry.cnx = <void*>cnx_ptr
-        if spsc_ring_push(self._ctx.tx_event_ring, &entry, NULL, 0) != 0:
-            return False
-        self._ctx.cnt_tx_event_ring_pushes += 1
-        if aiopquic_tx_wake_needed(self._ctx):
-            picoquic_wake_up_network_thread(self._thread_ctx)
-        return True
-
     cdef object _post_refresh(self, uintptr_t cnx_ptr):
         """Ask the worker for a fresh snapshot, at most once per cnx per
         drain cycle. With the TX event ring full this refresh is skipped;
         a later call asks again."""
-        if cnx_ptr not in self._refresh_posted and self._push_refresh(cnx_ptr):
-            self._refresh_posted.add(cnx_ptr)
+        cdef spsc_entry_t entry
+        if self._thread_ctx is NULL or cnx_ptr in self._refresh_posted:
+            return
+        memset(&entry, 0, sizeof(entry))
+        entry.event_type = SPSC_EVT_TX_CNX_REFRESH
+        entry.cnx = <void*>cnx_ptr
+        if spsc_ring_push(self._ctx.tx_event_ring, &entry, NULL, 0) != 0:
+            return
+        self._refresh_posted.add(cnx_ptr)
+        self._ctx.cnt_tx_event_ring_pushes += 1
+        if aiopquic_tx_wake_needed(self._ctx):
+            picoquic_wake_up_network_thread(self._thread_ctx)
 
     cdef object _snapshot(self, uintptr_t cnx_ptr, bint refresh):
         """The cached snapshot bytes for a cnx, or None. Posts a refresh
@@ -2866,7 +2817,7 @@ cdef class TransportContext:
                                 PyBytes_FromStringAndSize(<char*>s.local_addr.addr, 16),
                                 s.local_addr.port)
 
-    def path_quality(self, uintptr_t cnx_ptr, bint fresh=False):
+    def path_quality(self, uintptr_t cnx_ptr):
         """Snapshot of picoquic's path-quality metrics for the cnx.
 
         Returns a dict matching picoquic_path_quality_t. The
@@ -2887,53 +2838,57 @@ cdef class TransportContext:
 
         `send_mtu` is the default path's packet size, UDP payload bytes:
         1252 (IPv4) or 1232 (IPv6) until an MTU probe is acked.
-        `send_mtu_max_tried` bounds further probes: the size of the last
-        probe lost, 0 while none was. `mtu_probe_sent`: a probe is in
-        flight. `send_mtu_changes` counts the changes of `send_mtu` seen
-        from one snapshot to the next; `send_mtu_changed_us` is the time
-        of the snapshot that saw the last (picoquic time, as `time_us`;
-        0 before any). Changes that undo each other between two
+        `send_mtu_max_tried`: the size of the last probe lost, 0 while
+        none was; `mtu_probe_sent`: a probe is in flight.
+        `send_mtu_changes` counts changes of `send_mtu` from one snapshot
+        to the next (from the start size before the first);
+        `send_mtu_changed_us` is the `time_us` of the snapshot that saw
+        the last, 0 before any. Changes that undo each other between two
         snapshots are not seen.
 
-        Without `path_refresh_interval` (start()), values are as of the
-        last worker snapshot; each call asks for a fresh one, and any
-        caller's request replaces it. With it, the worker refreshes every
-        connection's snapshot once per interval and a call reads the
-        latest with no request; `fresh=True` also asks for one, for a
-        caller that needs values newer than an interval: it shows at a
-        later call, and a connection has one such request outstanding at
-        most. `time_us` is the worker's picoquic time when the values were
-        taken, in microseconds: a rate is a counter's delta over its
-        delta, not over the caller's own interval. Returns an empty dict
-        on NULL cnx_ptr (cnx torn down or never opened) or before the
-        first snapshot; callers should treat empty as 'no data'.
+        Values are as of the last worker snapshot; each call asks for a
+        fresh one, and any caller's request replaces it. `time_us` is the
+        worker's picoquic time when it was taken, in microseconds: a rate
+        is a counter's delta over its delta, not over the caller's own
+        interval. Returns an empty dict on NULL cnx_ptr (cnx torn down
+        or never opened) or before the first snapshot; callers should
+        treat empty as 'no data'.
         """
-        cdef aiopquic_path_body_t b
-        cdef const aiopquic_cnx_snapshot_t* s
         if cnx_ptr == 0:
             return {}
-        if (self._ctx.path_snaps is not NULL
-                and aiopquic_path_snap_get(self._ctx, <void*>cnx_ptr, &b)):
-            # One request outstanding at a time: its answer updates b.
-            if (fresh and self._fresh_asked.get(cnx_ptr, -1) < <int64_t>b.time_us
-                    and self._push_refresh(cnx_ptr)):
-                self._fresh_asked[cnx_ptr] = <int64_t>b.time_us
-            return _path_quality_dict(&b)
         snap = self._snapshot(cnx_ptr, True)
         if snap is None:
             return {}
-        s = <const aiopquic_cnx_snapshot_t*><const char*>snap
-        memset(&b, 0, sizeof(b))
-        b.q = s.path_quality
-        b.time_us = s.time_us
-        b.cc_state = s.cc_state
-        b.cc_param = s.cc_param
-        b.send_mtu = s.send_mtu
-        b.send_mtu_max_tried = s.send_mtu_max_tried
-        b.mtu_probe_sent = s.mtu_probe_sent
-        b.send_mtu_changes = s.send_mtu_changes
-        b.send_mtu_changed_us = s.send_mtu_changed_us
-        return _path_quality_dict(&b)
+        cdef const aiopquic_cnx_snapshot_t* s = <const aiopquic_cnx_snapshot_t*><const char*>snap
+        cdef const picoquic_path_quality_t* q = &s.path_quality
+        return {
+            'receive_rate_estimate': q.receive_rate_estimate,
+            'pacing_rate': q.pacing_rate,
+            'cwin': q.cwin,
+            'rtt': q.rtt,
+            'rtt_sample': q.rtt_sample,
+            'rtt_variant': q.rtt_variant,
+            'rtt_min': q.rtt_min,
+            'rtt_max': q.rtt_max,
+            'sent': q.sent,
+            'lost': q.lost,
+            'timer_losses': q.timer_losses,
+            'spurious_losses': q.spurious_losses,
+            'max_spurious_rtt': q.max_spurious_rtt,
+            'max_reorder_delay': q.max_reorder_delay,
+            'max_reorder_gap': q.max_reorder_gap,
+            'bytes_in_transit': q.bytes_in_transit,
+            'bytes_sent': q.bytes_sent,
+            'bytes_received': q.bytes_received,
+            'cc_state': s.cc_state,
+            'cc_param': s.cc_param,
+            'time_us': s.time_us,
+            'send_mtu': s.send_mtu,
+            'send_mtu_max_tried': s.send_mtu_max_tried,
+            'mtu_probe_sent': bool(s.mtu_probe_sent),
+            'send_mtu_changes': s.send_mtu_changes,
+            'send_mtu_changed_us': s.send_mtu_changed_us,
+        }
 
     @property
     def tx_event_ring_capacity(self):
@@ -4767,9 +4722,7 @@ cdef class TransportContext:
               reset_seed=None,
               ticket_key=None,
               cid_steer=None,
-              int client_auth=0,
-              uint32_t mtu_max=0,
-              double path_refresh_interval=0.0):
+              int client_auth=0):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4819,15 +4772,6 @@ cdef class TransportContext:
                 ahead of data once the handshake completes), "delayed"
                 (only with a lot to send) or "blocked"; None keeps
                 picoquic's default (basic).
-            mtu_max: Largest packet MTU discovery tries, IP-level bytes
-                (UDP payload + 28 IPv4 / 48 IPv6), 1280-1536; also the
-                max_udp_payload_size advertised. 0 keeps picoquic's limits.
-            path_refresh_interval: Seconds; above 0 the network thread
-                refreshes every connection's path_quality() snapshot once per
-                interval, a few connections per loop pass, so that a read
-                needs no round trip, and queues a PathMtuChanged event for
-                each change of the packet size it sees. 0 (default): off,
-                path_quality() asks the worker at each call.
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
                 warning unless the host has no IPv6). A server whose port
@@ -4876,11 +4820,6 @@ cdef class TransportContext:
         if self._ctx.eventfd < 0:
             raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
-        if mtu_max != 0 and not 1280 <= mtu_max <= 1536:
-            raise ValueError(f"mtu_max {mtu_max} outside 1280..1536")
-        if not 0.0 <= path_refresh_interval <= 3600.0:
-            raise ValueError(f"path_refresh_interval {path_refresh_interval} "
-                             f"outside 0..3600 s")
         _check_openssl()
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
@@ -5177,13 +5116,6 @@ cdef class TransportContext:
             picoquic_set_cookie_mode(self._quic, 1)
         if pmtud_policy is not None:
             picoquic_set_default_pmtud_policy(self._quic, _PMTUD_POLICIES[pmtud_policy])
-        if mtu_max != 0:
-            picoquic_set_mtu_max(self._quic, mtu_max)
-        if path_refresh_interval > 0 and aiopquic_path_refresh_enable(
-                self._ctx, max(<uint64_t>(path_refresh_interval * 1e6), <uint64_t>1000)) != 0:
-            picoquic_free(self._quic)
-            self._quic = NULL
-            raise MemoryError("path_refresh_interval")
         if cipher_suite != 0 and picoquic_set_cipher_suite(self._quic, cipher_suite) != 0:
             picoquic_free(self._quic)
             self._quic = NULL
@@ -6215,12 +6147,6 @@ cdef extern from "c/litmus.h":
     int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
                                 uint64_t* classes) nogil
     int AIOPQUIC_LITMUS_CLASSES
-    int64_t aiopquic_litmus_path_snap(uint64_t rounds, uint64_t* reads,
-                                      uint64_t* busy) nogil
-    int64_t aiopquic_path_sweep_sim(uint32_t n, uint64_t interval_us,
-                                    uint64_t period_us, uint64_t duration_us,
-                                    uint32_t batch_max, uint64_t* visits) nogil
-    int AIOPQUIC_PATH_SWEEP_BATCH_MAX
 
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
@@ -6289,35 +6215,6 @@ def _tx_drain_take(uintptr_t sc_ptr, int reset_pending=-1):
     if armed != 0 and aiopquic_stream_ctx_tx_drain_due(sc, sc.tx, armed):
         return armed
     return 0
-
-
-def _litmus_path_snap(uint64_t n):
-    """Race n path snapshot writes against a reader on another thread.
-    Returns (torn, consistent reads, reads that gave up) (test only)."""
-    cdef uint64_t reads = 0, busy = 0
-    cdef int64_t torn
-    with nogil:
-        torn = aiopquic_litmus_path_snap(n, &reads, &busy)
-    if torn < 0:
-        raise MemoryError("litmus setup failed")
-    return torn, reads, busy
-
-
-def _path_sweep_sim(uint32_t n, uint64_t interval_us, uint64_t period_us,
-                    uint64_t duration_us, uint32_t batch_max=0):
-    """Run the sweep schedule over n slots with passes every period_us (0:
-    at each due time). Returns (longest gap between a slot's visits in us,
-    -1 if one was never visited; visits) (test only)."""
-    cdef uint64_t visits = 0
-    cdef int64_t gap
-    if batch_max == 0:
-        batch_max = AIOPQUIC_PATH_SWEEP_BATCH_MAX
-    with nogil:
-        gap = aiopquic_path_sweep_sim(n, interval_us, period_us, duration_us,
-                                      batch_max, &visits)
-    if gap == -2:
-        raise MemoryError("sweep sim")
-    return gap, visits
 
 
 def _tx_wake_gate(uint32_t idle, uint64_t n):

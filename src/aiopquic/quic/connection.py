@@ -47,7 +47,7 @@ from .configuration import (
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
     ProtocolNegotiated, StreamDataReceived, StreamReset,
-    StopSendingReceived, DatagramFrameReceived, PathMtuChanged,
+    StopSendingReceived, DatagramFrameReceived,
 )
 from aiopquic._binding._transport import (
     TransportContext,
@@ -95,15 +95,6 @@ _EVT_STREAM_DESTROY = 17
 _EVT_DATAGRAM_TX_DRAINED = 19
 _EVT_CNX_STACK = 20
 _EVT_CNX_DELETED = 22
-_EVT_PATH_MTU_CHANGED = 23
-
-
-def _path_mtu_changed(path_id: int, code: int) -> PathMtuChanged:
-    """PathMtuChanged from SPSC_EVT_PATH_MTU_CHANGED's fields."""
-    return PathMtuChanged(send_mtu=code & 0xFFFF,
-                          previous_send_mtu=(code >> 16) & 0xFFFF,
-                          path_id=path_id, changes=code >> 32)
-
 
 # TX event types
 _TX_STREAM_DATA = 128
@@ -309,8 +300,6 @@ class QuicConnection:
             ticket_file=cfg.session_ticket_file,
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
-            mtu_max=getattr(cfg, 'mtu_max', None) or 0,
-            path_refresh_interval=getattr(cfg, 'path_refresh_interval', None) or 0.0,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
 
@@ -563,8 +552,6 @@ class QuicConnection:
             self._datagrams_acked += 1
         elif evt_type == _EVT_DATAGRAM_LOST:
             self._datagrams_lost += 1
-        elif evt_type == _EVT_PATH_MTU_CHANGED:
-            self._events.append(_path_mtu_changed(stream_id, error_code))
         elif evt_type == _EVT_STREAM_DESTROY:
             # Stream fully retired by picoquic — drop our cached
             # pointer so the dict doesn't accumulate stale entries.
@@ -674,7 +661,7 @@ class QuicConnection:
             return
         self._transport.clear_tx_data_drain_pending(sc_ptr)
 
-    def path_quality(self, fresh: bool = False) -> dict:
+    def path_quality(self) -> dict:
         """Snapshot of picoquic path-quality metrics for this cnx.
 
         Returns a dict with cwnd (cwin), bytes_in_transit, smoothed
@@ -684,13 +671,11 @@ class QuicConnection:
         cwin for many RTT) or other CC pathologies without parsing
         qlog.
 
-        With `path_refresh_interval` set, values are at most an interval
-        old and `fresh=True` also asks for a new snapshot; see
-        TransportContext.path_quality(). Returns empty dict if the cnx is
-        not yet open or the transport is gone."""
+        Returns empty dict if the cnx is not yet open or the
+        transport is gone."""
         if self._cnx_ptr == 0 or self._transport is None:
             return {}
-        return self._transport.path_quality(self._cnx_ptr, fresh)
+        return self._transport.path_quality(self._cnx_ptr)
 
     def tx_event_ring_fill(self) -> float:
         """Current TX event-ring fill ratio in [0.0, 1.0],
@@ -854,8 +839,6 @@ class QuicConnection:
             self._datagrams_acked += 1
         elif evt_type == _EVT_DATAGRAM_LOST:
             self._datagrams_lost += 1
-        elif evt_type == _EVT_PATH_MTU_CHANGED:
-            self._events.append(_path_mtu_changed(stream_id, error_code))
         elif evt_type == _EVT_STREAM_DESTROY:
             stream_ctx_mark_gone(stream_ctx_ptr)
             self._sc_owned.discard(stream_ctx_ptr)
@@ -1622,8 +1605,6 @@ class QuicEngine:
             ticket_file=cfg.session_ticket_file if cfg.is_client else None,
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
-            mtu_max=getattr(cfg, 'mtu_max', None) or 0,
-            path_refresh_interval=getattr(cfg, 'path_refresh_interval', None) or 0.0,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
         kwargs.update(extra)
@@ -1659,10 +1640,9 @@ class QuicEngine:
             return  # engine-level event, not per-cnx
         conn = self._connections.get(cnx_ptr)
         if conn is None:
-            if evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE, _EVT_PATH_MTU_CHANGED):
+            if evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE):
                 # picoquic reports a peer's close as application_close,
-                # then close: the connection left on the first. A size
-                # change never creates a connection.
+                # then close: the connection left on the first.
                 return
             conn = QuicConnection(
                 configuration=self._configuration,

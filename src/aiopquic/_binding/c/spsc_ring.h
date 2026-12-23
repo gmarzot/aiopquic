@@ -117,10 +117,6 @@ typedef enum {
                                            drain_rx drops its snapshot and
                                            hands the event on only under
                                            single-port dispatch. */
-    SPSC_EVT_PATH_MTU_CHANGED = 23,     /* The default path's send_mtu changed.
-                                           stream_id = unique path id;
-                                           error_code = changes so far << 32
-                                           | previous << 16 | new. */
 
     /* Legacy push-model byte-bearing events (SPSC_EVT_TX_STREAM_DATA=128,
      * SPSC_EVT_TX_STREAM_FIN=129) were removed in 0.3.5. Production code
