@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- `path_quality()` reports the packet size in use (`send_mtu`), the last MTU probe size lost, whether a probe is in flight, and a count of size changes seen between snapshots (`send_mtu_changes`, last at `send_mtu_changed_us`); `QuicConfiguration.pmtud` accepts `"required"`, which probes ahead of data after the handshake. Defaults are unchanged.
 - Fix: a WebTransport session released after h3zero freed its CONNECT stream no longer leaves a peer stream that had delivered only its header pointing at the freed session; a later reset or data on that stream read freed memory. The stream is now ended with WT_SESSION_GONE, as when CONNECT is still there.
 - `send_stream_data()` raises `StreamRingFull`, a `BufferError` from `aiopquic.exceptions`, when the stream's own ring is full. `send_stream_data_drained()` then awaits that stream's drain event alone, or on any other `BufferError` the TX event ring's, without a task per wait, and a stream wake that frees less than the write needs re-arms without retrying the send.
 - `send_stream_data_drained()` parked on a full stream ring is woken once its write fits or the ring empties, not at every pull from the ring: a writer that keeps the ring full is woken once or twice per write instead of up to once a packet. Other wakes (`set_tx_data_drain_pending()`, a plain `send_stream_data()` that found the ring full) still fire on the next pull.

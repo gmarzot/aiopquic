@@ -163,6 +163,8 @@ cdef extern from "picoquic.h":
         picoquic_pmtud_blocked
     void picoquic_set_default_pmtud_policy(picoquic_quic_t* quic,
                                            picoquic_pmtud_policy_enum pmtud_policy)
+    int PICOQUIC_INITIAL_MTU_IPV4
+    int PICOQUIC_INITIAL_MTU_IPV6
     int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
     void picoquic_set_default_crypto_epoch_length(picoquic_quic_t* quic,
                                                   uint64_t crypto_epoch_length_max)
@@ -524,6 +526,11 @@ cdef extern from "c/callback.h":
         aiopquic_addr_t local_addr
         uint8_t session_resumed
         uint32_t peer_cert_len
+        uint32_t send_mtu
+        uint32_t send_mtu_max_tried
+        uint8_t mtu_probe_sent
+        uint32_t send_mtu_changes
+        uint64_t send_mtu_changed_us
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -1548,6 +1555,7 @@ def _decode_certificate(der):
 
 _PMTUD_POLICIES = {
     "basic": picoquic_pmtud_basic,
+    "required": picoquic_pmtud_required,
     "delayed": picoquic_pmtud_delayed,
     "blocked": picoquic_pmtud_blocked,
 }
@@ -1917,6 +1925,25 @@ cdef inline void _fanout_unref(fanout_dest_t* e) noexcept:
         aiopquic_dgram_buf_unref(<aiopquic_dgram_buf_t*>e.ptr)
     else:
         aiopquic_stream_ctx_destroy(<aiopquic_stream_ctx_t*>e.ptr)
+
+
+cdef inline void _count_mtu_change(object prev, aiopquic_cnx_snapshot_t* s):
+    """Carries the send_mtu change count from the cnx's previous snapshot
+    (bytes, or None before its first) into s, counting one if the size
+    moved."""
+    cdef const aiopquic_cnx_snapshot_t* p
+    cdef uint32_t seen
+    if prev is None:
+        seen = (PICOQUIC_INITIAL_MTU_IPV6 if s.peer_addr.family == 6
+                else PICOQUIC_INITIAL_MTU_IPV4)
+    else:
+        p = <const aiopquic_cnx_snapshot_t*><const char*>prev
+        seen = p.send_mtu
+        s.send_mtu_changes = p.send_mtu_changes
+        s.send_mtu_changed_us = p.send_mtu_changed_us
+    if s.send_mtu != 0 and seen != 0 and s.send_mtu != seen:
+        s.send_mtu_changes += 1
+        s.send_mtu_changed_us = s.time_us
 
 
 cdef class TransportContext:
@@ -2598,8 +2625,9 @@ cdef class TransportContext:
         """Cache a snapshot; a first snapshot may carry the peer's
         certificate DER after the struct."""
         cdef Py_ssize_t n = sizeof(aiopquic_cnx_snapshot_t)
-        cdef const aiopquic_cnx_snapshot_t* s = <const aiopquic_cnx_snapshot_t*>buf
+        cdef aiopquic_cnx_snapshot_t* s = <aiopquic_cnx_snapshot_t*>buf
         if length >= n and length == n + s.peer_cert_len:
+            _count_mtu_change(self._cnx_snapshots.get(cnx_ptr), s)
             self._cnx_snapshots[cnx_ptr] = PyBytes_FromStringAndSize(
                 <char*>buf, n)
             if s.peer_cert_len:
@@ -2808,6 +2836,16 @@ cdef class TransportContext:
         flags (bits 16-20); the model bandwidth in bytes per second.
         cubic: the state and W_max in packets.
 
+        `send_mtu` is the default path's packet size, UDP payload bytes:
+        1252 (IPv4) or 1232 (IPv6) until an MTU probe is acked.
+        `send_mtu_max_tried`: the size of the last probe lost, 0 while
+        none was; `mtu_probe_sent`: a probe is in flight.
+        `send_mtu_changes` counts changes of `send_mtu` from one snapshot
+        to the next (from the start size before the first);
+        `send_mtu_changed_us` is the `time_us` of the snapshot that saw
+        the last, 0 before any. Changes that undo each other between two
+        snapshots are not seen.
+
         Values are as of the last worker snapshot; each call asks for a
         fresh one, and any caller's request replaces it. `time_us` is the
         worker's picoquic time when it was taken, in microseconds: a rate
@@ -2845,6 +2883,11 @@ cdef class TransportContext:
             'cc_state': s.cc_state,
             'cc_param': s.cc_param,
             'time_us': s.time_us,
+            'send_mtu': s.send_mtu,
+            'send_mtu_max_tried': s.send_mtu_max_tried,
+            'mtu_probe_sent': bool(s.mtu_probe_sent),
+            'send_mtu_changes': s.send_mtu_changes,
+            'send_mtu_changed_us': s.send_mtu_changed_us,
         }
 
     @property
@@ -4725,8 +4768,10 @@ cdef class TransportContext:
             web_folder: Server mode with wt_path: serve files from this
                 directory to HTTP/3 GET requests outside the WT path.
             pmtud_policy: picoquic path MTU discovery policy: "basic" (probe
-                opportunistically), "delayed" (only with a lot to send) or
-                "blocked"; None keeps picoquic's default (basic).
+                when nothing else is ready to send), "required" (probe
+                ahead of data once the handshake completes), "delayed"
+                (only with a lot to send) or "blocked"; None keeps
+                picoquic's default (basic).
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
                 warning unless the host has no IPv6). A server whose port

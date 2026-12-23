@@ -42,7 +42,8 @@ TLS 1.3 comes from [picotls](https://github.com/h2o/picotls), with thanks to Kaz
 - Dual-stack IPv4/IPv6 servers, a bind host, `ip_family` to pin one family
 - Connection limits: `max_connections`, and `set_max_connections` at runtime (new connections are
   refused with CONNECTION_REFUSED)
-- Path MTU discovery policy: `pmtud="basic" | "delayed" | "blocked"`
+- Path MTU discovery: `pmtud="basic" | "required" | "delayed" | "blocked"`; the packet size in use
+  and a count of its changes in `path_quality()` (`send_mtu`, `send_mtu_changes`)
 - Connection management: idle timeout, keep-alive, application close codes
 - Connection migration (inherited from picoquic)
 - Per-connection multiplexing on the server side via `QuicEngine`

@@ -1128,6 +1128,15 @@ typedef struct {
     aiopquic_addr_t local_addr;
     uint8_t session_resumed;            /* TLS resumed with a PSK */
     uint32_t peer_cert_len;             /* bytes of peer DER that follow */
+    /* Default path: packet size (UDP payload), last probe size lost,
+     * probe in flight. */
+    uint32_t send_mtu;
+    uint32_t send_mtu_max_tried;
+    uint8_t mtu_probe_sent;
+    /* 0 from the worker: the reader counts send_mtu changes between
+     * snapshots. */
+    uint32_t send_mtu_changes;
+    uint64_t send_mtu_changed_us;
 } aiopquic_cnx_snapshot_t;
 
 /* Worker thread only. */
@@ -1159,6 +1168,11 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
             && cnx->congestion_alg->alg_observe != NULL) {
         cnx->congestion_alg->alg_observe(cnx->path[0], &s->cc_state,
                                          &s->cc_param);
+    }
+    if (cnx->nb_paths > 0 && cnx->path[0] != NULL) {
+        s->send_mtu = (uint32_t)cnx->path[0]->send_mtu;
+        s->send_mtu_max_tried = (uint32_t)cnx->path[0]->send_mtu_max_tried;
+        s->mtu_probe_sent = (uint8_t)cnx->path[0]->mtu_probe_sent;
     }
     s->data_sent = picoquic_get_data_sent(cnx);
     s->data_received = picoquic_get_data_received(cnx);
