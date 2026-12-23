@@ -604,6 +604,17 @@ typedef struct {
     int             start_done;
     int             start_errno;
     aiopquic_cnx_index_t cnx_index;         /* live_cnxs by cnx (worker only) */
+    /* Streams owed a STREAM_TX_DRAINED the RX push refused, linked by
+     * sc->drain_owed_next, and how many owed wakes were posted later
+     * (worker only). */
+    aiopquic_stream_ctx_t* drain_owed;
+    uint64_t        cnt_drain_owed_posted;
+    uint64_t        cnt_drain_owed_dropped;  /* forgotten: cnx gone or closing */
+    uint64_t        cnt_drain_owed_released; /* forgotten: WT session released */
+    /* Test only: refuse the next drain_push_faults drain-wake pushes of
+     * the AIOPQUIC_DRAIN_FAULT_* kinds in drain_push_fault_kinds. */
+    _Atomic(uint32_t) drain_push_faults;
+    _Atomic(uint32_t) drain_push_fault_kinds;
     /* Path sweep: each live connection's path snapshot refreshed once per
      * path_refresh_us, a batch per loop pass. path_snaps: chunks of cells
      * by slot, NULL while off; the directory is fixed before the network
@@ -622,6 +633,87 @@ typedef struct {
     uint64_t        cnt_path_sweep_cnxs;
     uint64_t        path_sweep_max_batch;
 } aiopquic_ctx_t;
+
+#define AIOPQUIC_DRAIN_FAULT_NEXT 1u
+#define AIOPQUIC_DRAIN_FAULT_FULL 2u
+#define AIOPQUIC_DRAIN_FAULT_NEED 4u
+#define AIOPQUIC_DRAIN_FAULT_OWED 8u   /* the later post of an owed wake */
+
+/* Asyncio thread, test only: refuse the next n pushes of these kinds;
+ * returns the count left from before. */
+static inline uint32_t aiopquic_drain_push_faults_set(aiopquic_ctx_t* ctx,
+                                                      uint32_t n,
+                                                      uint32_t kinds) {
+    atomic_store_explicit(&ctx->drain_push_fault_kinds, kinds,
+                          memory_order_relaxed);
+    return atomic_exchange_explicit(&ctx->drain_push_faults, n,
+                                    memory_order_relaxed);
+}
+
+/* Worker: 1 when a test asked to refuse the push of a fired arm, or of
+ * an owed wake for armed 0. Normally one relaxed load of a zero count. */
+static inline int aiopquic_drain_push_fault(aiopquic_ctx_t* ctx,
+                                            uint32_t armed) {
+    uint32_t n = atomic_load_explicit(&ctx->drain_push_faults,
+                                      memory_order_relaxed);
+    if (n == 0) return 0;
+    uint32_t kind = armed == 0 ? AIOPQUIC_DRAIN_FAULT_OWED
+                  : armed == AIOPQUIC_TX_DRAIN_NEXT ? AIOPQUIC_DRAIN_FAULT_NEXT
+                  : armed == AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_DRAIN_FAULT_FULL
+                  : AIOPQUIC_DRAIN_FAULT_NEED;
+    if ((atomic_load_explicit(&ctx->drain_push_fault_kinds,
+                              memory_order_relaxed) & kind) == 0) {
+        return 0;
+    }
+    while (n != 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &ctx->drain_push_faults, &n, n - 1,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Worker: owe sc a STREAM_TX_DRAINED the RX push refused (out of memory).
+ * The pull that made it due may be the stream's last, so the owed event
+ * is posted before the worker next waits, not on a later pull. Takes no
+ * allocation; one owed event covers later refusals. */
+static inline void aiopquic_drain_owe(aiopquic_ctx_t* ctx,
+                                      aiopquic_stream_ctx_t* sc,
+                                      const spsc_entry_t* e) {
+    if (sc->drain_owed) return;
+    sc->drain_owed = 1;
+    sc->drain_owed_sid = e->stream_id;
+    sc->drain_owed_cnx = e->cnx;
+    sc->drain_owed_ctx = e->stream_ctx;
+    aiopquic_stream_ctx_ref(sc);
+    sc->drain_owed_next = ctx->drain_owed;
+    ctx->drain_owed = sc;
+}
+
+static inline void aiopquic_drain_owed_unlink(aiopquic_stream_ctx_t** pp) {
+    aiopquic_stream_ctx_t* sc = *pp;
+    *pp = (aiopquic_stream_ctx_t*)sc->drain_owed_next;
+    sc->drain_owed_next = NULL;
+    sc->drain_owed = 0;
+    aiopquic_stream_ctx_destroy(sc);
+}
+
+/* Worker: forget owed wakes naming WT session `session`, or all of them
+ * for NULL. */
+static inline void aiopquic_drain_owed_drop(aiopquic_ctx_t* ctx,
+                                            const void* session) {
+    aiopquic_stream_ctx_t** pp = &ctx->drain_owed;
+    while (*pp) {
+        if (session == NULL || (*pp)->drain_owed_ctx == session) {
+            ctx->cnt_drain_owed_released++;
+            aiopquic_drain_owed_unlink(pp);
+        } else {
+            pp = (aiopquic_stream_ctx_t**)&(*pp)->drain_owed_next;
+        }
+    }
+}
 
 static _Atomic(uintptr_t) aiopquic_cnx_serial = 1;
 
@@ -1088,6 +1180,7 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
             ctx->close_reasons = r->next;
             free(r);
         }
+        aiopquic_drain_owed_drop(ctx, NULL);
         for (uint32_t i = 0; i < ctx->dgram_release_owed_n; i++) {
             aiopquic_dgram_buf_unref(ctx->dgram_release_owed[i].db);
         }
@@ -2075,6 +2168,33 @@ static inline int aiopquic_cnx_closing(picoquic_cnx_t* cnx) {
     return picoquic_get_cnx_state(cnx) >= picoquic_state_disconnecting;
 }
 
+/* Worker, before it waits: post the owed STREAM_TX_DRAINED events, and
+ * forget those of a cnx that is gone or closing. What the push refuses
+ * again stays owed. */
+static void aiopquic_drain_owed_post(aiopquic_ctx_t* ctx) {
+    aiopquic_stream_ctx_t** pp = &ctx->drain_owed;
+    while (*pp) {
+        aiopquic_stream_ctx_t* sc = *pp;
+        picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, sc->drain_owed_cnx);
+        if (cnx != NULL && !aiopquic_cnx_closing(cnx)) {
+            spsc_entry_t e = {0};
+            e.event_type = SPSC_EVT_STREAM_TX_DRAINED;
+            e.stream_id = sc->drain_owed_sid;
+            e.cnx = sc->drain_owed_cnx;
+            e.stream_ctx = sc->drain_owed_ctx;
+            if (aiopquic_drain_push_fault(ctx, 0)
+                    || aiopquic_rx_push(ctx, &e, NULL, 0) != 0) {
+                pp = (aiopquic_stream_ctx_t**)&sc->drain_owed_next;
+                continue;
+            }
+            ctx->cnt_drain_owed_posted++;
+        } else {
+            ctx->cnt_drain_owed_dropped++;
+        }
+        aiopquic_drain_owed_unlink(pp);
+    }
+}
+
 /* Stream chains on stock picoquic. Of a chain's streams only one, the
  * lowest (order, stream id) with data, is active in picoquic; the others
  * keep their data in sc->tx, inactive, until it drains, ends or resets.
@@ -2619,12 +2739,10 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
             /* No sender-side STREAM_DESTROY here: picoquic may still
              * callback with stream_ctx=sc after our FIN (retransmit
              * / ACK), so early destroy is a UAF. Deferred to 0.3.6. */
-            /* Edge-trigger TX backpressure: if a Python writer was
-             * blocked (set tx_drain_pending=1 after seeing sc->tx
-             * full OR via the soft byte-budget arm in path B),
-             * CAS-clear and emit one SPSC event so it can wake and
-             * retry. Single-shot per cycle — only the CAS winner
-             * pushes the event.
+            /* Edge-trigger TX backpressure: take the drain arm a full
+             * send, a byte budget or a parked writer's need set, and
+             * emit one SPSC event when it is due; a need the ring
+             * cannot meet yet is put back. Only the taker pushes.
              *
              * Hoisted OUTSIDE the to_send > 0 guard: prepare_to_send
              * may legitimately arrive with to_send == 0 (sc->tx drained
@@ -2635,20 +2753,21 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
              * after the LAST drain emptied sc->tx — pending stayed
              * at 1 forever, sc_event never fired. Mirrors the WT
              * fix at h3wt_callback.h. */
-            if (aiopquic_stream_ctx_tx_drain_take(sc)) {
+            uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
+            if (drain_armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = stream_id;
                 drain_entry.cnx = aiopquic_cnx_handle(ctx, cnx);
-                if (aiopquic_rx_push(ctx, &drain_entry, NULL, 0) == 0) {
+                if (!aiopquic_drain_push_fault(ctx, drain_armed)
+                        && aiopquic_rx_push(ctx, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
                 } else {
-                    /* Out of memory: re-arm so the next pull fires again. */
+                    /* Out of memory: post it before the worker waits. */
                     sc->cnt_drain_dropped++;
-                    atomic_store_explicit(
-                        &sc->tx_drain_pending, 1,
-                        memory_order_release);
+                    aiopquic_drain_owe(ctx, sc, &drain_entry);
                 }
             }
             if (sc->chain != NULL) {
@@ -3259,6 +3378,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
             /* Runs before every wait that can block. */
             packet_loop_time_check_arg_t* tc =
                 (packet_loop_time_check_arg_t*)callback_argv;
+            if (ctx->drain_owed != NULL) {
+                aiopquic_drain_owed_post(ctx);
+            }
             uint64_t next_wake = picoquic_get_next_wake_time(quic, tc->current_time);
             ctx->cnt_loop_late_checks++;
             if (next_wake < tc->current_time) {

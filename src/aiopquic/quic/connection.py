@@ -989,9 +989,11 @@ class QuicConnection:
             tx_event_ring_fill > soft_yield_at (default 0.5).
           - BufferError retry: await the one drain event the failed
             send armed: the stream's event on StreamRingFull, the
-            connection-global ring event otherwise. After a stream
-            wake that freed less than len(data), re-arm and wait again
-            without retrying the send.
+            connection-global ring event otherwise. On StreamRingFull
+            the worker wakes the stream once len(data) bytes are free
+            (set_tx_data_drain_need), not on its next pull. After a
+            stream wake that freed less, re-arm and wait again without
+            retrying the send.
 
         Application-level policies (byte budgets, fairness) belong
         above this layer. The canonical per-stream byte-budget
@@ -1077,7 +1079,7 @@ class QuicConnection:
                 tx = stream_ctx_get_tx(sc) if sc else 0
                 if tx and stream_buf_free(tx) < need:
                     sc_event.clear()
-                    self._transport.set_tx_data_drain_pending(sc)
+                    self._transport.set_tx_data_drain_need(sc, need)
                     if stream_buf_free(tx) < need:
                         await sc_event.wait()
                         if self._closed:
@@ -1111,9 +1113,13 @@ class QuicConnection:
                     await asyncio.sleep(0)
                 return
             except StreamRingFull:
-                # The send armed only sc->tx_drain_pending.
+                # The send armed only sc->tx_drain_pending; ask the worker
+                # to wake us once the write fits, not on its next pull. A
+                # pull before this took the send's own arm and wakes us.
                 if sc_event is None:
                     sc_event = self.get_tx_data_drain_event(stream_id)
+                self._transport.set_tx_data_drain_need(
+                    self._stream_ctxs.get(stream_id, 0), need, own_full=True)
                 wake = sc_event
             except BufferError:
                 # The send armed only tx_event_ring_drain_pending.

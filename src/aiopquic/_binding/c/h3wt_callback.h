@@ -1073,29 +1073,28 @@ static int aiopquic_wt_path_callback(
                 fflush(stderr);
             }
         }
-        /* Edge-trigger TX backpressure: if a Python writer was
-         * blocked (set tx_drain_pending=1 after seeing sc->tx full),
-         * CAS-clear and emit one SPSC_EVT_STREAM_TX_DRAINED so it
-         * wakes and retries. Hoisted OUTSIDE the to_send>0 guard so
+        /* Edge-trigger TX backpressure: take the drain arm and emit
+         * one SPSC_EVT_STREAM_TX_DRAINED when it is due, as the raw
+         * prepare_to_send path does. Hoisted OUTSIDE the to_send>0 guard so
          * a zero-byte provide_data still wakes the writer when the
          * ring genuinely drained via concurrent path (defensive vs
-         * picoquic window-math edge cases). Single-shot per arm —
-         * only the CAS winner pushes. */
+         * picoquic window-math edge cases). Only the taker pushes. */
         {
-            if (aiopquic_stream_ctx_tx_drain_take(sc)) {
+            uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
+            if (drain_armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = sid;
                 drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;
-                if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
+                if (!aiopquic_drain_push_fault(s->bridge, drain_armed)
+                        && aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
                 } else {
                     sc->cnt_drain_dropped++;
-                    atomic_store_explicit(
-                        &sc->tx_drain_pending, 1,
-                        memory_order_release);
+                    aiopquic_drain_owe(s->bridge, sc, &drain_entry);
                 }
             }
         }
@@ -2026,6 +2025,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                 s->session_closing = 1;
                 h3zero_delete_stream_prefix(s->cnx, s->h3_ctx,
                                             s->control_stream_id);
+            }
+            if (ctx->drain_owed != NULL) {
+                aiopquic_drain_owed_drop(ctx, s);
             }
             aiopquic_wt_session_destroy(s);
         }
