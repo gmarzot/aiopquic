@@ -75,8 +75,8 @@ def _pushes(quic):
 
 def _age(q):
     """Seconds since the snapshot was taken: picoquic time is
-    CLOCK_MONOTONIC, as time.monotonic() on Linux."""
-    return time.monotonic() - q["time_us"] / 1e6
+    CLOCK_MONOTONIC (time.monotonic() differs on macOS)."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC) - q["time_us"] / 1e6
 
 
 # -- configuration ---------------------------------------------------------
