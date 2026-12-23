@@ -625,8 +625,6 @@ typedef struct {
     uint64_t        path_refresh_us;
     uint64_t        path_sweep_due;
     uint64_t        path_walk_start;
-    uint64_t        path_walk_gap;
-    uint32_t        path_walk_step;
     uint32_t        path_sweep_cursor;
     uint64_t        cnt_path_walks;
     uint64_t        cnt_path_sweep_steps;
@@ -949,8 +947,11 @@ typedef struct {
 _Static_assert(sizeof(aiopquic_path_body_t) % 8 == 0,
                "path body is copied in 64-bit words");
 
-/* Connections a sweep pass refreshes at most. */
+/* Connections a sweep pass refreshes: 8 on schedule; behind it, up to 64
+ * while the pass has run under 40 us (about 1 us each with cold caches). */
 #define AIOPQUIC_PATH_SWEEP_BATCH 8u
+#define AIOPQUIC_PATH_SWEEP_BATCH_MAX 64u
+#define AIOPQUIC_PATH_SWEEP_BUDGET_US 40u
 /* Cells per chunk and chunks: slots past 2^20 get no swept snapshot. */
 #define AIOPQUIC_PATH_SNAP_CHUNK_BITS 8u
 #define AIOPQUIC_PATH_SNAP_CHUNKS 4096u
@@ -1495,32 +1496,66 @@ static void aiopquic_path_take(aiopquic_ctx_t* ctx, aiopquic_cnx_slot_t* e,
     if (p != NULL) aiopquic_path_snap_write(p, b);
 }
 
-/* One pass of the path sweep: refreshes up to AIOPQUIC_PATH_SWEEP_BATCH
- * slots from the cursor and sets the next pass's time, so that a walk of
- * the table takes path_refresh_us. A walk covers the slots up to the
- * table's size as it goes; a slot freed is skipped, one reused is the new
- * connection's. Worker thread only. */
+/* A walk's start: on schedule, an interval after the last, so a late pass
+ * does not push later walks back; now when far behind or first. */
+static inline uint64_t aiopquic_path_walk_start(uint64_t last, uint64_t interval_us,
+                                                uint64_t walks, uint64_t now) {
+    uint64_t start = last + interval_us;
+    return (walks != 0 && start <= now && now - start < interval_us) ? start : now;
+}
+
+/* How many slots a sweep pass takes from cursor. The schedule moves
+ * through the table's n slots evenly over interval_us from walk_start: a
+ * pass takes the slots it has passed by now, at least
+ * AIOPQUIC_PATH_SWEEP_BATCH and at most batch_max, so a loop that makes
+ * few passes still finishes the walk in time. */
+static inline uint32_t aiopquic_path_sweep_plan(uint32_t n, uint32_t cursor,
+                                                uint64_t walk_start,
+                                                uint64_t interval_us,
+                                                uint64_t now, uint32_t batch_max) {
+    uint64_t el = now - walk_start;
+    uint64_t sched = el >= interval_us ? n : (uint64_t)n * el / interval_us;
+    uint64_t want = sched > cursor ? sched - cursor : 0;
+    if (want < AIOPQUIC_PATH_SWEEP_BATCH) want = AIOPQUIC_PATH_SWEEP_BATCH;
+    if (want > batch_max) want = batch_max;
+    return n - cursor < want ? n - cursor : (uint32_t)want;
+}
+
+/* When the next pass is due: when the schedule reaches slot end, or the
+ * walk's end. */
+static inline uint64_t aiopquic_path_sweep_due(uint32_t n, uint32_t end,
+                                               uint64_t walk_start,
+                                               uint64_t interval_us,
+                                               uint64_t now) {
+    uint64_t due = end >= n ? walk_start + interval_us
+                            : walk_start + interval_us * end / n;
+    return due > now ? due : now + 1;
+}
+
+/* One pass of the path sweep over the slots aiopquic_path_sweep_plan
+ * gives. A walk covers the slots up to the table's size as it goes; a
+ * slot freed is skipped, one reused is the new connection's. Worker
+ * thread only. */
 static __attribute__((noinline)) void aiopquic_path_sweep_step(
         aiopquic_ctx_t* ctx, uint64_t now) {
     aiopquic_cnx_table_t* t = &ctx->live_cnxs;
     uint32_t i = ctx->path_sweep_cursor;
     if (i == 0) {
-        uint32_t steps = (t->n + AIOPQUIC_PATH_SWEEP_BATCH - 1)
-                         / AIOPQUIC_PATH_SWEEP_BATCH;
-        /* On schedule, walks start an interval apart, so a late pass does
-         * not push the later walks back. */
-        uint64_t start = ctx->path_walk_start + ctx->path_refresh_us;
-        ctx->path_walk_start = (ctx->cnt_path_walks != 0 && start <= now
-                                && now - start < ctx->path_refresh_us)
-            ? start : now;
-        ctx->path_walk_gap = ctx->path_refresh_us / (steps ? steps : 1);
-        ctx->path_walk_step = 0;
+        ctx->path_walk_start = aiopquic_path_walk_start(
+            ctx->path_walk_start, ctx->path_refresh_us, ctx->cnt_path_walks, now);
         ctx->cnt_path_walks++;
     }
-    uint32_t end = t->n - i > AIOPQUIC_PATH_SWEEP_BATCH
-        ? i + AIOPQUIC_PATH_SWEEP_BATCH : t->n;
-    uint32_t taken = 0;
+    uint32_t end = i + aiopquic_path_sweep_plan(t->n, i, ctx->path_walk_start,
+                                                ctx->path_refresh_us, now,
+                                                AIOPQUIC_PATH_SWEEP_BATCH_MAX);
+    uint32_t first = i, taken = 0;
     for (; i < end; i++) {
+        /* Catching up: stop at the time budget, checked every batch. */
+        if (i - first >= AIOPQUIC_PATH_SWEEP_BATCH
+                && (i - first) % AIOPQUIC_PATH_SWEEP_BATCH == 0
+                && picoquic_current_time() - now >= AIOPQUIC_PATH_SWEEP_BUDGET_US) {
+            break;
+        }
         aiopquic_cnx_slot_t* e = &t->slots[i];
         if (e->cnx == NULL) continue;
         aiopquic_path_body_t b;
@@ -1531,16 +1566,9 @@ static __attribute__((noinline)) void aiopquic_path_sweep_step(
     ctx->cnt_path_sweep_steps++;
     ctx->cnt_path_sweep_cnxs += taken;
     if (taken > ctx->path_sweep_max_batch) ctx->path_sweep_max_batch = taken;
-    uint64_t due;
-    if (i >= t->n) {
-        ctx->path_sweep_cursor = 0;
-        due = ctx->path_walk_start + ctx->path_refresh_us;
-    } else {
-        ctx->path_sweep_cursor = i;
-        due = ctx->path_walk_start + (uint64_t)++ctx->path_walk_step
-                                     * ctx->path_walk_gap;
-    }
-    ctx->path_sweep_due = due > now ? due : now + 1;
+    ctx->path_sweep_cursor = i >= t->n ? 0 : i;
+    ctx->path_sweep_due = aiopquic_path_sweep_due(t->n, i, ctx->path_walk_start,
+                                                  ctx->path_refresh_us, now);
 }
 
 /* Marks slot i's swept snapshot as no one's. Worker thread only. */

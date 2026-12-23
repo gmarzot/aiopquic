@@ -6217,6 +6217,10 @@ cdef extern from "c/litmus.h":
     int AIOPQUIC_LITMUS_CLASSES
     int64_t aiopquic_litmus_path_snap(uint64_t rounds, uint64_t* reads,
                                       uint64_t* busy) nogil
+    int64_t aiopquic_path_sweep_sim(uint32_t n, uint64_t interval_us,
+                                    uint64_t period_us, uint64_t duration_us,
+                                    uint32_t batch_max, uint64_t* visits) nogil
+    int AIOPQUIC_PATH_SWEEP_BATCH_MAX
 
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
@@ -6297,6 +6301,23 @@ def _litmus_path_snap(uint64_t n):
     if torn < 0:
         raise MemoryError("litmus setup failed")
     return torn, reads, busy
+
+
+def _path_sweep_sim(uint32_t n, uint64_t interval_us, uint64_t period_us,
+                    uint64_t duration_us, uint32_t batch_max=0):
+    """Run the sweep schedule over n slots with passes every period_us (0:
+    at each due time). Returns (longest gap between a slot's visits in us,
+    -1 if one was never visited; visits) (test only)."""
+    cdef uint64_t visits = 0
+    cdef int64_t gap
+    if batch_max == 0:
+        batch_max = AIOPQUIC_PATH_SWEEP_BATCH_MAX
+    with nogil:
+        gap = aiopquic_path_sweep_sim(n, interval_us, period_us, duration_us,
+                                      batch_max, &visits)
+    if gap == -2:
+        raise MemoryError("sweep sim")
+    return gap, visits
 
 
 def _tx_wake_gate(uint32_t idle, uint64_t n):

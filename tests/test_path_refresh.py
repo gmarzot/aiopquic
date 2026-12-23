@@ -12,7 +12,9 @@ import time
 
 import pytest
 
-from aiopquic._binding._transport import TransportContext, _litmus_path_snap
+from aiopquic._binding._transport import (
+    TransportContext, _litmus_path_snap, _path_sweep_sim,
+)
 from aiopquic.asyncio.client import QuicClientEngine, connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
@@ -28,7 +30,7 @@ CERTS_DIR = os.path.join(
 CERT_FILE = os.path.join(CERTS_DIR, "cert.pem")
 KEY_FILE = os.path.join(CERTS_DIR, "key.pem")
 ALPN = "hq-interop"
-BATCH = 8           # AIOPQUIC_PATH_SWEEP_BATCH
+BATCH_MAX = 64      # AIOPQUIC_PATH_SWEEP_BATCH_MAX
 SLACK = 0.25        # seconds a busy test host may add to an interval
 
 pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
@@ -184,38 +186,55 @@ async def _open_many(engine, port, n, cfg, stack, wave=50):
     return clients
 
 
+@pytest.mark.parametrize("n,interval,period", [
+    (3000, 2.0, 0.0265),    # 37.7 passes/s
+    (681, 2.0, 0.033),
+    (3000, 0.5, 0.008),     # 48 a pass
+    (3000, 2.0, 0),         # a pass at each due time
+])
+def test_schedule_keeps_its_interval_with_few_passes(n, interval, period):
+    # The loop may pass less often than the 8-connection steps need: a pass
+    # then takes what the schedule has passed, up to 64.
+    us = int(interval * 1e6)
+    gap, visits = _path_sweep_sim(n, us, int(period * 1e6), 10 * us)
+    assert 0 < gap <= 1.5 * us, (gap, visits)
+    assert abs(visits / 10 - n) <= 0.1 * n, visits
+    if period:
+        # Eight a pass, whatever the lateness, falls behind.
+        _, slow = _path_sweep_sim(n, us, int(period * 1e6), 10 * us, 8)
+        assert slow / 10 < 0.9 * n, slow
+
+
 async def test_many_connections_each_refreshed_within_an_interval():
-    n, refresh = 500, 0.5
-    port, server = await _serve(refresh, max_connections=1024)
+    n = int(os.environ.get("AIOPQUIC_SWEEP_N", "1000"))
+    refresh = 0.5
+    port, server = await _serve(refresh, max_connections=n + 64)
     engine = QuicClientEngine()
     try:
         async with contextlib.AsyncExitStack() as stack:
             clients = await _open_many(engine, port, n, _cfg(True, refresh), stack)
-            await _eventually(lambda: len(Server.all) == n)
+            await _eventually(lambda: len(Server.all) == n, 60)
             ends = {"client": [c._quic for c in clients],
                     "server": [s._quic for s in Server.all]}
             await asyncio.sleep(refresh)
+            c0 = {side: q[0]._transport.counters for side, q in ends.items()}
+            t0 = time.monotonic()
+            worst = dict.fromkeys(ends, 0.0)
+            for _ in range(8):
+                await asyncio.sleep(refresh / 2)
+                for side, quics in ends.items():
+                    age = max(_age(q.path_quality()) for q in quics)
+                    worst[side] = max(worst[side], age)
+            elapsed = time.monotonic() - t0
             for side, quics in ends.items():
-                transport = quics[0]._transport
-                c0 = transport.counters
-                t0 = time.time()
-                first = [q.path_quality()["time_us"] for q in quics]
-                ages = [_age(q.path_quality()) for q in quics]
-                await asyncio.sleep(refresh + SLACK)
-                later = [q.path_quality()["time_us"] for q in quics]
-                c1 = transport.counters
-                elapsed = time.time() - t0
-                stale = sum(b <= a for a, b in zip(first, later))
-                spread = (max(first) - min(first)) / 1e6
-                print(f"\n[{side}] max age {max(ages):.3f} s spread {spread:.3f} s "
-                      f"steps {c1['path_sweep_steps'] - c0['path_sweep_steps']} "
-                      f"cnxs {c1['path_sweep_cnxs'] - c0['path_sweep_cnxs']} "
-                      f"in {elapsed:.2f} s, max batch {c1['path_sweep_max_batch']}")
-                assert stale == 0, (side, stale)
-                assert max(ages) < refresh + SLACK, (side, max(ages))
-                assert c1["path_sweep_max_batch"] <= BATCH, c1
-                assert c1["path_sweep_cnxs"] - c0["path_sweep_cnxs"] >= n, (c0, c1)
-                assert c1["path_walks"] > c0["path_walks"], (c0, c1)
+                c1 = quics[0]._transport.counters
+                rate = (c1["path_sweep_cnxs"] - c0[side]["path_sweep_cnxs"]) / elapsed
+                print(f"\n[{side}] {n} connections: {rate:.0f} refreshed/s "
+                      f"(want {n / refresh:.0f}), worst age {worst[side]:.3f} s, "
+                      f"max batch {c1['path_sweep_max_batch']}")
+                assert worst[side] <= 1.5 * refresh, (side, worst[side])
+                assert abs(rate - n / refresh) <= 0.15 * n / refresh, (side, rate)
+                assert c1["path_sweep_max_batch"] <= BATCH_MAX, c1
     finally:
         engine.close()
         server.close()
@@ -245,7 +264,7 @@ async def test_connections_opened_and_closed_during_walks():
                 assert s._quic.path_quality()
             counters = kept[0]._quic._transport.counters
             assert counters["path_walks"] > 10, counters
-            assert counters["path_sweep_max_batch"] <= BATCH, counters
+            assert counters["path_sweep_max_batch"] <= BATCH_MAX, counters
     finally:
         engine.close()
         server.close()

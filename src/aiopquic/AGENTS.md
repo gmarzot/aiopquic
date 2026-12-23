@@ -333,11 +333,11 @@ does neither stops the build: drop or regenerate it.
   `path_quality()["send_mtu_changes"]` (last at `send_mtu_changed_us`, picoquic time) at the next
   snapshot of the connection; changes that undo each other between two snapshots are not seen.
 - `QuicConfiguration.path_refresh_interval` (seconds, off by default): the network thread
-  refreshes every connection's snapshot once per interval, 8 connections per loop pass, so
-  `path_quality()` reads it with no round trip (values at most an interval old;
-  `path_quality(fresh=True)` also asks for a new one, seen at a later call), and each packet-size
-  change is one `PathMtuChanged` event (`send_mtu`, `previous_send_mtu`, `path_id`, `changes`)
-  within an interval, sent or idle. Off: each `path_quality()` asks the thread for a snapshot and
+  refreshes every connection's snapshot once per interval, 8 connections per loop pass (up to 64
+  within 40 us when the loop falls behind), so `path_quality()` reads it with no round trip
+  (values at most an interval old; `path_quality(fresh=True)` also asks for a new one, seen at a
+  later call), and each packet-size change is one `PathMtuChanged` event (`send_mtu`,
+  `previous_send_mtu`, `path_id`, `changes`) within an interval, sent or idle. Off: each `path_quality()` asks the thread for a snapshot and
   returns the previous one, changes are counted at those snapshots, and no event is sent. The
   sweep never runs in the send path: the cost is one compare per loop pass.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.

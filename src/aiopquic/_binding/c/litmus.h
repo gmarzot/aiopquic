@@ -557,4 +557,44 @@ static inline int64_t aiopquic_litmus_path_snap(uint64_t rounds,
     return torn;
 }
 
+/* The sweep schedule alone, over n slots: passes every period_us (a loop
+ * that never wakes for the sweep), or at each due time when period_us is
+ * 0, for duration_us. Returns the longest a slot went between visits after
+ * its first, us, or -1 if a slot was never visited; *visits: slot visits. */
+static inline int64_t aiopquic_path_sweep_sim(uint32_t n, uint64_t interval_us,
+                                              uint64_t period_us,
+                                              uint64_t duration_us,
+                                              uint32_t batch_max,
+                                              uint64_t* visits) {
+    uint64_t* last = (uint64_t*)calloc(n ? n : 1, sizeof(*last));
+    if (last == NULL) return -2;
+    uint64_t t0 = 1000000, t = t0, due = 0, walk_start = 0, walks = 0, gap = 0;
+    uint32_t cursor = 0;
+    *visits = 0;
+    while (t < t0 + duration_us) {
+        if (t >= due) {
+            if (cursor == 0) {
+                walk_start = aiopquic_path_walk_start(walk_start, interval_us, walks, t);
+                walks++;
+            }
+            uint32_t take = aiopquic_path_sweep_plan(n, cursor, walk_start,
+                                                     interval_us, t, batch_max);
+            due = aiopquic_path_sweep_due(n, cursor + take, walk_start, interval_us, t);
+            for (uint32_t i = cursor; i < cursor + take; i++) {
+                if (last[i] != 0 && t - last[i] > gap) gap = t - last[i];
+                last[i] = t;
+                (*visits)++;
+            }
+            cursor = cursor + take >= n ? 0 : cursor + take;
+        }
+        t = period_us ? t + period_us : (due > t ? due : t + 1);
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (last[i] == 0) { gap = (uint64_t)-1; break; }
+        if (t - last[i] > gap) gap = t - last[i];
+    }
+    free(last);
+    return gap == (uint64_t)-1 ? -1 : (int64_t)gap;
+}
+
 #endif /* AIOPQUIC_LITMUS_H */
