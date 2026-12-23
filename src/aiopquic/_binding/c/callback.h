@@ -1133,7 +1133,8 @@ typedef struct {
     uint32_t send_mtu;
     uint32_t send_mtu_max_tried;
     uint8_t mtu_probe_sent;
-    /* Left 0 here: the reader counts send_mtu changes between snapshots. */
+    /* 0 from the worker: the reader counts send_mtu changes between
+     * snapshots. */
     uint32_t send_mtu_changes;
     uint64_t send_mtu_changed_us;
 } aiopquic_cnx_snapshot_t;
