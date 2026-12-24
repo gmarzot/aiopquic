@@ -463,11 +463,8 @@ class QuicConnection:
             ))
         elif evt_type == _EVT_STREAM_RESET:
             self._adopt_stream_ctx(stream_id, _stream_ctx_ptr)
-            # Abnormal stream end (peer RESET_STREAM) — surface the code
-            # so drop-under-load investigations see the actual reason
-            # rather than inferring it from the relay's logs.
-            logger.warning("stream %d reset by peer: error=%d",
-                           stream_id, error_code)
+            logger.debug("stream %d reset by peer: error=%d",
+                         stream_id, error_code)
             self._events.append(StreamReset(
                 stream_id=stream_id,
                 error_code=error_code,
