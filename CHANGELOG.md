@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- AF_XDP send wakes a short TX ring once before falling back to sendmsg, and `TransportContext.af_xdp_fallbacks` counts the datagrams that still went by sendmsg (`patches/picoquic-af-xdp-kick-on-full.patch`, `patches/picoquic-af-xdp-fallback-count.patch`).
 - Opt-in AF_XDP send for servers: `QuicConfiguration.use_af_xdp`, `TransportContext.start(use_af_xdp=)` or `AIOPQUIC_AF_XDP=1` uses picoquic's AF_XDP copy-mode TX on Linux (CAP_NET_ADMIN, CAP_NET_RAW, CAP_BPF), with sendmsg for what it can't send; `TransportContext.tx_method` reports each worker's method and why, logged at start. Off by default.
 - `path_quality()` reports the packet size in use (`send_mtu`), the last MTU probe size lost, whether a probe is in flight, and a count of size changes seen between snapshots (`send_mtu_changes`, last at `send_mtu_changed_us`); `QuicConfiguration.pmtud` accepts `"required"`, which probes ahead of data after the handshake. Defaults are unchanged.
 - Fix: a WebTransport session released after h3zero freed its CONNECT stream no longer leaves a peer stream that had delivered only its header pointing at the freed session; a later reset or data on that stream read freed memory. The stream is now ended with WT_SESSION_GONE, as when CONNECT is still there.

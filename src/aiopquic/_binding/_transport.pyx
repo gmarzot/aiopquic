@@ -276,6 +276,7 @@ cdef extern from *:
 cdef extern from "picoquic_af_xdp.h":
     const char* picoquic_tx_method_to_string(int method)
     uint32_t picoquic_af_xdp_kick_failures(void* xdp)
+    uint64_t picoquic_af_xdp_fallbacks(void* xdp)
 
 cdef extern from "tls_api.h":
     void picoquic_sort_key_exchange_algorithms(
@@ -5383,6 +5384,14 @@ cdef class TransportContext:
         if self._thread_ctx is NULL or self._thread_ctx.af_xdp is NULL:
             return 0
         return picoquic_af_xdp_kick_failures(self._thread_ctx.af_xdp)
+
+    @property
+    def af_xdp_fallbacks(self) -> int:
+        """Datagrams AF_XDP refused after it opened, each sent by sendmsg
+        instead; a GSO train counts once. 0 without AF_XDP."""
+        if self._thread_ctx is NULL or self._thread_ctx.af_xdp is NULL:
+            return 0
+        return picoquic_af_xdp_fallbacks(self._thread_ctx.af_xdp)
 
     def wake_up(self):
         """Signal the network thread to process TX ring entries.

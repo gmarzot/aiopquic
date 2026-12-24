@@ -1,0 +1,16 @@
+diff --git a/picoquic/picoquic_af_xdp.c b/picoquic/picoquic_af_xdp.c
+index 0d71685..4f692b3 100644
+--- a/picoquic/picoquic_af_xdp.c
++++ b/picoquic/picoquic_af_xdp.c
+@@ -1245,6 +1245,11 @@ picoquic_af_xdp_send(void* xp,
+     int seg = send_msg_size > 0 ? send_msg_size : length;
+     int nseg = (length + seg - 1) / seg;
+     xdp_recycle(x);
++    if (nseg > 0 && (x->free_count < (uint32_t)nseg || xdp_ring_avail_prod(&x->tx) < (uint32_t)nseg)) {
++        /* Copy mode drains the TX ring only on a wakeup. */
++        (void)sendto(x->fd, NULL, 0, MSG_DONTWAIT, NULL, 0);
++        xdp_recycle(x);
++    }
+     if (nseg <= 0 || x->free_count < (uint32_t)nseg || xdp_ring_avail_prod(&x->tx) < (uint32_t)nseg) {
+         if (sock_err != NULL) {
+             *sock_err = EAGAIN;

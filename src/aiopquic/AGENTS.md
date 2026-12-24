@@ -99,7 +99,8 @@ Each worker binds its own NIC queue (0, 1, ...); one that gets none, or hits the
 limit, sends by sendmsg with the reason "AF_XDP bind failed: Device or resource busy".
 `TransportContext.tx_method` is `(method, reason)`, set when `start()` returns; every worker's:
 `[t.tx_method for t in server.transports]`, one INFO line each at start. A datagram AF_XDP can't
-take (loopback, another interface, unresolved neighbour, full TX ring) goes by sendmsg, uncounted.
+take (loopback, another interface, unresolved neighbour, TX ring or frames short after one wakeup)
+goes by sendmsg and counts in `af_xdp_fallbacks` (a GSO train once, as UDP `OutDatagrams` does).
 Its frames skip qdiscs, netfilter and NAT and carry no ECN or DF bit. `af_xdp_kick_failures`
 counts failed TX wakeups.
 
@@ -305,6 +306,8 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-wt-connect-protocol` | CONNECT `:protocol` is chosen per connection (`h3_ctx->wt_connect_protocol`), default `webtransport`: upstream sends `webtransport-h3` once the server advertises SETTINGS_WT_ENABLED, which upstream moxygen refuses with 400 | Temporary: remove once upstream moxygen accepts `webtransport-h3` |
 | `picoquic-wt-connect-lenient` | A client sends CONNECT once the server's SETTINGS arrive, dropping vetoes deployed relays fail; `AIOPQUIC_WT_STRICT_CONNECT=1` restores the gate | Local |
 | `picoquic-cnx-deleted-callback` | A callback when picoquic deletes a connection (`picoquic_set_cnx_deleted_callback()`), after its close callback and whoever deletes it; aiopquic frees the connection's handle there (upstream #2474) | Merged upstream: drop at the next sync |
+| `picoquic-af-xdp-fallback-count` | `picoquic_af_xdp_fallbacks()` counts the datagrams AF_XDP refused after it opened, each then sent by sendmsg | Upstream candidate |
+| `picoquic-af-xdp-kick-on-full` | AF_XDP send wakes the socket and reclaims frames once when the TX ring or free frames are short, before falling back to sendmsg; in copy mode the ring drains only on a wakeup, so a full ring stayed full (upstream #2356) | Upstream candidate |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |

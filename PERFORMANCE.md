@@ -275,9 +275,11 @@ picoquic attaches a pass-through XDP program to the interface of the IPv4
 default route. Egress then bypasses the UDP stack, qdiscs and netfilter, so
 UDP `OutDatagrams` stops counting it; receive stays on the UDP socket. A
 datagram AF_XDP can't take (loopback, another interface, unknown neighbour,
-full TX ring) goes out by sendmsg, and if AF_XDP can't open at all every
-datagram does. `TransportContext.tx_method` gives `(method, reason)` when
-`start()` returns; `af_xdp_kick_failures` counts failed TX wakeups. The
+TX ring or frames still short after one wakeup) goes out by sendmsg and is
+counted in `af_xdp_fallbacks` (a GSO train once, as UDP `OutDatagrams`
+counts it); if AF_XDP can't open at all every datagram does.
+`TransportContext.tx_method` gives `(method, reason)` when `start()`
+returns; `af_xdp_kick_failures` counts failed TX wakeups. The
 multi-socket client loop (`client_sockets` > 1) does not use it. Each
 datagram leaves as its own frame (no GSO), so on a veth it is slower than
 sendmsg; the gain on a real NIC has not been measured.
