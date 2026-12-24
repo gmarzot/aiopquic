@@ -1,6 +1,12 @@
 # aiopquic - Async QUIC + WebTransport (picoquic)
 
-`aiopquic` is a Python/Cython binding to [picoquic](https://github.com/private-octopus/picoquic), providing high-performance QUIC transport and WebTransport for `asyncio` applications.
+`aiopquic` is a Python/Cython binding to [picoquic](https://github.com/private-octopus/picoquic), the QUIC, HTTP/3 and WebTransport implementation created by [Christian Huitema](https://github.com/huitema). The protocol work is his and the picoquic contributors'; `aiopquic` brings it to `asyncio`.
+
+## Acknowledgments
+
+Our sincere thanks to Christian for picoquic, and for his generous help upstream, and to everyone who has contributed to it.
+
+TLS 1.3 comes from [picotls](https://github.com/h2o/picotls), with thanks to Kazuho Oku and its contributors.
 
 ## Overview
 
@@ -28,7 +34,7 @@
 - QUIC and WebTransport datagrams, TX + RX
 - Stream and datagram priority on one scale: `set_stream_priority`, `set_datagram_priority`
 - Congestion control by name: `bbr` (v3, default), `bbr1`, `cubic`, `dcubic`, `newreno`, `fast`,
-  `prague`, `c4`
+  `prague`, `c4`; per connection at runtime with `set_congestion_control_algorithm`
 - Address validation with Retry (`serve(..., retry=True)`), QUIC v2 by compatible version
   negotiation (`supported_versions`), session resumption and 0-RTT (`session_ticket_file`)
 - TLS: certificate verification against certifi's roots or a private CA, post-quantum key exchange
@@ -36,11 +42,12 @@
 - Dual-stack IPv4/IPv6 servers, a bind host, `ip_family` to pin one family
 - Connection limits: `max_connections`, and `set_max_connections` at runtime (new connections are
   refused with CONNECTION_REFUSED)
-- Path MTU discovery policy: `pmtud="basic" | "delayed" | "blocked"`
+- Path MTU discovery: `pmtud="basic" | "required" | "delayed" | "blocked"`; the packet size in use
+  and a count of its changes in `path_quality()` (`send_mtu`, `send_mtu_changes`)
 - Connection management: idle timeout, keep-alive, application close codes
 - Connection migration (inherited from picoquic)
 - Per-connection multiplexing on the server side via `QuicEngine`
-- qlog (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
+- qlog of every packet (`qlog_dir`), TLS keylog (NSS Key Log Format) for pcap decryption, and a version report
   (`python -m aiopquic.versions`)
 
 ### Performance
@@ -298,14 +305,10 @@ Test-suite coverage, benchmark methodology, performance builds (`AIOPQUIC_PERF=1
 - Pure stream open/close microbench (lifecycle rate without payload, separate from `bench_stream_churn_highlevel` which bundles writes + FIN)
 - [QUIC interop runner](https://interop.seemann.io/): client and server endpoints proposed upstream in [quic-interop-runner#518](https://github.com/quic-interop/quic-interop-runner/pull/518), awaiting review
 
-## Acknowledgments
-
-aiopquic is built on [picoquic](https://github.com/private-octopus/picoquic): QUIC, HTTP/3 and WebTransport all come from it. Many thanks to Christian Huitema, picoquic's author, and to its contributors for that work.
-
 ## Resources
 
 - [picoquic](https://github.com/private-octopus/picoquic) -- QUIC implementation by Christian Huitema
-- [picotls](https://github.com/h2o/picotls) -- TLS 1.3 implementation
+- [picotls](https://github.com/h2o/picotls) -- TLS 1.3 implementation by Kazuho Oku and contributors
 - [Media Over QUIC Working Group](https://datatracker.ietf.org/wg/moq/about/)
 
 ---
@@ -315,4 +318,4 @@ Author: G. S. Marzot &lt;gmarzot@marzresearch.net&gt;
 
 ## License
 
-MIT License -- see [LICENSE](LICENSE)
+MIT License -- see [LICENSE](LICENSE). The wheels contain picoquic, picotls, OpenSSL and other code under their own licenses -- see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)

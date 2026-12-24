@@ -1,0 +1,200 @@
+diff --git a/UnitTest1/unittest1.cpp b/UnitTest1/unittest1.cpp
+index 43ecf93ee..36b53edaa 100644
+--- a/UnitTest1/unittest1.cpp
++++ b/UnitTest1/unittest1.cpp
+@@ -432,6 +432,13 @@ namespace UnitTest1
+             Assert::AreEqual(ret, 0);
+         }
+ 
++        TEST_METHOD(cnx_deleted_callback)
++        {
++            int ret = cnx_deleted_callback_test();
++
++            Assert::AreEqual(ret, 0);
++        }
++
+         TEST_METHOD(parse_header)
+         {
+             int ret = parseheadertest();
+diff --git a/picoquic/picoquic.h b/picoquic/picoquic.h
+index 5559eda54..a2b9e55df 100644
+--- a/picoquic/picoquic.h
++++ b/picoquic/picoquic.h
+@@ -1365,6 +1365,10 @@ picoquic_stream_data_cb_fn picoquic_get_callback_function(picoquic_cnx_t * cnx);
+ 
+ void * picoquic_get_callback_context(picoquic_cnx_t* cnx);
+ 
++/* Called by picoquic_delete_cnx before freeing cnx; getters still work, but do not use or delete cnx */
++typedef void (*picoquic_cnx_deleted_fn)(picoquic_cnx_t* cnx, void* cnx_deleted_ctx);
++void picoquic_set_cnx_deleted_callback(picoquic_quic_t* quic, picoquic_cnx_deleted_fn cnx_deleted_fn, void* cnx_deleted_ctx);
++
+ /* Send extra frames */
+ int picoquic_queue_misc_frame(picoquic_cnx_t* cnx, const uint8_t* bytes, size_t length,
+     int is_pure_ack, picoquic_packet_context_enum pc);
+diff --git a/picoquic/picoquic_internal.h b/picoquic/picoquic_internal.h
+index 22484ec0a..173bbe798 100644
+--- a/picoquic/picoquic_internal.h
++++ b/picoquic/picoquic_internal.h
+@@ -689,6 +689,9 @@ typedef struct st_picoquic_quic_t {
+     void* log_params[PICOQUIC_MAX_LOG_FUNCTIONS];
+     picoquic_performance_log_fn perflog_fn;
+     void* v_perflog_ctx;
++    /* Called by picoquic_delete_cnx just before the connection is freed */
++    picoquic_cnx_deleted_fn cnx_deleted_fn;
++    void* cnx_deleted_ctx;
+ #ifdef BBRExperiment
+     bbr_exp bbr_exp_flags;
+ #endif
+diff --git a/picoquic/quicctx.c b/picoquic/quicctx.c
+index 8e8168c38..49fac1df1 100644
+--- a/picoquic/quicctx.c
++++ b/picoquic/quicctx.c
+@@ -4817,6 +4817,13 @@ void * picoquic_get_callback_context(picoquic_cnx_t * cnx)
+     return cnx->callback_ctx;
+ }
+ 
++void picoquic_set_cnx_deleted_callback(picoquic_quic_t* quic, picoquic_cnx_deleted_fn cnx_deleted_fn, void* cnx_deleted_ctx)
++{
++    PICOQUIC_THREAD_CHECK(quic);
++    quic->cnx_deleted_fn = cnx_deleted_fn;
++    quic->cnx_deleted_ctx = cnx_deleted_ctx;
++}
++
+ picoquic_misc_frame_header_t* picoquic_create_misc_frame(const uint8_t* bytes, size_t length, int is_pure_ack,
+     picoquic_packet_context_enum pc)
+ {
+@@ -5113,6 +5120,10 @@ void picoquic_delete_cnx(picoquic_cnx_t* cnx)
+             picoquic_connection_disconnect(cnx);
+         }
+ 
++        if (cnx->quic->cnx_deleted_fn != NULL) {
++            cnx->quic->cnx_deleted_fn(cnx, cnx->quic->cnx_deleted_ctx);
++        }
++
+         if (cnx->alpn != NULL) {
+             free((void*)cnx->alpn);
+             cnx->alpn = NULL;
+diff --git a/picoquic_t/picoquic_t.c b/picoquic_t/picoquic_t.c
+index eaf0b0514..ecc2aadb7 100644
+--- a/picoquic_t/picoquic_t.c
++++ b/picoquic_t/picoquic_t.c
+@@ -169,6 +169,7 @@ static const picoquic_test_def_t test_table[] = {
+     { "create_cnx", create_cnx_test },
+     { "create_quic", create_quic_test },
+     { "stateless_packet_queue_limit", stateless_packet_queue_limit_test },
++    { "cnx_deleted_callback", cnx_deleted_callback_test },
+     { "parseheader", parseheadertest },
+     { "incoming_initial", incoming_initial_test },
+     { "header_length", header_length_test },
+diff --git a/picoquictest/cnx_creation_test.c b/picoquictest/cnx_creation_test.c
+index 5e8086744..90fa07cf6 100644
+--- a/picoquictest/cnx_creation_test.c
++++ b/picoquictest/cnx_creation_test.c
+@@ -419,3 +419,95 @@ int stateless_packet_queue_limit_test(void)
+ 
+     return ret;
+ }
++
++/* Check that the cnx deleted callback fires once per connection, after the close callback */
++typedef struct st_cnx_deleted_test_ctx_t {
++    picoquic_cnx_t* deleted_cnx[2];
++    int nb_deleted;
++    int nb_close;
++    int close_after_delete;
++} cnx_deleted_test_ctx_t;
++
++static int cnx_deleted_test_callback(picoquic_cnx_t* UNUSED(cnx),
++    uint64_t UNUSED(stream_id), uint8_t* UNUSED(bytes), size_t UNUSED(length),
++    picoquic_call_back_event_t fin_or_event, void* callback_ctx, void* UNUSED(stream_ctx))
++{
++    cnx_deleted_test_ctx_t* test_ctx = (cnx_deleted_test_ctx_t*)callback_ctx;
++#ifdef _WINDOWS
++    UNREFERENCED_PARAMETER(cnx);
++    UNREFERENCED_PARAMETER(stream_id);
++    UNREFERENCED_PARAMETER(bytes);
++    UNREFERENCED_PARAMETER(length);
++    UNREFERENCED_PARAMETER(stream_ctx);
++#endif
++    if (fin_or_event == picoquic_callback_close) {
++        test_ctx->nb_close++;
++        if (test_ctx->nb_deleted > test_ctx->nb_close) {
++            test_ctx->close_after_delete = 1;
++        }
++    }
++    return 0;
++}
++
++static void cnx_deleted_test_fn(picoquic_cnx_t* cnx, void* cnx_deleted_ctx)
++{
++    cnx_deleted_test_ctx_t* test_ctx = (cnx_deleted_test_ctx_t*)cnx_deleted_ctx;
++
++    if (test_ctx->nb_deleted < 2) {
++        test_ctx->deleted_cnx[test_ctx->nb_deleted] = cnx;
++    }
++    test_ctx->nb_deleted++;
++}
++
++int cnx_deleted_callback_test(void)
++{
++    int ret = 0;
++    cnx_deleted_test_ctx_t test_ctx;
++    picoquic_cnx_t* cnx[2] = { NULL, NULL };
++    struct sockaddr_in addr;
++    picoquic_quic_t* quic = picoquic_create(8, NULL, NULL, NULL, NULL, NULL, NULL,
++        NULL, NULL, NULL, 0, NULL, NULL, NULL, 0);
++
++    memset(&test_ctx, 0, sizeof(test_ctx));
++    memset(&addr, 0, sizeof(addr));
++    addr.sin_family = AF_INET;
++    addr.sin_port = 4443;
++
++    if (quic == NULL) {
++        ret = -1;
++    }
++    else {
++        picoquic_set_cnx_deleted_callback(quic, cnx_deleted_test_fn, &test_ctx);
++        for (int i = 0; ret == 0 && i < 2; i++) {
++            cnx[i] = picoquic_create_cnx(quic, picoquic_null_connection_id, picoquic_null_connection_id,
++                (struct sockaddr*)&addr, 0, 0, NULL, NULL, 1);
++            if (cnx[i] == NULL) {
++                ret = -1;
++            }
++            else {
++                picoquic_set_callback(cnx[i], cnx_deleted_test_callback, &test_ctx);
++            }
++        }
++
++        if (ret == 0) {
++            /* Clearing the callback, as h3zero does, must not suppress the deleted callback */
++            picoquic_set_callback(cnx[0], NULL, NULL);
++            picoquic_delete_cnx(cnx[0]);
++            if (test_ctx.nb_deleted != 1 || test_ctx.deleted_cnx[0] != cnx[0] || test_ctx.nb_close != 0) {
++                ret = -1;
++            }
++        }
++
++        /* The remaining connection is deleted when the QUIC context is freed */
++        picoquic_free(quic);
++
++        if (ret == 0 && (test_ctx.nb_deleted != 2 || test_ctx.deleted_cnx[1] != cnx[1] ||
++            test_ctx.nb_close != 1 || test_ctx.close_after_delete)) {
++            DBG_PRINTF("Deleted %d, close %d, close after delete %d",
++                test_ctx.nb_deleted, test_ctx.nb_close, test_ctx.close_after_delete);
++            ret = -1;
++        }
++    }
++
++    return ret;
++}
+diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
+index 31b5f126e..616359cb8 100644
+--- a/picoquictest/picoquictest.h
++++ b/picoquictest/picoquictest.h
+@@ -61,6 +61,7 @@ int bytestream_test(void);
+ int create_cnx_test(void);
+ int create_quic_test(void);
+ int stateless_packet_queue_limit_test(void);
++int cnx_deleted_callback_test(void);
+ int parseheadertest(void);
+ int incoming_initial_test(void);
+ int header_length_test(void);

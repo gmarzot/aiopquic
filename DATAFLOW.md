@@ -87,8 +87,8 @@ sequenceDiagram
 
     Note over WK,App: backpressure return path
     alt stream queue was full (BufferError raised to caller)
-        WK-->>API: STREAM_TX_DRAINED (CAS-armed, once per fill-drain cycle,<br/>spills to the overflow if rx_event_ring is full)
-        API->>API: asyncio.wait FIRST_COMPLETED on per-stream + ring events,<br/>then retry the same buffer
+        WK-->>API: STREAM_TX_DRAINED (once per arm: the next pull, or once the write<br/>fits for send_stream_data_drained; spills to the overflow if rx_event_ring is full)
+        API->>API: await the one event the send armed (per-stream on StreamRingFull,<br/>else ring); a stream wake short of the write re-arms;<br/>then retry the same buffer
     end
     alt tx_event_ring drains to the 50% low-water after being full
         WK-->>API: TX_EVENT_RING_DRAINED
@@ -266,7 +266,7 @@ Counter signature: `*_arms = 0`, `rx_event_drops = 0`,
 
 | Parameter | Default | Bounds |
 |---|---|---|
-| `QuicConfiguration.max_data` | 16 MiB | cnx-level inbound FC (initial; picoquic auto-extends) |
+| `QuicConfiguration.max_data` | 16 MiB | cnx-level inbound FC: a sliding window past bytes received; bounds reorder memory (~6x) |
 | `QuicConfiguration.max_stream_data` | 16 MiB | per-stream inbound window AND `sc->rx` size |
 | `QuicConfiguration.stream_ring_cap` | 4 MiB | per-stream `sc->tx` hard cap |
 | `QuicConfiguration.tx_max_queued_bytes` | 4 MiB (0/None off) | outbound queue per connection (WT: per session) |
