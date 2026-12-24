@@ -531,6 +531,8 @@ cdef extern from "c/callback.h":
         uint8_t mtu_probe_sent
         uint32_t send_mtu_changes
         uint64_t send_mtu_changed_us
+        uint64_t packets_sent
+        uint64_t packets_received
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -2846,6 +2848,12 @@ cdef class TransportContext:
         the last, 0 before any. Changes that undo each other between two
         snapshots are not seen.
 
+        `packets_sent` and `packets_received` count the whole connection
+        (all paths, all packet types): UDP datagrams prepared for sending,
+        with packets coalesced in one datagram counted once, and QUIC
+        packets received and accepted, each coalesced packet counted.
+        `sent` is the next packet number, not a count.
+
         Values are as of the last worker snapshot; each call asks for a
         fresh one, and any caller's request replaces it. `time_us` is the
         worker's picoquic time when it was taken, in microseconds: a rate
@@ -2888,6 +2896,8 @@ cdef class TransportContext:
             'mtu_probe_sent': bool(s.mtu_probe_sent),
             'send_mtu_changes': s.send_mtu_changes,
             'send_mtu_changed_us': s.send_mtu_changed_us,
+            'packets_sent': s.packets_sent,
+            'packets_received': s.packets_received,
         }
 
     @property
