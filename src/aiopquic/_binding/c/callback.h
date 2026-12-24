@@ -1137,6 +1137,10 @@ typedef struct {
      * snapshots. */
     uint32_t send_mtu_changes;
     uint64_t send_mtu_changed_us;
+    /* Whole connection: UDP datagrams prepared for sending (coalesced
+     * packets count once); QUIC packets received and accepted. */
+    uint64_t packets_sent;
+    uint64_t packets_received;
 } aiopquic_cnx_snapshot_t;
 
 /* Worker thread only. */
@@ -1176,6 +1180,8 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     }
     s->data_sent = picoquic_get_data_sent(cnx);
     s->data_received = picoquic_get_data_received(cnx);
+    s->packets_sent = cnx->nb_packets_sent;
+    s->packets_received = cnx->nb_packets_received;
     s->session_resumed = picoquic_tls_is_psk_handshake(cnx) ? 1 : 0;
     struct sockaddr* sa = NULL;
     picoquic_get_peer_addr(cnx, &sa);

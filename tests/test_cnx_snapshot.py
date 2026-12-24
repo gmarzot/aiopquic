@@ -13,7 +13,7 @@ import pytest
 from aiopquic.asyncio import connect, serve_dispatch
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
-from aiopquic.asyncio.webtransport import connect_webtransport
+from aiopquic.asyncio.webtransport import connect_webtransport, serve_webtransport
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import StreamDataReceived
 
@@ -221,5 +221,93 @@ async def test_dispatched_connections_carry_their_stack_snapshot():
             assert s.path_quality()
         assert _EchoServer.alpns[0] == RAW_ALPN
         assert wt_alpns == ["h3"]
+    finally:
+        server.close()
+
+
+class _Keep(QuicConnectionProtocol):
+    last = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _Keep.last = self
+
+
+async def _fresh(conn):
+    """A path_quality taken after this call."""
+    t = conn.path_quality()["time_us"]
+    await _eventually(lambda: conn.path_quality()["time_us"] > t)
+    return conn.path_quality()
+
+
+async def _check_packet_counts(client, server, send, size):
+    # Deltas from after the handshake, whose coalesced packets the receiver
+    # counts one by one. For each direction the receiver's base snapshot
+    # follows the sender's and its end precedes it, so on a lossless path
+    # received cannot exceed sent.
+    await asyncio.sleep(0.3)
+    c0, s0, c1 = (await _fresh(client), await _fresh(server),
+                  await _fresh(client))
+    for q in (c0, s0):
+        assert q["packets_sent"] > 0 and q["packets_received"] > 0, q
+    await send()
+    await _eventually(lambda: server.path_quality()["bytes_received"]
+                      > s0["bytes_received"] + size)
+    await asyncio.sleep(0.3)
+    s1, c2, s2 = (await _fresh(server), await _fresh(client),
+                  await _fresh(server))
+    up_sent = c2["packets_sent"] - c0["packets_sent"]
+    up_recv = s1["packets_received"] - s0["packets_received"]
+    down_sent = s2["packets_sent"] - s0["packets_sent"]
+    down_recv = c2["packets_received"] - c1["packets_received"]
+    assert up_sent >= size // 1500, (c0, c2)
+    assert down_sent > 0 and down_recv > 0, (s0, s2, c1, c2)
+    assert up_sent - 2 <= up_recv <= up_sent, (c0, s0, s1, c2)
+    assert down_sent - 2 <= down_recv <= down_sent, (s0, c1, c2, s2)
+
+
+async def test_path_quality_counts_packets_raw():
+    port = next_port()
+    _Keep.last = None
+    server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                         create_protocol=_Keep)
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_client_cfg()) as client:
+            quic = client._quic
+            await _eventually(lambda: _Keep.last is not None)
+            size = 200_000
+
+            async def send():
+                sid = quic.get_next_available_stream_id()
+                quic.send_stream_data(sid, b"y" * size, end_stream=True)
+
+            await _check_packet_counts(quic, _Keep.last._quic, send, size)
+    finally:
+        server.close()
+
+
+async def test_path_quality_counts_packets_webtransport():
+    port = next_port()
+    sessions = []
+
+    async def handler(session):
+        sessions.append(session)
+        await session._session_closed.wait()
+
+    server = await serve_webtransport(
+        "127.0.0.1", port, WT_PATH, handler=handler, cert_file=CERT_FILE,
+        key_file=KEY_FILE)
+    try:
+        async with connect_webtransport("127.0.0.1", port, WT_PATH, sni=SNI,
+                                        ca_file=CA_FILE) as wt:
+            await _eventually(lambda: bool(sessions))
+            size = 200_000
+
+            async def send():
+                sid = await wt.create_stream(bidir=False)
+                wt.send_stream_data(sid, b"w" * size, end_stream=True)
+
+            await _check_packet_counts(wt, sessions[0], send, size)
     finally:
         server.close()

@@ -331,6 +331,11 @@ does neither stops the build: drop or regenerate it.
   `path_quality()["send_mtu"]` is the size; `send_mtu_changes` (last at `send_mtu_changed_us`)
   counts changes seen from one `path_quality()` snapshot to the next, so changes that undo each
   other between two reads are not seen. Nothing is added on the send path.
+- `path_quality()["packets_sent"]` and `["packets_received"]` count the whole connection, all paths
+  and packet types: datagrams prepared for sending (packets coalesced in one datagram count once)
+  and QUIC packets received and accepted, so a peer's received runs ahead of sent by the
+  handshake's coalesced packets: compare deltas taken after it. `sent` is the next packet number,
+  not a count.
 - `max_stream_data` (16 MiB) is both the advertised window and the per-stream RX ring.
 - A stalled consumer back-pressures the peer to silence and the connection idles out; set
   `keep_alive_interval`. On a closed raw connection `send_stream_data()` silently does nothing;
