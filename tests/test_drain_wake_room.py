@@ -562,7 +562,11 @@ async def test_refused_next_pull_wake_is_posted(kind, arm):
             await asyncio.wait_for(ev.wait(), 10)
         finally:
             left = _drain_push_faults(t, 0)
-        assert left == 0 and t.counters["drain_owed_posted"] >= 1
+        # The post is counted after its push, so the wake can arrive first.
+        sc = t.stream_counters(s.sc(sid))
+        assert left == 0 and sc["drain_dropped"] == 1, sc
+        assert sc["drain_fires"] == 0, sc
+        await _until(lambda: t.counters["drain_owed_posted"] >= 1)
         await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
         await s.wait_fins(1)
 
