@@ -562,7 +562,11 @@ async def test_refused_next_pull_wake_is_posted(kind, arm):
             await asyncio.wait_for(ev.wait(), 10)
         finally:
             left = _drain_push_faults(t, 0)
-        assert left == 0 and t.counters["drain_owed_posted"] >= 1
+        # The post is counted after its push, so the wake can arrive first.
+        sc = t.stream_counters(s.sc(sid))
+        assert left == 0 and sc["drain_dropped"] == 1, sc
+        assert sc["drain_fires"] == 0, sc
+        await _until(lambda: t.counters["drain_owed_posted"] >= 1)
         await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
         await s.wait_fins(1)
 
@@ -612,14 +616,30 @@ async def test_writers_with_different_needs_and_two_streams(kind):
         assert at_end[other] >= total[other] // 4, (ended, total)
 
 
+class _CountedWaits(asyncio.Event):
+    """A stream's drain event that counts the waits it ends."""
+    waits = 0
+
+    async def wait(self):
+        woke = await super().wait()
+        self.waits += 1
+        return woke
+
+
 @needs_certs
 @pytest.mark.parametrize("kind", sorted(STACKS))
 async def test_early_wakes_fall_back_to_a_rearm(kind):
     """Next-pull arms on a parked stream wake its writer short of its write;
     the writer re-arms its need and every write still lands whole."""
-    async with STACKS[kind]() as s:
+    # The receive window keeps each loop turn's drain far below a write.
+    server_cfg = QuicConfiguration(
+        is_client=False, max_stream_data=16 * 1024,
+        **({"alpn_protocols": [ALPN]} if kind == "raw" else {}))
+    async with STACKS[kind](server_cfg) as s:
         sid = await s.stream()
         blocks = _blocks(4, 32, RING // 2)
+        parks = _count_parks(s.conn)
+        wakes = s.conn._stream_tx_drain_events[sid] = _CountedWaits()
         stop = asyncio.Event()
 
         async def poke():
@@ -630,16 +650,24 @@ async def test_early_wakes_fall_back_to_a_rearm(kind):
         poker = asyncio.create_task(poke())
         try:
             for blk in blocks:
+                refused = parks.get(sid, 0)
                 await asyncio.wait_for(
                     s.conn.send_stream_data_drained(sid, blk), 10)
+                # A short wake re-arms; it never retries the send.
+                assert parks.get(sid, 0) - refused <= 1, parks
         finally:
             stop.set()
             await poker
-        counters = s.conn._transport.stream_counters(s.sc(sid))
+        t = s.conn._transport
+        fires = t.stream_counters(s.sc(sid))["drain_fires"]
+        posted = t.counters["drain_owed_posted"]
         await s.conn.send_stream_data_drained(sid, b"", end_stream=True)
         await s.wait_fins(1)
         assert bytes(s.got[sid]) == b"".join(blocks)
-        assert counters["drain_fires"] > len(blocks), counters
+        n = parks.get(sid, 0)
+        # Each wait beyond one per refused send followed a short wake.
+        assert wakes.waits > n, (wakes.waits, n)
+        assert fires + posted >= wakes.waits, (fires, posted, wakes.waits)
 
 
 # A chain's later stream sends only once the earlier one ends, as long as
