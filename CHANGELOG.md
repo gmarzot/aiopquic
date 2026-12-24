@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- A peer's RESET_STREAM is logged at DEBUG, not WARNING; the application still gets `StreamReset` with the error code.
 - `worker_prepare_to_send_pulled_bytes` counts WebTransport stream bytes too (raw QUIC only before).
 - `path_quality()` reports the packet size in use (`send_mtu`), the last MTU probe size lost, whether a probe is in flight, and a count of size changes seen between snapshots (`send_mtu_changes`, last at `send_mtu_changed_us`); `QuicConfiguration.pmtud` accepts `"required"`, which probes ahead of data after the handshake. Defaults are unchanged.
 - Fix: a WebTransport session released after h3zero freed its CONNECT stream no longer leaves a peer stream that had delivered only its header pointing at the freed session; a later reset or data on that stream read freed memory. The stream is now ended with WT_SESSION_GONE, as when CONNECT is still there.
