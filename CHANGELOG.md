@@ -3,6 +3,7 @@
 ## v0.8.0 (unreleased)
 
 - `path_quality()` reports `packets_sent` and `packets_received`, the connection's counts of packets sent and received; `sent` stays the next packet number.
+- Fix: the side of a connection that only receives no longer reports loss on a path without any (`path_quality()['lost']`, about 19 a second on a 20 Mb/s upload) nor passes it to congestion control: ACK-only packets the peer acknowledges late are not counted as lost.
 - A peer's RESET_STREAM is logged at DEBUG, not WARNING; the application still gets `StreamReset` with the error code.
 - `worker_prepare_to_send_pulled_bytes` counts WebTransport stream bytes too (raw QUIC only before).
 - `path_quality()` reports the packet size in use (`send_mtu`), the last MTU probe size lost, whether a probe is in flight, and a count of size changes seen between snapshots (`send_mtu_changes`, last at `send_mtu_changed_us`); `QuicConfiguration.pmtud` accepts `"required"`, which probes ahead of data after the handshake. Defaults are unchanged.

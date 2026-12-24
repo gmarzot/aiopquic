@@ -1,0 +1,44 @@
+diff --git a/picoquic/loss_recovery.c b/picoquic/loss_recovery.c
+index 02610bd8..dcc692d1 100644
+--- a/picoquic/loss_recovery.c
++++ b/picoquic/loss_recovery.c
+@@ -904,6 +904,30 @@ static void picoquic_check_path_mtu_on_losses(
+     }
+ }
+ 
++/* A loss counts only for packets the peer must ACK: ack-eliciting ones, and PATH_CHALLENGE or
++ * PATH_RESPONSE, which picoquic_is_packet_ack_eliciting() leaves out as they are not repeated. */
++static int picoquic_is_packet_loss_counted(picoquic_packet_t* packet)
++{
++    int is_counted = picoquic_is_packet_ack_eliciting(packet);
++
++    if (!is_counted && !packet->is_ack_trap) {
++        size_t frame_length = 0;
++        size_t byte_index = packet->offset;
++
++        while (byte_index < packet->length && !is_counted) {
++            int frame_is_pure_ack = 0;
++            uint8_t frame_type = packet->bytes[byte_index];
++            if (picoquic_skip_frame(&packet->bytes[byte_index],
++                packet->length - byte_index, &frame_length, &frame_is_pure_ack) != 0) {
++                break;
++            }
++            is_counted = (frame_type == picoquic_frame_type_path_challenge || frame_type == picoquic_frame_type_path_response);
++            byte_index += frame_length;
++        }
++    }
++    return is_counted;
++}
++
+ static void picoquic_count_and_notify_loss(
+     picoquic_cnx_t* cnx, picoquic_packet_t * old_p, int timer_based_retransmit, uint64_t current_time)
+ {
+@@ -916,7 +940,7 @@ static void picoquic_count_and_notify_loss(
+         cnx->nb_retransmission_total++;
+     }
+ 
+-    if (picoquic_is_packet_after_cc_reset(old_p)) {
++    if (picoquic_is_packet_after_cc_reset(old_p) && picoquic_is_packet_loss_counted(old_p)) {
+         old_p->send_path->nb_losses_found++;
+         if (timer_based_retransmit == 0) {
+             if (old_p->send_path->nb_loss_ranges_found == 0 ||
