@@ -175,6 +175,10 @@ Its streams can then join a `DestSet` for the writes after the first.
   `OPENSSL_ROOT_DIR`; binding sources always relink.
 - `AIOPQUIC_PERF=1` (default) is host-tuned and not portable; `AIOPQUIC_WHEEL_BUILD=1` is portable
   (CI, wheels).
+- `AIOPQUIC_MAX_PACKET_SIZE=9000 ./build.sh` compiles picoquic and the extension for packets up to
+  that size (1536 to 65535, default 1536), for jumbo frames with `QuicConfiguration.mtu_max`. Every
+  stored packet and receive buffer grows with it. `_transport.MAX_PACKET_SIZE` and
+  `aiopquic.versions` show it.
 - The Cython extensions add `-O3` after `$CFLAGS`, because setuptools replaces Python's CFLAGS
   with the environment's; `AIOPQUIC_PERF=0` leaves the caller's flags alone.
 - AES-GCM is the main performance variable. x86_64 builds and wheels use picotls Fusion (CPUID-gated);
@@ -294,6 +298,7 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-ack-only-loss-uncounted` | A lost packet counts as a loss and reaches congestion control only if the peer must ACK it; ACK-only packets the peer acknowledged late were counted, so a side that only receives reported loss on a clean path | Same change upstream after our pin (34e09bcf, 738bbc43, 25237ab6): drop at the next sync |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
+| `picoquic-max-packet-size-option` | `PICOQUIC_MAX_PACKET_SIZE` can be set at build time and sizes the packet loop's receive buffers; the initial and minimum congestion windows and the undecrypted-packet limit stay as at 1536 | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
 | `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Upstream candidate |
 | `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Merged upstream (#2437, #2439): drop at the next sync |
@@ -331,6 +336,10 @@ does neither stops the build: drop or regenerate it.
   `path_quality()["send_mtu"]` is the size; `send_mtu_changes` (last at `send_mtu_changed_us`)
   counts changes seen from one `path_quality()` snapshot to the next, so changes that undo each
   other between two reads are not seen. Nothing is added on the send path.
+- `QuicConfiguration.mtu_max` is the largest IP packet, headers included (UDP payload 28 bytes less on
+  IPv4, 48 on IPv6), and must be set on both ends: a peer sends no more than the size it was told,
+  1440 bytes when unset. On a path that drops the larger probes, packets settle at 1400 bytes.
+  `max_datagram_payload()` stays at most 1200.
 - `path_quality()["packets_sent"]` and `["packets_received"]` count the whole connection, all paths
   and packet types: datagrams prepared for sending (packets coalesced in one datagram count once)
   and QUIC packets received and accepted, so a peer's received runs ahead of sent by the

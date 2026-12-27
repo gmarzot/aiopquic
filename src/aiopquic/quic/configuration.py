@@ -192,10 +192,17 @@ class QuicConfiguration:
     # is a lot to send; "blocked" never. path_quality() reports the size in
     # use (send_mtu) and counts its changes (send_mtu_changes).
     pmtud: str = "basic"
+    # Largest IP packet to send, headers included (28 bytes on IPv4, 48 on
+    # IPv6); the peer is told to send no larger UDP payload. Set it on both
+    # ends to use a larger path MTU, e.g. 9000. None keeps picoquic's
+    # defaults. Above 1536 the build must allow it (AIOPQUIC_MAX_PACKET_SIZE).
+    # Packets never go below the start size.
+    mtu_max: int | None = None
 
     def __post_init__(self) -> None:
         from aiopquic._binding._transport import (
             check_congestion_control_algorithm, check_congestion_control_options,
+            check_mtu_max,
         )
         check_congestion_control_algorithm(self.congestion_control_algorithm)
         check_congestion_control_options(self.congestion_control_options,
@@ -204,6 +211,7 @@ class QuicConfiguration:
             raise ValueError(f"unsupported cipher suite {self.cipher_suite:#06x}")
         if self.pmtud not in ("basic", "required", "delayed", "blocked"):
             raise ValueError(f"unsupported pmtud policy {self.pmtud!r}")
+        check_mtu_max(self.mtu_max)
         if self.ip_family not in (None, socket.AF_INET, socket.AF_INET6):
             raise ValueError(f"unsupported ip_family {self.ip_family}")
         for version in self.supported_versions or ():

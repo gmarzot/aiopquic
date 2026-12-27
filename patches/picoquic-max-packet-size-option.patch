@@ -1,0 +1,55 @@
+diff --git a/picoquic/picoquic.h b/picoquic/picoquic.h
+index 05bc4ca7..003acc82 100644
+--- a/picoquic/picoquic.h
++++ b/picoquic/picoquic.h
+@@ -148,7 +148,9 @@ extern "C" {
+ #define PICOQUIC_TRANSPORT_UNSTABLE_INTERFACE (0x3e76) /* Per draft quic multipath 20 */
+ #define PICOQUIC_TRANSPORT_NO_CID_AVAILABLE (0x3e77) /* Per draft quic multipath 20 */
+ 
++#ifndef PICOQUIC_MAX_PACKET_SIZE
+ #define PICOQUIC_MAX_PACKET_SIZE 1536
++#endif
+ #define PICOQUIC_INITIAL_MTU_IPV4 1252
+ #define PICOQUIC_INITIAL_MTU_IPV6 1232
+ #define PICOQUIC_RESET_SECRET_SIZE 16
+diff --git a/picoquic/picoquic_internal.h b/picoquic/picoquic_internal.h
+index c6028139..50d3a168 100644
+--- a/picoquic/picoquic_internal.h
++++ b/picoquic/picoquic_internal.h
+@@ -89,10 +89,11 @@ extern "C" {
+ 
+ #define PICOQUIC_MICROSEC_STATELESS_RESET_INTERVAL_DEFAULT 100000ull /* max 10 stateless reset by second by default */
+ 
+-#define PICOQUIC_CWIN_INITIAL (10 * PICOQUIC_MAX_PACKET_SIZE)
+-#define PICOQUIC_CWIN_MINIMUM (2 * PICOQUIC_MAX_PACKET_SIZE)
++#define PICOQUIC_CWIN_PACKET_SIZE 1536 /* Unit of the windows below, whatever PICOQUIC_MAX_PACKET_SIZE is */
++#define PICOQUIC_CWIN_INITIAL (10 * PICOQUIC_CWIN_PACKET_SIZE)
++#define PICOQUIC_CWIN_MINIMUM (2 * PICOQUIC_CWIN_PACKET_SIZE)
+ 
+-#define PICOQUIC_INCOMING_NOT_DECRYPTED_MAX (PICOQUIC_CWIN_INITIAL / PICOQUIC_MAX_PACKET_SIZE) /* peer cannot send more than the initial window before an ACK */
++#define PICOQUIC_INCOMING_NOT_DECRYPTED_MAX (PICOQUIC_CWIN_INITIAL / PICOQUIC_CWIN_PACKET_SIZE) /* peer cannot send more than the initial window before an ACK */
+ 
+ #define PICOQUIC_DEFAULT_CRYPTO_EPOCH_LENGTH (1<<22)
+ 
+diff --git a/picoquic/sockloop.c b/picoquic/sockloop.c
+index cd7f938a..ec0c5f30 100644
+--- a/picoquic/sockloop.c
++++ b/picoquic/sockloop.c
+@@ -402,7 +402,7 @@ static int picoquic_packet_loop_would_block(void)
+ #define PICOQUIC_RECV_BATCH 32
+ #endif
+ #ifndef PICOQUIC_RECV_PKT_MAX
+-#define PICOQUIC_RECV_PKT_MAX 1536
++#define PICOQUIC_RECV_PKT_MAX PICOQUIC_MAX_PACKET_SIZE
+ #endif
+ #ifndef PICOQUIC_RECV_CMSG
+ #define PICOQUIC_RECV_CMSG 256
+@@ -2937,7 +2937,7 @@ void* picoquic_packet_loop_v3(void* v_ctx)
+     int if_index_to;
+     uint8_t ecn_value = (quic->default_congestion_alg == NULL) ? 0 : quic->default_congestion_alg->ecn_mark;
+ #if !defined(_WINDOWS) && !defined(PICOQUIC_WITH_IO_URING)
+-    uint8_t buffer[1536];
++    uint8_t buffer[PICOQUIC_MAX_PACKET_SIZE];
+ #endif
+     uint8_t* send_buffer = NULL;
+     size_t send_length = 0;

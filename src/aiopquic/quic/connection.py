@@ -300,6 +300,7 @@ class QuicConnection:
             ticket_file=cfg.session_ticket_file,
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
+            mtu_max=cfg.mtu_max,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
 
@@ -1602,6 +1603,7 @@ class QuicEngine:
             ticket_file=cfg.session_ticket_file if cfg.is_client else None,
             ip_family=-1 if cfg.ip_family is None else cfg.ip_family,
             pmtud_policy=cfg.pmtud,
+            mtu_max=cfg.mtu_max,
             reset_stream_at=getattr(cfg, 'reset_stream_at', True),
         )
         kwargs.update(extra)

@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import sys
 from setuptools import Extension, setup
 from Cython.Build import cythonize
@@ -176,6 +177,41 @@ if platform.system() == "Linux":
 if os.environ.get("AIOPQUIC_IO_URING", "0") == "1" and platform.system() == "Linux":
     define_macros.append(("PICOQUIC_WITH_IO_URING", "1"))
 
+_DEFAULT_MAX_PACKET_SIZE = 1536
+
+
+def _max_packet_size() -> int:
+    """picoquic's compiled maximum packet size, from the environment."""
+    value = os.environ.get("AIOPQUIC_MAX_PACKET_SIZE", "")
+    if not value:
+        return _DEFAULT_MAX_PACKET_SIZE
+    if (not re.fullmatch(r"[1-9][0-9]{3,4}", value)
+            or not _DEFAULT_MAX_PACKET_SIZE <= int(value) <= 65535):
+        sys.exit("ERROR: AIOPQUIC_MAX_PACKET_SIZE must be 1536 to 65535, "
+                 f"not {value!r}")
+    return int(value)
+
+
+def _native_max_packet_size() -> int | None:
+    """The size the picoquic libraries were built with; None if unknown."""
+    try:
+        with open(os.path.join(PICOQUIC_BUILD, "CMakeCache.txt")) as f:
+            m = re.search(r"PICOQUIC_MAX_PACKET_SIZE=(\d+)", f.read())
+    except OSError:
+        return None
+    return int(m.group(1)) if m else _DEFAULT_MAX_PACKET_SIZE
+
+
+# picoquic's buffers and structs are sized by it: libraries and extension
+# must agree.
+max_packet_size = _max_packet_size()
+if _needs_libs and _native_max_packet_size() not in (None, max_packet_size):
+    sys.exit(f"ERROR: picoquic was built for packets of {_native_max_packet_size()} "
+             f"bytes, AIOPQUIC_MAX_PACKET_SIZE asks for {max_packet_size}. "
+             "Run: ./build.sh")
+if max_packet_size != _DEFAULT_MAX_PACKET_SIZE:
+    define_macros.append(("PICOQUIC_MAX_PACKET_SIZE", str(max_packet_size)))
+
 # setuptools replaces Python's CFLAGS (which carry -O3) with $CFLAGS, so
 # an environment CFLAGS would build the extensions unoptimized. AIOPQUIC_PERF=0
 # keeps a debug build's own flags.
@@ -282,7 +318,6 @@ def _git_info(path):
 
 def _picoquic_version(path):
     """Parse PICOQUIC_VERSION "X.Y.Z" out of picoquic.h, or "unknown"."""
-    import re
     header = os.path.join(path, "picoquic", "picoquic.h")
     try:
         with open(header) as _h:

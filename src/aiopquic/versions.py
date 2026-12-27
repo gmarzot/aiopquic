@@ -335,6 +335,17 @@ def _format_openssl(info: tuple[str, str | None]) -> str:
     return f"{label}{ver} ({_abbrev(path)})" if path else f"{label}{ver}"
 
 
+def _format_max_packet() -> str | None:
+    """Line naming the build's maximum packet size when not the default."""
+    try:
+        from aiopquic._binding._transport import MAX_PACKET_SIZE
+    except Exception:
+        return None
+    if MAX_PACKET_SIZE == 1536:
+        return None
+    return f"  - {'packet:':<{_LABEL_W}}max {MAX_PACKET_SIZE} bytes"
+
+
 def print_versions(file=sys.stdout) -> None:
     import aiopquic
     dist = _dist("aiopquic")
@@ -350,6 +361,9 @@ def print_versions(file=sys.stdout) -> None:
     ossl = _openssl_info()
     if ossl is not None:
         print(_format_openssl(ossl) + _openssl_note(), file=file)
+    max_packet = _format_max_packet()
+    if max_packet is not None:
+        print(max_packet, file=file)
 
 
 def main() -> int:
