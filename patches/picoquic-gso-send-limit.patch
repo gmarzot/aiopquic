@@ -1,0 +1,13 @@
+diff --git a/picoquic/sockloop.c b/picoquic/sockloop.c
+index cd7f938a..1132879e 100644
+--- a/picoquic/sockloop.c
++++ b/picoquic/sockloop.c
+@@ -3052,7 +3052,7 @@ void* picoquic_packet_loop_v3(void* v_ctx)
+         nb_sockets_available = nb_sockets;
+ 
+         if (udp_gso_available && !param->do_not_use_gso) {
+-            send_buffer_size = 0xFFFF;
++            send_buffer_size = 65507; /* Largest UDP payload over IPv4 */
+             send_msg_ptr = &send_msg_size;
+         }
+         send_buffer = malloc(send_buffer_size);
