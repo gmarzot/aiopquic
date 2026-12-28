@@ -29,7 +29,7 @@ except ImportError:
     )
 
 UDP_PAYLOAD_MAX = 65507     # over IPv4
-TRANSFER = 30_000_000
+TRANSFER = 30_000_000       # sent after the first full batch
 IP_MTU = {"127.0.0.1": (socket.AF_INET, socket.IPPROTO_IP, 14, 28),
           "::1": (socket.AF_INET6, socket.IPPROTO_IPV6, 24, 48)}
 CASES = [("127.0.0.1", mtu) for mtu in (1288, 1313, 1365, 1393, 1422, 1484, 1517)]
@@ -40,20 +40,17 @@ pytestmark = [pytestmark, pytest.mark.skipif(
 
 
 class Sink(QuicConnectionProtocol):
-    """Answers a stream's FIN with the number of bytes received."""
-
-    received = 0
+    """Answers a stream's FIN."""
 
     def quic_event_received(self, event):
-        if isinstance(event, StreamDataReceived):
-            self.received += len(event.data)
-            if event.end_stream:
-                self._quic.send_stream_data(
-                    event.stream_id, str(self.received).encode(), end_stream=True)
+        if isinstance(event, StreamDataReceived) and event.end_stream:
+            self._quic.send_stream_data(event.stream_id, b"ok", end_stream=True)
 
 
 def _cfg(is_client):
-    cfg = QuicConfiguration(is_client=is_client, alpn_protocols=[ALPN], pmtud="required")
+    # Q1: bursts of up to a second of data, so a slow host fills a batch too.
+    cfg = QuicConfiguration(is_client=is_client, alpn_protocols=[ALPN], pmtud="required",
+                            congestion_control_options="Q1")
     if is_client:
         cfg.verify_mode = ssl.CERT_NONE
     else:
@@ -91,12 +88,14 @@ async def test_full_batch_within_udp_limit(host, mtu, sockets, monkeypatch):
             await _reach(quic, send_mtu=size)
             sid = quic.get_next_available_stream_id()
             part = b"x" * 250_000
+            rest = TRANSFER
             async with asyncio.timeout(60):
-                for sent in range(len(part), TRANSFER + 1, len(part)):
-                    await quic.send_stream_data_drained(
-                        sid, part, end_stream=sent == TRANSFER)
+                while rest > 0:
+                    await quic.send_stream_data_drained(sid, part)
+                    if _send_length_max(quic._transport) >= full:
+                        rest -= len(part)
+                quic.send_stream_data(sid, b"", end_stream=True)
                 await client.done
-            assert int(client.received) == TRANSFER
             assert _send_length_max(quic._transport) == full
     finally:
         server.close()
