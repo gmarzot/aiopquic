@@ -229,6 +229,43 @@ class WebTransportSession:
         the session is established (after open() returns / acceptance)."""
         return self._state.negotiated_wt_protocol
 
+    # What the client sent when it opened a server session: unverified peer
+    # input, any characters, invalid UTF-8 replaced. Readable after the
+    # session closes. None or [] on a client session.
+
+    @property
+    def sni(self) -> str | None:
+        """The TLS server name the client sent, None if it sent none.
+        Unverified; cut at 255 bytes. None on a client session."""
+        return self._state.client_sni
+
+    @property
+    def authority(self) -> str | None:
+        """The :authority of the client's CONNECT, None if absent.
+        Unverified; cut at 512 bytes. None on a client session."""
+        return self._state.client_authority
+
+    @property
+    def path(self) -> str | None:
+        """The :path of the client's CONNECT with its query, which may hold
+        a token. Unverified; cut at 1024 bytes. None on a client session."""
+        return self._state.client_path
+
+    @property
+    def origin(self) -> str | None:
+        """The Origin header of the client's CONNECT, None if absent, as
+        from most clients that are not browsers. Unverified; cut at 512
+        bytes. None on a client session."""
+        return self._state.client_origin
+
+    @property
+    def offered_protocols(self) -> list[str]:
+        """The names in the client's WT-Available-Protocols, in its order,
+        without quotes and parameters; [] if absent. Unverified; a name is
+        cut at 255 bytes and names past 1024 bytes in all are left out. []
+        on a client session."""
+        return self._state.client_protocols
+
     @property
     def is_server(self) -> bool:
         return self._role == "server"

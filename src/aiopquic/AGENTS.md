@@ -114,6 +114,15 @@ connection) switches congestion control, seeding the new algorithm with each pat
 `WebTransportSession` return `(host, port)` (IPv4-mapped IPv6 as IPv4), or None before the
 connection is known and after it closes. A server has them from its first event or handler call.
 
+**What the client sent.** On a server, from its first event or handler call and still after the
+close: `QuicConnection.sni` and `.offered_alpns`; `WebTransportSession.sni`, `.authority`, `.path`
+(with the query, which may hold a token), `.origin` and `.offered_protocols`
+(WT-Available-Protocols). None or `[]` when the client sent none, and on a client. Unverified peer
+input: any characters, control characters included, so escape them in a log; invalid UTF-8 is
+replaced. Cut at 255 bytes (`sni`), 512 (`authority`, `origin`) and 1,024 (`path`); a list leaves
+out the names past 1,024 bytes in all. A client refused before a session exists (no common ALPN or
+WebTransport protocol, wrong path) is not reported.
+
 **TX backpressure.** `send_stream_data()` is all-or-nothing: `BufferError` commits nothing, so
 resend the same buffer; `ValueError` means one write exceeds `stream_ring_cap` (4 MiB).
 `await send_stream_data_drained()` does the waiting, woken once the write fits. `StreamRingFull`
