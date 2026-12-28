@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: a GSO send never exceeds the largest UDP payload the kernel accepts (65,507 bytes); at some packet sizes the kernel refused full batches and every packet in them was lost.
 - `path_quality()` reports `packets_sent` and `packets_received`, the connection's counts of packets sent and received; `sent` stays the next packet number.
 - Fix: the side of a connection that only receives no longer reports loss on a path without any (`path_quality()['lost']`, about 19 a second on a 20 Mb/s upload) nor passes it to congestion control: ACK-only packets the peer acknowledges late are not counted as lost.
 - A peer's RESET_STREAM is logged at DEBUG, not WARNING; the application still gets `StreamReset` with the error code.

@@ -6086,6 +6086,19 @@ def _default_datagram_priority(TransportContext t):
     return aiopquic_test_default_datagram_priority(t._quic)
 
 
+def _set_peer_packet_size(TransportContext t, uint32_t size):
+    """Tell peers of later connections to send at most size bytes of UDP
+    payload (test only)."""
+    cdef picoquic_tp_t tp = picoquic_get_default_tp(t._quic)[0]
+    tp.max_packet_size = size
+    picoquic_set_default_tp(t._quic, &tp)
+
+
+def _send_length_max(TransportContext t):
+    """Longest send so far, or AIOPQUIC_SEND_LENGTH_MAX if larger (test only)."""
+    return t._param.send_length_max
+
+
 def _wt_datagram_priority(WebTransportSessionState st):
     """Datagram priority of a WT session's connection, -1 for none (test only)."""
     if st._wt is NULL:
