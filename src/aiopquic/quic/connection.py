@@ -224,8 +224,11 @@ class QuicConnection:
         # _create_failed when it could not create the cnx.
         self._created = asyncio.Event()
         self._create_failed = False
+        self._sni: str | None = None
+        self._offered_alpns: list[str] = []
         if cnx_ptr != 0:
             self._created.set()
+            self._keep_client_hello()
 
     @property
     def configuration(self) -> QuicConfiguration:
@@ -237,6 +240,26 @@ class QuicConnection:
         worker no longer drains TX rings; sends become no-ops, so
         callers in produce loops should stop writing."""
         return self._closed
+
+    def _keep_client_hello(self) -> None:
+        self._sni, self._offered_alpns = (
+            self._transport.client_hello_info(self._cnx_ptr))
+
+    @property
+    def sni(self) -> str | None:
+        """On a server, the TLS server name the client sent, None if it
+        sent none; still readable after the connection closes. None on a
+        client. As sent and unverified: any characters, invalid UTF-8
+        replaced, cut at 255 bytes."""
+        return self._sni
+
+    @property
+    def offered_alpns(self) -> list[str]:
+        """On a server, the ALPN names the client offered, in its order;
+        still readable after the connection closes. [] on a client. As sent
+        and unverified, like sni; names past 1024 bytes in all are left
+        out."""
+        return list(self._offered_alpns)
 
     def _start_transport(self, port: int = 0) -> None:
         """Create and start the TransportContext."""
@@ -513,6 +536,8 @@ class QuicConnection:
                 self._cnx_ptr = cnx_ptr
                 self._connected = True
                 self._created.set()
+                if self._engine is None:
+                    self._keep_client_hello()
                 alpn = self._negotiated_alpn(cnx_ptr)
                 self._events.append(HandshakeCompleted(
                     alpn_protocol=alpn,
@@ -1562,11 +1587,8 @@ class QuicEngine:
         else:
             self._transport = TransportContext()
         keylog = cfg.secrets_log_file or os.environ.get('SSLKEYLOGFILE')
-        # Single configured ALPN keeps the simple default_alpn path
-        # (byte-identical to before). Multiple ALPNs switch to the
-        # negotiation path: client offers the list (request_alpn_list),
-        # server selects (alpn_select_fn) — both require default_alpn
-        # NULL, which start() sets when alpn_list is given.
+        # Several ALPNs: a client offers the list (request_alpn_list), a
+        # server selects from it (alpn_select_fn).
         kwargs = dict(
             port=port,
             cert_file=cfg.certificate_file,

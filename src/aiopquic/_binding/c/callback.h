@@ -108,13 +108,48 @@
 #define AIOPQUIC_CNX_SLOT_BITS (sizeof(uintptr_t) * 4)
 #define AIOPQUIC_CNX_SLOT_MASK (((uintptr_t)1 << AIOPQUIC_CNX_SLOT_BITS) - 1)
 
+/* What a client sent about itself is copied, cut at these many bytes. */
+#define AIOPQUIC_SNI_MAX    255
+#define AIOPQUIC_NAMES_MAX  1024    /* a list of names, see aiopquic_names_add */
+
+/* An owned copy of peer bytes; freed with free(). */
+typedef struct {
+    uint32_t len;
+    uint8_t  data[];
+} aiopquic_bytes_t;
+
+/* NULL for a NULL src or out of memory. */
+static inline aiopquic_bytes_t* aiopquic_bytes_dup(const void* src, size_t len,
+                                                   size_t max) {
+    if (src == NULL) return NULL;
+    if (len > max) len = max;
+    aiopquic_bytes_t* b = (aiopquic_bytes_t*)malloc(sizeof(*b) + len);
+    if (b == NULL) return NULL;
+    b->len = (uint32_t)len;
+    if (len > 0) memcpy(b->data, src, len);
+    return b;
+}
+
+/* Append a name to a list of AIOPQUIC_NAMES_MAX bytes: a length byte, then
+ * the name, cut at 255 bytes. Returns 0 once the list is full. */
+static inline int aiopquic_names_add(uint8_t* list, size_t* used,
+                                     const void* name, size_t len) {
+    if (len > 255) len = 255;
+    if (*used + 1 + len > AIOPQUIC_NAMES_MAX) return 0;
+    list[*used] = (uint8_t)len;
+    if (len > 0) memcpy(list + *used + 1, name, len);
+    *used += 1 + len;
+    return 1;
+}
+
 typedef struct {
     picoquic_cnx_t* cnx;    /* NULL in a free slot */
     void*           handle; /* in a free slot the next one's number + 1, 0: none */
-    /* Verified client certificate: room for a snapshot, then its DER
-     * (peer_cert_len bytes); owned. */
+    /* Verified client certificate: room for a snapshot, its DER
+     * (peer_cert_len bytes), room for AIOPQUIC_CLIENT_TAIL_MAX; owned. */
     uint8_t*        peer_cert;
     uint32_t        peer_cert_len;
+    aiopquic_bytes_t* offered_alpns;    /* the client's offer, a list of names */
 } aiopquic_cnx_slot_t;
 
 /* Worker thread only. */
@@ -729,6 +764,7 @@ static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
     t->slots[i].handle = handle;
     t->slots[i].peer_cert = NULL;
     t->slots[i].peer_cert_len = 0;
+    t->slots[i].offered_alpns = NULL;
     if (aiopquic_cnx_index_put(&ctx->cnx_index, cnx, i) != 0) {
         t->slots[i].cnx = NULL;
         t->slots[i].handle = (void*)(uintptr_t)t->free_head;
@@ -752,6 +788,8 @@ static inline void aiopquic_cnx_slot_free(aiopquic_cnx_table_t* t,
     free(e->peer_cert);
     e->peer_cert = NULL;
     e->peer_cert_len = 0;
+    free(e->offered_alpns);
+    e->offered_alpns = NULL;
     e->cnx = NULL;
     e->handle = (void*)(uintptr_t)t->free_head;
     t->free_head = (uint32_t)(e - t->slots) + 1;
@@ -1020,6 +1058,7 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
         free(ctx->dgram_release_owed);
         for (uint32_t i = 0; i < ctx->live_cnxs.n; i++) {
             free(ctx->live_cnxs.slots[i].peer_cert);
+            free(ctx->live_cnxs.slots[i].offered_alpns);
         }
         free(ctx->live_cnxs.slots);
         free(ctx->cnx_index.keys);
@@ -1128,6 +1167,8 @@ typedef struct {
     aiopquic_addr_t local_addr;
     uint8_t session_resumed;            /* TLS resumed with a PSK */
     uint32_t peer_cert_len;             /* bytes of peer DER that follow */
+    uint16_t sni_len;                   /* then the client's server name */
+    uint16_t alpns_len;                 /* then its ALPN offer, a list of names */
     /* Default path: packet size (UDP payload), last probe size lost,
      * probe in flight. */
     uint32_t send_mtu;
@@ -1191,26 +1232,52 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     aiopquic_addr_fill(sa, &s->local_addr);
 }
 
+#define AIOPQUIC_CLIENT_TAIL_MAX (AIOPQUIC_SNI_MAX + AIOPQUIC_NAMES_MAX)
+
+typedef struct {
+    aiopquic_cnx_snapshot_t snap;
+    uint8_t tail[AIOPQUIC_CLIENT_TAIL_MAX];
+} aiopquic_cnx_first_t;
+
 /* A connection's first snapshot, followed by the verified peer
- * certificate's DER when it has one, in the buffer the slot allocated for
- * both at verification, so this cannot fail. Returns the bytes to push and
- * sets *len. Worker only. */
+ * certificate's DER when it has one, then on a server by the client's
+ * server name and ALPN offer. Built in *first, or with a certificate in the
+ * buffer the slot allocated at verification, so this cannot fail. Returns
+ * the bytes to push and sets *len. Worker only. */
 static inline const uint8_t* aiopquic_cnx_snapshot_first(
         aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
-        aiopquic_cnx_snapshot_t* snap, uint32_t* len) {
+        aiopquic_cnx_first_t* first, uint32_t* len) {
+    aiopquic_cnx_snapshot_t* snap = &first->snap;
     aiopquic_cnx_snapshot_fill(cnx, snap);
-    *len = (uint32_t)sizeof(*snap);
     uint32_t found = ctx != NULL
         ? aiopquic_cnx_index_find(&ctx->cnx_index, cnx) : UINT32_MAX;
     aiopquic_cnx_slot_t* e = found != UINT32_MAX
         ? &ctx->live_cnxs.slots[found] : NULL;
-    if (e == NULL || e->peer_cert == NULL) {
-        return (const uint8_t*)snap;
+    const char* sni = picoquic_is_client(cnx) ? NULL : picoquic_tls_get_sni(cnx);
+    if (sni != NULL) {
+        snap->sni_len = (uint16_t)strnlen(sni, AIOPQUIC_SNI_MAX);
     }
-    snap->peer_cert_len = e->peer_cert_len;
-    memcpy(e->peer_cert, snap, sizeof(*snap));
-    *len = (uint32_t)sizeof(*snap) + e->peer_cert_len;
-    return e->peer_cert;
+    if (e != NULL && e->offered_alpns != NULL) {
+        snap->alpns_len = (uint16_t)e->offered_alpns->len;
+    }
+    uint8_t* buf = (uint8_t*)first;
+    size_t n = sizeof(*snap);
+    if (e != NULL && e->peer_cert != NULL) {
+        buf = e->peer_cert;
+        snap->peer_cert_len = e->peer_cert_len;
+        memcpy(buf, snap, sizeof(*snap));
+        n += e->peer_cert_len;
+    }
+    if (snap->sni_len > 0) {
+        memcpy(buf + n, sni, snap->sni_len);
+        n += snap->sni_len;
+    }
+    if (snap->alpns_len > 0) {
+        memcpy(buf + n, e->offered_alpns->data, snap->alpns_len);
+        n += snap->alpns_len;
+    }
+    *len = (uint32_t)n;
+    return buf;
 }
 
 /* Producer, after a TX event ring push: 1 if the caller must wake the
@@ -1843,6 +1910,43 @@ static inline void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx,
     ctx->alpn_list_count = n;
 }
 
+/* A server's allowlist of the one name `alpn`, taken as it is. */
+static inline void aiopquic_ctx_set_alpn(aiopquic_ctx_t* ctx,
+                                         const char* alpn) {
+    aiopquic_ctx_set_alpn_list(ctx, NULL);
+    size_t n = strlen(alpn) + 1;
+    char** arr = (char**)malloc(sizeof(char*));
+    char* s = (char*)malloc(n);
+    if (arr == NULL || s == NULL) {
+        free(arr);
+        free(s);
+        return;
+    }
+    memcpy(s, alpn, n);
+    arr[0] = s;
+    ctx->alpn_list = arr;
+    ctx->alpn_list_count = 1;
+}
+
+/* Keep the ALPN offer of the connection whose ClientHello picoquic is
+ * handling. */
+static void aiopquic_keep_offered_alpns(aiopquic_ctx_t* ctx,
+                                        picoquic_quic_t* quic,
+                                        const picoquic_iovec_t* list,
+                                        size_t count) {
+    picoquic_cnx_t* cnx = picoquic_get_cnx_in_progress(quic);
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(
+        &ctx->live_cnxs, aiopquic_cnx_handle(ctx, cnx));
+    if (e == NULL || e->cnx != cnx) return;
+    uint8_t names[AIOPQUIC_NAMES_MAX];
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!aiopquic_names_add(names, &used, list[i].base, list[i].len)) break;
+    }
+    free(e->offered_alpns);
+    e->offered_alpns = aiopquic_bytes_dup(names, used, sizeof(names));
+}
+
 /* Server-side ALPN selector (picoquic_alpn_select_fn_v2). Picks the
  * highest-preference protocol in the server's configured allowlist
  * (bridge->alpn_list) that the client also offered and returns its index
@@ -1851,7 +1955,7 @@ static inline void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx,
  * this resolves to the newest mutually-supported draft. Returns count
  * (reject → TLS no_application_protocol / PICOQUIC_TLS_ALERT_WRONG_ALPN)
  * when there is no overlap or no allowlist is set. Reached only when
- * default_alpn is NULL, i.e. a multi-ALPN server. */
+ * default_alpn is NULL. */
 static size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
                                       picoquic_iovec_t* list, size_t count) {
     aiopquic_ctx_t* bridge =
@@ -1862,6 +1966,7 @@ static size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
         for (size_t i = 0; i < count; i++) {
             if (list[i].len == alen &&
                 memcmp(list[i].base, bridge->alpn_list[a], alen) == 0) {
+                aiopquic_keep_offered_alpns(bridge, quic, list, count);
                 return i;
             }
         }
@@ -2296,7 +2401,8 @@ static int aiopquic_client_verify_override(
     if (e == NULL || e->cnx != cnx) return PTLS_ERROR_NO_MEMORY;
     int n = i2d_X509(cert, NULL);
     if (n <= 0) return PTLS_ERROR_LIBRARY;
-    uint8_t* buf = (uint8_t*)malloc(sizeof(aiopquic_cnx_snapshot_t) + (size_t)n);
+    uint8_t* buf = (uint8_t*)malloc(sizeof(aiopquic_cnx_snapshot_t) + (size_t)n
+                                    + AIOPQUIC_CLIENT_TAIL_MAX);
     if (buf == NULL) return PTLS_ERROR_NO_MEMORY;
     uint8_t* p = buf + sizeof(aiopquic_cnx_snapshot_t);
     i2d_X509(cert, &p);
@@ -2743,10 +2849,10 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
         /* The handshake-time state asyncio needs rides with READY; a
          * server's ALMOST_READY creates its connection, so it carries one
          * too. */
-        aiopquic_cnx_snapshot_t snap;
+        aiopquic_cnx_first_t first;
         uint32_t snap_len;
         const uint8_t* snap_buf =
-            aiopquic_cnx_snapshot_first(ctx, cnx, &snap, &snap_len);
+            aiopquic_cnx_snapshot_first(ctx, cnx, &first, &snap_len);
         ret = aiopquic_rx_push(ctx, &entry, snap_buf, snap_len);
     } else if (fin_or_event == picoquic_callback_close
                || fin_or_event == picoquic_callback_application_close) {
