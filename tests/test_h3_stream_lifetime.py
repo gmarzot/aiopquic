@@ -223,7 +223,7 @@ async def _ended_sessions(c, first, count):
 # Case: what to send, streams measured, bytes each kept when never freed.
 CASES = {
     "reset-requests": (_reset_requests, 1024, 60000),
-    "unknown-session": (_unknown_session, 16384, 1024),
+    "unknown-session": (_unknown_session, 32768, 1024),
     "ended-sessions": (_ended_sessions, 512, 60000),
 }
 
