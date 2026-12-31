@@ -2,7 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
-- A client engine with several sockets (`QuicClientEngine(sockets=N)`) reads up to 64 packets from a socket per pass, up from 8: fewer, larger stream-data events for objects that span many packets. Single-socket clients and servers are unchanged.
+- A client engine with several sockets (`QuicClientEngine(sockets=N)`) reads up to 32 packets from a socket per pass, up from 8 and the same as every other loop: fewer, larger stream-data events for objects that span many packets.
 - A server reads what its client sent, also after the connection closes: `QuicConnection.sni` and `.offered_alpns`; `WebTransportSession.sni`, `.authority`, `.path`, `.origin` and `.offered_protocols`. Unverified peer input, cut at fixed lengths.
 - Fix: a GSO send never exceeds the largest UDP payload the kernel accepts (65,507 bytes); at some packet sizes the kernel refused full batches and every packet in them was lost.
 - `path_quality()` reports `packets_sent` and `packets_received`, the connection's counts of packets sent and received; `sent` stays the next packet number.
