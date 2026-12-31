@@ -303,8 +303,11 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-ack-only-loss-uncounted` | A lost packet counts as a loss and reaches congestion control only if the peer must ACK it; ACK-only packets the peer acknowledged late were counted, so a side that only receives reported loss on a clean path | Same change upstream after our pin (34e09bcf, 738bbc43, 25237ab6): drop at the next sync |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
+| `picoquic-gso-send-limit` | The packet loop's send buffer is 65,507 bytes, the largest UDP payload the kernel accepts in one GSO send; a larger batch was refused and lost whole | Upstream caps the batch instead (#2512): drop at the next sync |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
 | `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Same guard in upstream #2504 (open): drop at the first sync after it merges |
+| `picoquic-h3zero-stream-release` | h3zero keeps a stream linked to its context until the stream closes, and frees the context when the peer resets the stream; contexts of refused, reset and CONNECT streams stayed until the connection closed (upstream #2410, #2458) | Merged upstream: drop at the next sync |
+| `picoquic-h3zero-wt-connect-fin` | A FIN on CONNECT reaches the server application, also without data, and goes with the packet's last DATA frame (upstream #2459) | Merged upstream: drop at the next sync |
 | `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Merged upstream (#2437, #2439): drop at the next sync |
 | `picoquic-reset-at-ack-delete` | The ack of a RESET_STREAM_AT retires a stream we only sent on; picoquic gated it on the receive-side `consumed_offset`, so the stream stayed until the connection closed | Local |
 | `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Merged upstream (#2435): drop at the next sync |
@@ -314,6 +317,7 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-reset-stream-reliable-fin` | A stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN (upstream #2440) | Merged upstream: drop at the next sync |
 | `picoquic-reset-stream-reliable-size` | A RESET_STREAM_AT whose reliable size exceeds its final size closes with FRAME_ENCODING_ERROR instead of holding the stream and its credit (upstream #2443) | Merged upstream: drop at the next sync |
 | `picoquic-reset-stream-signal-order` | No data or FIN of a stream reaches the application after its reset; a FIN after a reset lets it close (upstream #2444) | Merged upstream: drop at the next sync |
+| `picoquic-retired-cnxid-repeat` | A repeated NEW_CONNECTION_ID for a retired ID is ignored, and the ack of an old RETIRE_CONNECTION_ID removes only a retired ID; a path could keep an ID already freed (upstream #2509) | Merged upstream: drop at the next sync |
 | `picoquic-stale-repeat` | Lost data that no longer needs repeating does not end the send round before a ready stream is served; picoquic stopped there with no wake set, so the stream waited for the next event | Local |
 | `picoquic-stop-sending-error-getter` | `picoquic_get_remote_stop_sending_error()` returns the code of a received STOP_SENDING | Local |
 

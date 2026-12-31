@@ -2,6 +2,9 @@
 
 ## v0.8.0 (unreleased)
 
+- Fix: a peer that repeats NEW_CONNECTION_ID for a connection ID already retired no longer makes the connection use freed memory.
+- Fix: an HTTP/3 or WebTransport server frees what it holds for a stream once the peer resets it or its session is unknown; it kept them, request headers included, until the connection closed.
+- Fix: a client that ends its WebTransport CONNECT stream with a FIN alone ends the session, and once a session has ended, from either side, its connection can open another; the server answered with 501.
 - A server reads what its client sent, also after the connection closes: `QuicConnection.sni` and `.offered_alpns`; `WebTransportSession.sni`, `.authority`, `.path`, `.origin` and `.offered_protocols`. Unverified peer input, cut at fixed lengths.
 - Fix: a GSO send never exceeds the largest UDP payload the kernel accepts (65,507 bytes); at some packet sizes the kernel refused full batches and every packet in them was lost.
 - `path_quality()` reports `packets_sent` and `packets_received`, the connection's counts of packets sent and received; `sent` stays the next packet number.
