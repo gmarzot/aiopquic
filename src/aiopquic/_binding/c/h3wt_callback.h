@@ -1299,6 +1299,11 @@ static int aiopquic_wt_path_callback(
         /* h3zero frees CONNECT once both FINs are done, possibly while
          * the session lives; the cached pointer must not outlive it. */
         if (is_control && stream_ctx == s->control_stream) {
+            /* h3zero counts the session until told; a second CONNECT on
+             * the connection would get 501. */
+            if (s->h3_ctx != NULL) {
+                picowt_uncount_session(s->h3_ctx, stream_ctx);
+            }
             s->control_stream = NULL;
             s->bridge->cnt_wt_control_released++;
         }
@@ -1769,8 +1774,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         }
         if (!s || !s->cnx || !s->control_stream) return 1;
         if (!s->fin_sent && !s->control_stream->ps.stream_state.is_fin_sent) {
-            int fin_rc = picoquic_add_to_stream(s->cnx, s->control_stream_id,
-                                                NULL, 0, 1);
+            /* Without its ctx the stream would close unreleased. */
+            int fin_rc = picoquic_add_to_stream_with_ctx(
+                s->cnx, s->control_stream_id, NULL, 0, 1, s->control_stream);
             if (aiopquic_wt_diag_enabled()) {
                 fprintf(stderr, "[wt-diag] control FIN add_to_stream rc=%d\n", fin_rc);
                 fflush(stderr);
@@ -2002,8 +2008,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
          *
          * 2. Null the control stream's path_callback / _ctx. picowt_
          *    deregister does NOT touch the control stream's callback;
-         *    h3zero will delete the control stream node later when
-         *    the cnx closes and fire picohttp_callback_free on it.
+         *    h3zero will delete the control stream node later, when
+         *    the stream is released or the cnx closes, and fire
+         *    picohttp_callback_free on it.
          *    By then `s` is freed — that callback would UAF. Nulling
          *    path_callback makes h3zero skip dispatching to us.
          *
@@ -2051,8 +2058,8 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                 }
                 /* Steps 2 and 3 need CONNECT, which h3zero may have
                  * freed already. Step 2: detach its callback so the
-                 * eventual picohttp_callback_free at cnx-close doesn't
-                 * dispatch into a freed session pointer. */
+                 * eventual picohttp_callback_free doesn't dispatch into
+                 * a freed session pointer. */
                 if (s->control_stream) {
                     s->control_stream->path_callback = NULL;
                     s->control_stream->path_callback_ctx = NULL;
