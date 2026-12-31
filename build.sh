@@ -519,6 +519,9 @@ build_native() {
             _PERF_CC_FLAGS="-O3 -DNDEBUG -mcpu=native -flto"
         else
             _PERF_CC_FLAGS="-O3 -DNDEBUG -march=native -flto -fno-plt"
+            if [ "$(uname -s)" = "Linux" ]; then
+                _PERF_CC_FLAGS+=" -fno-semantic-interposition"
+            fi
         fi
         PICOQUIC_C_FLAGS="${_PERF_CC_FLAGS}${PICOQUIC_C_FLAGS:+ ${PICOQUIC_C_FLAGS}}"
         # PICOQUIC_C_FLAGS was already consumed above into CMAKE_FLAG_ARGS,
