@@ -299,26 +299,15 @@ does neither stops the build: drop or regenerate it.
 |---|---|---|
 | `picoquic-wt-connect-protocol` | CONNECT `:protocol` is chosen per connection (`h3_ctx->wt_connect_protocol`), default `webtransport`: upstream sends `webtransport-h3` once the server advertises SETTINGS_WT_ENABLED, which upstream moxygen refuses with 400 | Temporary: remove once upstream moxygen accepts `webtransport-h3` |
 | `picoquic-wt-connect-lenient` | A client sends CONNECT once the server's SETTINGS arrive, dropping vetoes deployed relays fail; `AIOPQUIC_WT_STRICT_CONNECT=1` restores the gate | Local |
-| `picoquic-cnx-deleted-callback` | A callback when picoquic deletes a connection (`picoquic_set_cnx_deleted_callback()`), after its close callback and whoever deletes it; aiopquic frees the connection's handle there (upstream #2474) | Merged upstream: drop at the next sync |
-| `picoquic-ack-only-loss-uncounted` | A lost packet counts as a loss and reaches congestion control only if the peer must ACK it; ACK-only packets the peer acknowledged late were counted, so a side that only receives reported loss on a clean path | Same change upstream after our pin (34e09bcf, 738bbc43, 25237ab6): drop at the next sync |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
-| `picoquic-gso-send-limit` | The packet loop's send buffer is 65,507 bytes, the largest UDP payload the kernel accepts in one GSO send; a larger batch was refused and lost whole | Upstream caps the batch instead (#2512): drop at the next sync |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
-| `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Same guard in upstream #2504 (open): drop at the first sync after it merges |
-| `picoquic-h3zero-stream-release` | h3zero keeps a stream linked to its context until the stream closes, and frees the context when the peer resets the stream; contexts of refused, reset and CONNECT streams stayed until the connection closed (upstream #2410, #2458) | Merged upstream: drop at the next sync |
-| `picoquic-h3zero-wt-connect-fin` | A FIN on CONNECT reaches the server application, also without data, and goes with the packet's last DATA frame (upstream #2459) | Merged upstream: drop at the next sync |
-| `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Merged upstream (#2437, #2439): drop at the next sync |
 | `picoquic-reset-at-ack-delete` | The ack of a RESET_STREAM_AT retires a stream we only sent on; picoquic gated it on the receive-side `consumed_offset`, so the stream stayed until the connection closed | Local |
-| `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Merged upstream (#2435): drop at the next sync |
-| `picoquic-reset-stream-credit` | A peer's reset stream returns its stream credit once what the reset guarantees is read; picoquic waited for the final size, so lost bytes kept the credit until the connection could open no more streams | Merged upstream: drop at the next sync |
-| `picoquic-h3-frame-memory-cap` | A WebTransport peer holds at most 1 MiB of partly received HTTP/3 frames per connection, then H3_EXCESSIVE_LOAD; a reset frees its partial frame (upstream #2418) | Merged upstream: drop at the next sync |
-| `picoquic-reset-stream-final-size` | Final size checks of RFC 9000 §4.5 on resets, data and FIN close with FINAL_SIZE_ERROR (upstream #2412) | Merged upstream: drop at the next sync |
-| `picoquic-reset-stream-reliable-fin` | A stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN (upstream #2440) | Merged upstream: drop at the next sync |
-| `picoquic-reset-stream-reliable-size` | A RESET_STREAM_AT whose reliable size exceeds its final size closes with FRAME_ENCODING_ERROR instead of holding the stream and its credit (upstream #2443) | Merged upstream: drop at the next sync |
-| `picoquic-reset-stream-signal-order` | No data or FIN of a stream reaches the application after its reset; a FIN after a reset lets it close (upstream #2444) | Merged upstream: drop at the next sync |
-| `picoquic-retired-cnxid-repeat` | A repeated NEW_CONNECTION_ID for a retired ID is ignored, and the ack of an old RETIRE_CONNECTION_ID removes only a retired ID; a path could keep an ID already freed (upstream #2509) | Merged upstream: drop at the next sync |
-| `picoquic-stale-repeat` | Lost data that no longer needs repeating does not end the send round before a ready stream is served; picoquic stopped there with no wake set, so the stream waited for the next event | Local |
+| `picoquic-adaptive-reorder-threshold` | The packet loss threshold stays above the largest reordering seen on the path; on paths that reorder by more than 3 packets every reorder was a spurious loss | Upstream candidate |
+| `picoquic-cubic-spurious-undo` | Cubic undoes a recovery only for a loss that could have started it, and never grows over time the sender was limited | Upstream candidate |
+| `picoquic-fusion-aes-gcm` | picotls Fusion AES-GCM on x86_64, chosen at run time; upstream dropped it. Header protection stays on Fusion's AES-CTR: its suites have no AES-ECB | Local |
+| `picoquic-ppoll-wait` | On Linux the packet loop waits for every delay in `ppoll()`; upstream spins on nonblocking receives below 100 µs, for a default timer slack that aiopquic lowers to 1 µs | Local |
+| `picoquic-public-random-index` | The public random generator, shared by every thread, keeps its index in bounds when two threads race | Upstream candidate |
 | `picoquic-stop-sending-error-getter` | `picoquic_get_remote_stop_sending_error()` returns the code of a received STOP_SENDING | Local |
 
 ## Known traps

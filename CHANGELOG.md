@@ -2,6 +2,13 @@
 
 ## v0.8.1 (unreleased)
 
+- picoquic updated to upstream master e884bb3f (1.1.55.0); 17 of the 30 local patches are gone, upstream has those fixes.
+- On Linux servers and single-socket clients the kernel hands over trains of received packets in one read (UDP_GRO); `AIOPQUIC_GSO=0` turns it off along with GSO.
+- `max_datagram_payload()` counts the DATAGRAM frame's type and length against a peer limit below 1,203 bytes: a payload of exactly the old value made a frame over the limit.
+- An HTTP/3 or WebTransport peer that closes its control or QPACK stream ends the connection with H3_CLOSED_CRITICAL_STREAM (RFC 9114, 6.2.1); it was ignored.
+- The server validates a client's new address again when a short outage lost the first path challenges; the address stayed under the 3x sending limit for the rest of the connection.
+- ACK_FREQUENCY from a server that did not send `min_ack_delay` is accepted; the client closed the connection.
+
 ## v0.8.0 (unreleased)
 
 - Linux builds, wheels included, compile and link the extension so that calls between its own functions are direct and can be inlined (`-fno-semantic-interposition`, `-Wl,-Bsymbolic-functions`). The wheels had them go through the PLT: raw QUIC loopback throughput on one Intel host was 28 % under a source build linked by Ubuntu's Python.
