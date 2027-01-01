@@ -152,7 +152,7 @@ jobs:
         # Per-runner macOS deployment target — Homebrew dylibs are built
         # against the runner's native macOS, so the wheel target must
         # match (else delocate rejects bundling higher-min dylibs into
-        # lower-min wheels). x86_64 wheel: macOS 13+; arm64 wheel: macOS 14+.
+        # lower-min wheels). The arm64 wheel needs macOS 15+.
         MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
     - name: Check that every wheel carries the license notices
       run: |
