@@ -139,6 +139,8 @@ static picoquic_socket_ctx_t* aiopquic_cl_socket(aiopquic_cl_t* cl, int af, uint
         param.public_port = 0;
         param.extra_socket_required = 0;
         param.prefer_extra_socket = 0;
+        /* No UDP_GRO: this loop reads one packet per message. Sends use cl->param. */
+        param.do_not_use_gso = 1;
         if (picoquic_packet_loop_open_sockets(&param, s, cl->ecn_value) != 1) {
             return NULL;
         }
