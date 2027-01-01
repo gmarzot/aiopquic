@@ -1083,10 +1083,7 @@ class WebTransportSession:
         # session_closed and returns cleanly.
         for tx_ev in self._stream_tx_drain_events.values():
             tx_ev.set()
-        ring_ev = getattr(self._transport,
-                            '_tx_event_ring_drain_event', None)
-        if ring_ev is not None:
-            ring_ev.set()
+        self._transport.tx_event_ring_drain_event.set()
         # Inbox queues are only popped on per-stream STREAM_DESTROY, so
         # without this every stream that arrived leaks its asyncio.Queue
         # and any undrained payload keeps a Cython chunk alive.
