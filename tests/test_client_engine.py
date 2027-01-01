@@ -251,6 +251,37 @@ async def test_socket_pool_carries_large_transfers_at_once():
         server.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="UDP GSO and GRO are Linux only")
+async def test_socket_pool_reads_every_packet_of_a_batch():
+    """A pool socket that took one of the server's batches as one message
+    would keep only its first packet, and the server would report loss."""
+    served = []
+
+    class Kept(Echo):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            served.append(self)
+
+    port = next_port()
+    cfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN])
+    cfg.load_cert_chain(CERT_FILE, KEY_FILE)
+    server = await serve("127.0.0.1", port, configuration=cfg, create_protocol=Kept)
+    engine = QuicClientEngine(sockets=2)
+    try:
+        async with _open(port, engine) as c:
+            payload = b"z" * 4_000_000
+            assert await c.echo(payload) == payload
+            quic = served[0]._quic
+            quic.path_quality()
+            await asyncio.sleep(0.1)
+            quality = quic.path_quality()
+            assert quality["packets_sent"] > len(payload) / 1500
+            assert quality["lost"] < quality["packets_sent"] / 20
+    finally:
+        engine.close()
+        server.close()
+
+
 async def test_socket_pool_closes_with_connections_open():
     port, server = await _server()
     engine = QuicClientEngine(sockets=4)
