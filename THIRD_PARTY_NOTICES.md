@@ -2,8 +2,7 @@
 
 `aiopquic` itself is under the MIT license in [LICENSE](LICENSE). Its wheels also contain the code
 below, compiled in or bundled, each under its own license. The source distribution carries the same
-code under `third_party/`, except OpenSSL, plus [liburing](https://github.com/axboe/liburing), which
-no wheel contains.
+code under `third_party/`, except OpenSSL.
 
 | Component | By | License | In the wheels |
 |---|---|---|---|

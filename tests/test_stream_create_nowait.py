@@ -9,6 +9,7 @@ from tests.test_stream_create_cancellation import SC, reply, session, submitted
 
 
 def nowait(s, ids, **kw):
+    kw.setdefault("bidir", False)
     kw.setdefault("initial", b"hdr+obj")
     kw.setdefault("end_stream", True)
     return s.create_stream_nowait(on_created=ids.append, **kw)
@@ -81,3 +82,11 @@ async def test_declines_with_nothing_submitted(why):
     assert s._state.submitted.empty()
     assert not s._pending_creates
     assert ids == []
+
+
+async def test_bidirectional_unless_told_otherwise():
+    s = session()
+    assert s.create_stream_nowait()
+    assert s._state.submitted.get_nowait() is True
+    assert s.create_stream_nowait(bidir=False)
+    assert s._state.submitted.get_nowait() is False

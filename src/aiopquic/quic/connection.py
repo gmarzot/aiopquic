@@ -517,9 +517,8 @@ class QuicConnection:
             # wakes, loops, observes _closed and exits cleanly.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             # Events still queued for these streams hold their own
             # references.
             self._destroy_stream_ctxs()
@@ -727,6 +726,8 @@ class QuicConnection:
         self._append_terminated(_EVT_CLOSE, 0, b"engine closed", _CLOSE_LOCAL)
         for ev in self._stream_tx_drain_events.values():
             ev.set()
+        if self._transport is not None:
+            self._transport.tx_event_ring_drain_event.set()
         self._dgram_tx_drain_event.set()
         self._destroy_stream_ctxs()
         self._release_dgram_ring()
@@ -816,12 +817,11 @@ class QuicConnection:
         elif evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE):
             self._closed = True
             self._append_terminated(evt_type, error_code, data, is_fin)
-            # Wake parked drain waiters — see matching block ~line 256.
+            # Wake parked writers, as in _handle_raw_event.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             self._destroy_stream_ctxs()
             # Companion of the client-path close block: last datagram
             # ring release + wake parked datagram writers.
