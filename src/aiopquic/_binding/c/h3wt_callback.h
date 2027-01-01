@@ -1327,9 +1327,8 @@ static int aiopquic_wt_path_callback(
                 aiopquic_wt_push_link_release(s, sid, link);
             }
         } else if (link) {
-            /* Diagnostic: cleanup skipped despite a link being
-             * provided via path_app_ctx. Tracks the leak signature
-             * for the May-23 sub-side retention investigation. */
+            /* The link no longer matches path_callback_ctx: its
+             * cleanup is skipped and counted. */
             s->bridge->cnt_wt_callback_free_skipped++;
             if (aiopquic_wt_diag_enabled()) {
                 fprintf(stderr,

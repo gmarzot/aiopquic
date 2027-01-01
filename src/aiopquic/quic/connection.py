@@ -1514,14 +1514,9 @@ class QuicConnection:
             )
             self._transport.wake_up()
             self._closed = True
-        # NOTE: per-stream send rings are intentionally NOT destroyed
-        # here. picoquic-pthread may still hold stream_ctx pointers to
-        # them; freeing now risks use-after-free. Proper lifecycle
-        # requires an explicit deactivate→free dance via picoquic
-        # mark_active_stream(active=0) before destroy. Until that lands,
-        # buffers are reclaimed at process exit. Acceptable for tests
-        # and short-lived sessions; leaks per long-lived connection
-        # otherwise — TODO before production ship.
+        # The stream contexts and their send rings are released when the
+        # connection's close event arrives, or by stop(): the worker still
+        # sends from them until it handles the close.
 
     def stop(self) -> None:
         """Stop the transport entirely.
@@ -1699,9 +1694,8 @@ class QuicEngine:
         whose _stream_ctxs dicts hold the same wrapper pointers, and
         picoquic_free would then walk freed memory.
 
-        Pre-2026-05-05 ordering (clear-then-stop) reproduced an
-        intermittent SEGV in transport.stop on aiomoqt full pytest
-        ~10% of runs.
+        Stopping first guarantees that every wrapper outlives picoquic's
+        last callback.
         """
         # Push CLOSE events for any still-open cnxs; the worker will
         # drain these as it goes through teardown inside transport.stop.
