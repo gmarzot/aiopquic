@@ -304,7 +304,7 @@ async def test_raising_on_created_does_not_abort_session_close(caplog):
     def boom(sid):
         raise RuntimeError('app callback')
 
-    assert s.create_stream_nowait(on_created=boom, initial=b'x', end_stream=True)
+    assert s.create_stream_nowait(bidir=False, on_created=boom, initial=b'x', end_stream=True)
     assert s._state.submitted.get_nowait() is False
     awaited = await submitted(s, timeout=5)
     writer_woken = asyncio.Event()
