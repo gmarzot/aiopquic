@@ -1117,13 +1117,18 @@ class WebTransportSession:
 
     async def _retry_push(self, push, what: str) -> None:
         ring_ev = self._transport.tx_event_ring_drain_event
-        for _ in range(3):
+        # Closes of other sessions set the event too: a wake that finds the
+        # ring still full is not a failed try.
+        tries = 0
+        while tries < 3:
             ring_ev.clear()
             if self._transport.arm_tx_event_ring_drain_pending():
                 try:
                     await asyncio.wait_for(ring_ev.wait(), 1.0)
                 except asyncio.TimeoutError:
-                    pass
+                    tries += 1
+            else:
+                tries += 1
             try:
                 push()
                 return
