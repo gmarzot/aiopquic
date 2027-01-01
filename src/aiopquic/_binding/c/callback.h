@@ -1082,7 +1082,8 @@ static inline picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
 }
 
 /* Usable datagram payload ceiling for this cnx: min(local TP, remote
- * TP, PICOQUIC_ENFORCED_INITIAL_MTU). The MTU term is the GUARANTEED
+ * TP) less the frame's type and length, at most
+ * PICOQUIC_ENFORCED_INITIAL_MTU. The MTU term is the GUARANTEED
  * floor — picoquic admits any payload <= 1200 without consulting the
  * live path MTU (PICOQUIC_DATAGRAM_QUEUE_CAUTIOUS_LENGTH); larger may
  * work after PMTUD but there is no public send_mtu getter to promise
@@ -1096,7 +1097,10 @@ static inline uint32_t aiopquic_datagram_payload_ceiling(picoquic_cnx_t* cnx) {
     if (!lt || !rt) return 0;
     uint32_t cap = lt->max_datagram_frame_size;
     if (rt->max_datagram_frame_size < cap) cap = rt->max_datagram_frame_size;
-    if (cap == 0) return 0;
+    /* The limit covers the whole frame; picoquic offers this much of it. */
+    if (cap < 3) return 0;
+    cap -= 1;
+    cap -= (uint32_t)picoquic_frames_varint_encode_length(cap - 1);
     if (cap > 1200) cap = 1200;
     return cap;
 }

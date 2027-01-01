@@ -107,7 +107,7 @@ async def test_handshake_values_at_ready_and_live_values_refresh():
             assert quic.peer_transport_parameters[
                 "max_datagram_frame_size"] == 1200
             assert quic.local_transport_parameters is not None
-            assert quic.max_datagram_payload() == 1200
+            assert quic.max_datagram_payload() == 1197  # type and length take 3
             assert quic.connection_ids["local"]
 
             before = quic.bytes_sent

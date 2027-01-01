@@ -425,7 +425,8 @@ async def test_wt_max_datagram_payload_follows_peer_tp():
     try:
         async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI, ca_file=CA_FILE) as wt:
             n = wt.max_datagram_payload()
-            assert n == 300 - _varint_len(wt.control_stream_id >> 2)
+            # The frame's type and length take 3 of the 300 bytes.
+            assert n == 297 - _varint_len(wt.control_stream_id >> 2)
             with pytest.raises(ValueError):
                 wt.send_datagram_frame(b"p" * (n + 1))
             for size in (n, 1):
