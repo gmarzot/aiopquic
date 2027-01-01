@@ -1,0 +1,2 @@
+# liburing serves only the experimental AIOPQUIC_IO_URING=1 build, from a git checkout.
+prune third_party/liburing

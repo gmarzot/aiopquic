@@ -2,6 +2,7 @@
 
 ## v0.8.0 (unreleased)
 
+- The sdist no longer carries liburing. The experimental `AIOPQUIC_IO_URING=1` build needs a git checkout.
 - `WebTransportSession.create_stream_nowait()` opens a bidirectional stream by default, as `create_stream()` does.
 - Fix: `WebTransportSession.events()` yields the events still queued when the session closes and ends with `WebTransportSessionClosed`; a consumer busy at that moment missed them.
 - Fix: `send_stream_data_drained()` waiting on a full TX event ring returns when its connection or WebTransport session closes or the server stops; if the engine had stopped, it waited forever.
