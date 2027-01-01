@@ -432,7 +432,7 @@ class WebTransportSession:
             raise WebTransportError("WT stream create rejected")
         return sid
 
-    def create_stream_nowait(self, bidir: bool = False, *,
+    def create_stream_nowait(self, bidir: bool = True, *,
                              initial: bytes = b"", end_stream: bool = False,
                              priority: int | None = None,
                              chain: int | None = None,
@@ -441,7 +441,8 @@ class WebTransportSession:
         """create_stream() without waiting for the stream id: True once
         the create is submitted, False, with nothing submitted, when it
         would have to wait. on_created(stream_id) runs when the id
-        arrives, with 0 for a refused create."""
+        arrives, with 0 for a refused create. An initial write larger than
+        the stream's ring also returns False, each time."""
         if self.session_closed or not self.session_ready:
             return False
         if len(initial) > self.stream_ring_cap:
@@ -1199,9 +1200,18 @@ class WebTransportSession:
         """Yield non-stream events: SessionDraining, NewStream,
         Datagram, etc., ending with the session's close. Stream data is
         delivered via receive_stream_data(stream_id) on demand."""
-        while not self._session_closed.is_set():
-            ev = await self._event_queue.get()
+        while True:
+            if self._session_closed.is_set():
+                # No event is sure to follow: take what is queued, never wait.
+                try:
+                    ev = self._event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+            else:
+                ev = await self._event_queue.get()
             yield ev
+            if isinstance(ev, WebTransportSessionClosed):
+                return
 
     # --- internal: dispatcher hook ------------------------------------
 

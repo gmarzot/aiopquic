@@ -2,6 +2,8 @@
 
 ## v0.8.0 (unreleased)
 
+- `WebTransportSession.create_stream_nowait()` opens a bidirectional stream by default, as `create_stream()` does.
+- Fix: `WebTransportSession.events()` yields the events still queued when the session closes and ends with `WebTransportSessionClosed`; a consumer busy at that moment missed them.
 - Fix: `send_stream_data_drained()` waiting on a full TX event ring returns when its connection or WebTransport session closes or the server stops; if the engine had stopped, it waited forever.
 - Fix: `./build.sh` in an unpacked sdist no longer deletes the picoquic sources its patches touch.
 - Linux builds, wheels included, compile and link the extension so that calls between its own functions are direct and can be inlined (`-fno-semantic-interposition`, `-Wl,-Bsymbolic-functions`). The wheels had them go through the PLT: raw QUIC loopback throughput on one Intel host was 28 % under a source build linked by Ubuntu's Python.
