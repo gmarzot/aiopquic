@@ -37,8 +37,7 @@ pytestmark = pytest.mark.skipif(
     reason="picoquic certs not found",
 )
 
-# Never dereferenced by aiopquic_cnx_is_alive(), which compares against the
-# quic context's connection list.
+# No connection's handle, so it resolves to none.
 BOGUS_CNX = 0xDEADBEEF
 
 

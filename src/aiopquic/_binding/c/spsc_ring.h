@@ -112,6 +112,11 @@ typedef enum {
                                            payload: aiopquic_cnx_snapshot_t.
                                            Consumed by drain_rx into the
                                            per-cnx snapshot cache. */
+    SPSC_EVT_CNX_DELETED = 22,          /* picoquic deleted the connection: the
+                                           last event that carries its handle.
+                                           drain_rx drops its snapshot and
+                                           hands the event on only under
+                                           single-port dispatch. */
 
     /* Legacy push-model byte-bearing events (SPSC_EVT_TX_STREAM_DATA=128,
      * SPSC_EVT_TX_STREAM_FIN=129) were removed in 0.3.5. Production code
@@ -225,7 +230,8 @@ typedef enum {
     SPSC_EVT_TX_WT_SET_CC_ALGORITHM = 159,
 
     /* MARK_ACTIVE for each stream of an aiopquic_mark_batch_t in
-     * entry.stream_ctx (one fanout() call); the worker frees it. */
+     * entry.stream_ctx (one fanout() or fanout_open() call); the worker
+     * frees it. */
     SPSC_EVT_TX_MARK_ACTIVE_BATCH = 160,
 
     /* WebTransport (H3) — picoquic thread → asyncio thread. The

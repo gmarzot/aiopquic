@@ -1,11 +1,10 @@
-"""TX event path: MARK_ACTIVE only when a stream was parked, and an O(1)
-liveness check for the cnx of each TX event.
+"""TX event path: MARK_ACTIVE only when a stream was parked, and a liveness
+check for the cnx of each TX event.
 
 A write to a stream picoquic still holds active posts no MARK_ACTIVE, and
 the worker re-checks for bytes when it parks a stream: small writes and a
 FIN racing the worker on several streams must all arrive, over raw QUIC
-and WebTransport. Liveness walks picoquic's cnx list once per cnx, and a
-cnx picoquic deleted is dropped again."""
+and WebTransport. Events of a cnx picoquic deleted are dropped."""
 import asyncio
 import os
 import random
@@ -36,9 +35,7 @@ except ImportError:
     )
     from _ports import next_port
 
-from aiopquic._binding._transport import (
-    TransportContext, _live_cnx_attach, _take_perflog,
-)
+from aiopquic._binding._transport import TransportContext
 
 pytestmark = pytest.mark.skipif(not os.path.exists(CERT_FILE),
                                 reason="picoquic certs not found")
@@ -207,14 +204,14 @@ def _close_until_dropped(server, closed):
     return _wait(all_dropped, timeout=15.0)
 
 
-def _refreshed(server, cnxs, times=1):
-    """Refresh each cnx `times` times; return the counter deltas."""
+def _dropped(server, cnxs, times=1):
+    """Refresh each cnx `times` times; return how many events were dropped."""
     c0 = server.counters
     for _ in range(times):
         _refresh(server, cnxs)
     assert _popped(server, c0["tx_event_ring_pops"] + times * len(cnxs))
-    c1 = server.counters
-    return {k: c1[k] - c0[k] for k in ("cnx_live_walks", "tx_event_dropped_dead_cnx")}
+    return (server.counters["tx_event_dropped_dead_cnx"]
+            - c0["tx_event_dropped_dead_cnx"])
 
 
 @pytest.fixture
@@ -231,41 +228,14 @@ def pair():
         server.stop()
 
 
-def test_liveness_walks_once_per_cnx_and_drops_deleted(pair):
+def test_events_of_a_deleted_cnx_are_dropped(pair):
     server, client, port = pair
-    assert server.counters["live_cnxs_hooked"] == 1
     cnxs = _server_cnxs(server, client, port, CNXS)
-    d = _refreshed(server, cnxs, times=4)
-    assert d["tx_event_dropped_dead_cnx"] == 0
-    assert d["cnx_live_walks"] <= CNXS
+    assert server.counters["live_cnxs"] == CNXS
+    assert _dropped(server, cnxs, times=4) == 0
 
     closed = set(sorted(cnxs)[:CNXS // 2])
     live = cnxs - closed
     assert _close_until_dropped(server, closed), "closed cnxs still answered"
-    assert _refreshed(server, live) == {"cnx_live_walks": 0,
-                                        "tx_event_dropped_dead_cnx": 0}
-
-
-def test_attach_leaves_a_set_perflog_alone(pair):
-    server, client, port = pair
-    _take_perflog(server)
-    _live_cnx_attach(server)
-    assert server.counters["live_cnxs_hooked"] == 0
-    cnxs = _server_cnxs(server, client, port, 8)
-    d = _refreshed(server, cnxs, times=3)
-    assert d["cnx_live_walks"] >= 3 * len(cnxs)
-    assert d["tx_event_dropped_dead_cnx"] == 0
-
-
-def test_perflog_taken_after_attach_drops_the_set(pair):
-    server, client, port = pair
-    cnxs = _server_cnxs(server, client, port, 16)
-    assert _refreshed(server, cnxs, times=2)["cnx_live_walks"] <= 16
-    _take_perflog(server)
-    d = _refreshed(server, cnxs)
-    assert d["cnx_live_walks"] >= len(cnxs)
-    assert d["tx_event_dropped_dead_cnx"] == 0
-    assert server.counters["live_cnxs_hooked"] == 0
-    closed = set(sorted(cnxs)[:8])
-    assert _close_until_dropped(server, closed), "closed cnxs still answered"
-    assert _refreshed(server, cnxs - closed)["tx_event_dropped_dead_cnx"] == 0
+    assert server.counters["live_cnxs"] == len(live)
+    assert _dropped(server, live) == 0

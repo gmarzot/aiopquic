@@ -7,6 +7,8 @@ uni stream data, FIN, RESET, and graceful close.
 import asyncio
 import gc
 import os
+import weakref
+
 import pytest
 
 from aiopquic._binding._transport import tx_data_bytes_queued
@@ -644,6 +646,45 @@ async def test_registry_does_not_leak_entries_across_sessions():
     assert len(reg._dispatchers) == baseline, (
         f"registry grew from {baseline} to {len(reg._dispatchers)} "
         f"over 3 serve/close cycles")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closer", ["client", "server"])
+async def test_server_keeps_nothing_of_a_closed_session(closer):
+    """A long-running server forgets each session that ends, whoever closes
+    it, and a client still reads the close of a session the server has
+    already dropped."""
+    from aiopquic.asyncio.webtransport import _get_dispatcher_registry
+
+    sessions = weakref.WeakSet()
+    transports = []
+
+    async def handler(session):
+        sessions.add(session)
+        transports.append(session._transport)
+        if closer == "server":
+            session.close(7, b"done")
+
+    port = next_port()
+    server = await serve_webtransport(
+        "127.0.0.1", port, "/wt",
+        handler=handler, cert_file=CERT_FILE, key_file=KEY_FILE)
+    try:
+        for _ in range(4):
+            async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI, ca_file=CA_FILE) as wt:
+                if closer == "server":
+                    await wt.wait_closed(10)
+                    closed = wt._session_close_event
+                    assert (closed.error_code, bytes(closed.reason)) == (7, b"done")
+        assert len(transports) == 4
+        d = _get_dispatcher_registry()._lookup(
+            asyncio.get_running_loop(), transports[0])
+        async with asyncio.timeout(10):
+            while d._sessions or d._spawned or sessions:
+                gc.collect()
+                await asyncio.sleep(0.01)
+    finally:
+        server.close()
 
 
 @pytest.mark.asyncio

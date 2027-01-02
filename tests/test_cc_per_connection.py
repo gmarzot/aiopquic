@@ -2,6 +2,7 @@
 QUIC and WebTransport, read back from picoquic."""
 import asyncio
 import os
+from collections import deque
 
 import pytest
 
@@ -29,6 +30,7 @@ ALPN = "hq-interop"
 CWIN_INITIAL = 10 * 1536            # PICOQUIC_CWIN_INITIAL
 CHUNK = 64 * 1024
 TRANSFER = 64 << 20
+DELAY = 0.01
 
 pytestmark = pytest.mark.skipif(
     not (os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE)),
@@ -49,19 +51,70 @@ async def _send(conn, sid, total):
     await conn.send_stream_data_drained(sid, chunk, end_stream=True)
 
 
+class _SteadyLink(asyncio.DatagramProtocol):
+    """Passes datagrams on in order, DELAY after they came, so the RTT does
+    not follow the load of the machine. Holds them all while paused."""
+
+    def __init__(self, server_port):
+        self.server, self.client = ("127.0.0.1", server_port), None
+        self.queue = deque()
+        self.paused = False
+
+    def connection_made(self, transport):
+        self.transport = transport
+        self.loop = asyncio.get_running_loop()
+
+    def connection_lost(self, exc):
+        self.paused = True
+
+    def datagram_received(self, data, addr):
+        to = self.client
+        if addr[1] != self.server[1]:
+            self.client, to = addr, self.server
+        self.queue.append((self.loop.time() + DELAY, data, to))
+        if len(self.queue) == 1:
+            self.loop.call_at(self.queue[0][0], self._forward)
+
+    def resume(self):
+        self.paused = False
+        self._forward()
+
+    def _forward(self):
+        if self.paused:
+            return
+        now = self.loop.time()
+        while self.queue and self.queue[0][0] <= now:
+            _, data, to = self.queue.popleft()
+            self.transport.sendto(data, to)
+        if self.queue:
+            self.loop.call_at(self.queue[0][0], self._forward)
+
+
+async def _open_link(server_port):
+    """A link to the server, and its port."""
+    transport, link = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: _SteadyLink(server_port), local_addr=("127.0.0.1", 0))
+    return link, transport.get_extra_info("sockname")[1]
+
+
 async def _switch_mid_transfer(conn, transport, read_alg, read_cwin, received,
-                               sent):
+                               sent, link):
     """Wait for the window to grow under bbr, switch to c4, and return path
     0's window as the switch left it and its lowest in the RTTs after, both
-    read by the worker."""
-    await _until(lambda: read_cwin() > 4 * CWIN_INITIAL or sent.done())
+    read by the worker. The first acks c4 sees are late, a delay signal
+    before it has measured the path."""
+    await _until(lambda: read_cwin() > 16 * CWIN_INITIAL or sent.done())
     assert not sent.done(), "transfer ended before the window grew"
     assert read_alg() == "bbr"
     assert received() < TRANSFER
+    link.paused = True
+    await asyncio.sleep(DELAY)
     applied = transport.counters["cc_applied"]
     assert conn.set_congestion_control_algorithm("c4") == 0
     await _until(lambda: transport.counters["cc_applied"] > applied)
     assert read_alg() == "c4"
+    await asyncio.sleep(2 * DELAY)
+    link.resume()
     await _until(lambda: not transport.counters["cc_watching"])
     assert not sent.done(), "transfer ended while the window was watched"
     c = transport.counters
@@ -81,8 +134,9 @@ class _Sink(QuicConnectionProtocol):
 class _Quic:
     """A raw QUIC client connection to a counting server."""
 
-    def __init__(self):
+    def __init__(self, steady=False):
         self.servers = []
+        self.steady, self.link = steady, None
 
     async def __aenter__(self):
         port = next_port()
@@ -98,6 +152,8 @@ class _Quic:
                                  server_name=SNI, cafile=CA_FILE)
         self._server = await serve("127.0.0.1", port, configuration=scfg,
                                    create_protocol=_make)
+        if self.steady:
+            self.link, port = await _open_link(port)
         self._client_cm = connect("127.0.0.1", port, configuration=ccfg)
         self.client = await self._client_cm.__aenter__()
         return self
@@ -107,6 +163,8 @@ class _Quic:
             await self._client_cm.__aexit__(*exc)
         finally:
             self._server.close()
+            if self.link:
+                self.link.transport.close()
 
     @property
     def conn(self):
@@ -137,14 +195,14 @@ async def test_quic_set_with_options():
 
 
 async def test_quic_switch_keeps_window():
-    async with _Quic() as q:
+    async with _Quic(steady=True) as q:
         ptr = q.conn._cnx_ptr
         sid = q.conn.get_next_available_stream_id()
         sent = asyncio.ensure_future(_send(q.conn, sid, TRANSFER))
         try:
             cwin, low = await _switch_mid_transfer(
                 q.conn, q.conn._transport, lambda: _cc_algorithm(ptr),
-                lambda: _path0_cwin(ptr), q.received, sent)
+                lambda: _path0_cwin(ptr), q.received, sent, q.link)
             assert cwin > 2 * CWIN_INITIAL
             assert low > 2 * CWIN_INITIAL, f"window fell to {low} after the switch"
             await asyncio.wait_for(sent, 30.0)
@@ -175,8 +233,9 @@ async def test_quic_closed_raises():
 class _WT:
     """A WebTransport client session to a server that counts one stream."""
 
-    def __init__(self):
+    def __init__(self, steady=False):
         self.total = 0
+        self.steady, self.link = steady, None
 
     async def __aenter__(self):
         port = next_port()
@@ -203,6 +262,8 @@ class _WT:
             "127.0.0.1", port, "/wt", handler=handler,
             cert_file=CERT_FILE, key_file=KEY_FILE,
             configuration=QuicConfiguration(is_client=False))
+        if self.steady:
+            self.link, port = await _open_link(port)
         self._cm = connect_webtransport(
             "127.0.0.1", port, "/wt", sni=SNI, ca_file=CA_FILE,
             configuration=QuicConfiguration(is_client=True))
@@ -217,6 +278,8 @@ class _WT:
             for t in self._tasks:
                 t.cancel()
             self._server.close()
+            if self.link:
+                self.link.transport.close()
 
     def received(self):
         return self.total
@@ -233,14 +296,14 @@ async def test_wt_set_reads_back_both_sides():
 
 
 async def test_wt_switch_keeps_window():
-    async with _WT() as w:
+    async with _WT(steady=True) as w:
         st = w.session._state
         sid = await w.session.create_stream(bidir=False)
         sent = asyncio.ensure_future(_send(w.session, sid, TRANSFER))
         try:
             cwin, low = await _switch_mid_transfer(
                 w.session, w.session.transport, lambda: _wt_cc_algorithm(st),
-                lambda: _wt_path0_cwin(st), w.received, sent)
+                lambda: _wt_path0_cwin(st), w.received, sent, w.link)
             assert cwin > 2 * CWIN_INITIAL
             assert low > 2 * CWIN_INITIAL, f"window fell to {low} after the switch"
             await asyncio.wait_for(sent, 30.0)

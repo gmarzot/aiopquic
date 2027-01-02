@@ -11,6 +11,11 @@ test_wt_prefix.py runs each mode in a fresh process: a fault kills only the chil
                   on it, then the server closes and the client stops
     stale-close   the server session is released without ever closing; no
                   SESSION_CLOSED for it may reach the dispatcher
+    connect-gone  a client stream carries only its header; the server closes
+                  the session, the client answers with its FIN alone, and
+                  the server session is released after h3zero freed its
+                  CONNECT; the server must stop that stream, and the
+                  client's later reset of it must not reach the session
 
 Exits 0 when no callback reaches the freed session.
 """
@@ -22,11 +27,14 @@ import time
 
 from aiopquic._binding._transport import TransportContext
 from aiopquic.asyncio.webtransport import (
-    WebTransportClient, _get_dispatcher_registry, serve_webtransport,
+    WT_SESSION_GONE, WebTransportClient, _get_dispatcher_registry,
+    serve_webtransport,
 )
+from aiopquic.quic.events import WebTransportNewStream
 
 SNI = "test.example.com"  # the test certificate's name
 EVT_WT_SESSION_CLOSED = 66
+EVT_WT_STOP_SENDING = 71
 
 
 def _fail(msg):
@@ -63,6 +71,64 @@ async def _open_client(transport, port, accepted):
     return client, accepted.pop()
 
 
+async def _connect_gone(server, transport, port, accepted, client, sessions):
+    loop = asyncio.get_running_loop()
+    session = sessions.pop()
+    seen = set()
+
+    async def collect(s):
+        async for ev in s.events():
+            if isinstance(ev, WebTransportNewStream):
+                seen.add(ev.stream_id)
+
+    collector = asyncio.ensure_future(collect(session))
+    # A header alone binds the stream to the server session, with no event.
+    quiet = await client.create_stream(bidir=False)
+    marker = await client.create_stream(bidir=False)
+    client.send_stream_data(marker, b"m")
+    await _until(lambda: marker in seen, "the server to see a later stream")
+
+    # Without its SESSION_CLOSED the client session resets no stream.
+    d = _get_dispatcher_registry()._lookup(loop, transport)
+    route = d.route_event
+    ptr = client._state.session_ptr
+    held = []
+
+    def hold(ev):
+        if ev[6] == ptr:
+            held.append(ev)
+            if ev[0] == EVT_WT_SESSION_CLOSED:
+                return
+        route(ev)
+    d.route_event = hold
+
+    released = server._transport.counters["wt_control_released"]
+    session.close()
+    client._state.push_fin()
+    await _until(
+        lambda: server._transport.counters["wt_control_released"] > released,
+        "h3zero to free the server's CONNECT")
+    await collector
+    _release(session, server._transport)
+    del session
+    gc.collect()
+    await _tx_drained(server._transport)
+
+    client._state.push_reset_stream(quiet, 0x11)
+    await _until(lambda: (EVT_WT_STOP_SENDING, quiet, WT_SESSION_GONE)
+                 in {(e[0], e[1], e[4]) for e in held},
+                 "the server to stop the stream")
+    # Packets are handled in order: the reset is in before a later session.
+    client2, _ = await _open_client(transport, port, accepted)
+    await client2.aclose()
+    await client2.detach()
+    d.route_event = route
+    await client.aclose()
+    server.close()
+    await client.detach()
+    transport.stop()
+
+
 async def main(mode, port, cert, key):
     ca_file = os.path.join(os.path.dirname(cert), "test-ca.crt")
     accepted = []
@@ -74,7 +140,12 @@ async def main(mode, port, cert, key):
                     max_datagram_frame_size=64 * 1024)
     client, session = await _open_client(transport, port, accepted)
 
-    if mode in ("server-close", "server-stop", "stale-close"):
+    if mode == "connect-gone":
+        # Not held here: the scenario releases it.
+        sessions = [session]
+        del session
+        await _connect_gone(server, transport, port, accepted, client, sessions)
+    elif mode in ("server-close", "server-stop", "stale-close"):
         seen = []
         if mode == "stale-close":
             d = _get_dispatcher_registry()._lookup(

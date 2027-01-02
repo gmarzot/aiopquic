@@ -1,11 +1,14 @@
 """Servers running several picoquic workers on one port (Linux SO_REUSEPORT)."""
 import asyncio
 import os
+import socket
 import ssl
+import struct
 import sys
 
 import pytest
 
+from aiopquic.asyncio import _workers
 from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.dispatch import serve_dispatch
@@ -14,7 +17,7 @@ from aiopquic.asyncio.webtransport import connect_webtransport, serve_webtranspo
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import (
     ConnectionTerminated, DatagramFrameReceived, HandshakeCompleted,
-    StreamDataReceived,
+    StreamDataReceived, WebTransportNewStream,
 )
 
 try:
@@ -227,13 +230,15 @@ async def _fetch_once_with(workers):
 
 
 class _RebindingProxy:
-    """UDP relay for one client whose server-facing source port can change
-    mid-connection, as a NAT rebinding does."""
+    """UDP relay for one client whose server-facing address can change
+    mid-connection: a new port as after a NAT rebinding, or a new IP too as
+    when the client changes network."""
 
     def __init__(self, server_addr):
         self.server_addr = server_addr
         self.client_addr = None
         self.down = self.up = None
+        self.any = "::1" if ":" in server_addr[0] else "127.0.0.1"
 
     async def start(self):
         proxy = self
@@ -244,11 +249,11 @@ class _RebindingProxy:
                 proxy.up.sendto(data, proxy.server_addr)
 
         self.down, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            Down, local_addr=("127.0.0.1", 0))
+            Down, local_addr=(self.any, 0))
         await self.rebind()
         return self.down.get_extra_info("sockname")[1]
 
-    async def rebind(self):
+    async def rebind(self, host=None):
         proxy = self
 
         class Up(asyncio.DatagramProtocol):
@@ -258,7 +263,7 @@ class _RebindingProxy:
 
         old = self.up
         self.up, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-            Up, local_addr=("127.0.0.1", 0))
+            Up, local_addr=(host or self.any, 0))
         if old is not None:
             old.close()
 
@@ -268,31 +273,184 @@ class _RebindingProxy:
                 t.close()
 
 
-async def test_rebinding_survives_or_closes_fast():
-    """A new 4-tuple may hash to another worker. That worker's stateless
-    reset (shared seed) closes the connection promptly; it must never hang."""
+# Each address change: the server-facing host of the proxy's next socket.
+NEW_PORT = [None, None, None]
+NEW_IP = ["127.0.0.2", "127.0.0.3", "127.0.0.4"]
+
+
+async def _moving_client(server_addr, moves, **cfg):
+    """Request, then move and request again for each of `moves`."""
+    proxy = _RebindingProxy(server_addr)
+    port = await proxy.start()
+    try:
+        async with connect(proxy.any, port, configuration=_client_cfg(**cfg),
+                           create_protocol=Client) as client:
+            await client.request()
+            for host in moves:
+                await proxy.rebind(host)
+                await client.request(timeout=5)
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("moves", [NEW_PORT, NEW_IP], ids=["port", "ip"])
+@pytest.mark.parametrize("retry", [False, True], ids=["", "retry"])
+async def test_a_connection_outlives_address_changes(moves, retry):
+    port, seen = next_port(), []
+    server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                         create_protocol=_recording(seen), workers=3,
+                         retry=retry)
+    try:
+        await asyncio.gather(*(_moving_client(("127.0.0.1", port), moves)
+                               for _ in range(12)))
+        assert len(seen) == 12
+        assert len(set(seen)) >= 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("host, clients", [
+    ("::1", ["::1"]), ("::", ["127.0.0.1", "::1"]),
+    ("0.0.0.0", ["127.0.0.1"])])
+async def test_address_changes_on_each_bound_address(host, clients):
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        if "::1" in clients:
+            pytest.skip("no IPv6 loopback")
+    port = next_port()
+    server = await serve(host, port, configuration=_server_cfg(),
+                         create_protocol=Server, workers=3)
+    try:
+        await asyncio.gather(*(_moving_client((c, port), NEW_PORT)
+                               for c in clients for _ in range(8)))
+    finally:
+        server.close()
+
+
+async def test_every_start_numbers_the_workers_in_order():
+    for _ in range(12):
+        port = next_port()
+        server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                             create_protocol=Server, workers=4)
+        try:
+            await asyncio.gather(*(_moving_client(("127.0.0.1", port), [None])
+                                   for _ in range(8)))
+        finally:
+            server.close()
+
+
+class _Pusher(QuicConnectionProtocol):
+    """Sends 1 KB on one stream every 10 ms."""
+
+    def quic_event_received(self, event):
+        if isinstance(event, HandshakeCompleted):
+            self._task = asyncio.get_running_loop().create_task(self._push())
+        elif isinstance(event, ConnectionTerminated):
+            self._task.cancel()
+
+    async def _push(self):
+        sid = self._quic.get_next_available_stream_id(is_unidirectional=True)
+        while True:
+            self._quic.send_stream_data(sid, b"p" * 1024)
+            await asyncio.sleep(0.01)
+
+
+class _Receiver(QuicConnectionProtocol):
+    got = 0
+
+    def quic_event_received(self, event):
+        if isinstance(event, StreamDataReceived):
+            self.got += len(event.data)
+
+
+@pytest.mark.parametrize("host", [None, "127.0.0.2"], ids=["port", "ip"])
+async def test_a_receive_only_client_with_keepalive_moves(host):
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                         create_protocol=_Pusher, workers=3)
+
+    async def view():
+        proxy = _RebindingProxy(("127.0.0.1", port))
+        try:
+            async with connect(
+                    "127.0.0.1", await proxy.start(),
+                    configuration=_client_cfg(keep_alive_interval=0.5),
+                    create_protocol=_Receiver) as client:
+                await _until(lambda: client.got > 4096)
+                await proxy.rebind(host)
+                await asyncio.sleep(0.1)
+                before = client.got
+                await _until(lambda: client.got > before + 65536)
+        finally:
+            proxy.close()
+
+    try:
+        await asyncio.gather(*(view() for _ in range(9)))
+    finally:
+        server.close()
+
+
+def _worker_of(cid, workers, key):
+    a, b = struct.unpack("!II", cid[:8])
+    h = (a ^ key[0]) * key[1] & 0xffffffff
+    h = (b ^ h) * key[2] & 0xffffffff
+    return (h ^ h >> 16) % workers
+
+
+async def test_connection_ids_name_their_worker_only_with_the_key(monkeypatch):
+    keys, conns = [], []
+    real = _workers._steering_filter
+    monkeypatch.setattr(_workers, "_steering_filter",
+                        lambda n, key: keys.append(key) or real(n, key))
+
+    def factory(conn, stream_handler=None):
+        conns.append(conn)
+        return Server(conn, stream_handler=stream_handler)
+
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                         create_protocol=factory, workers=4)
+    ids = []
+    try:
+        async def hold(n):
+            async with connect("127.0.0.1", port, configuration=_client_cfg(),
+                               create_protocol=Client) as client:
+                await client.request()
+                conn = conns[n]
+                await _until(lambda: conn.connection_ids is not None)
+                ids.append((server.transports.index(conn._transport),
+                            conn.connection_ids["local"]))
+        for n in range(40):
+            await hold(n)
+    finally:
+        server.close()
+    assert all(_worker_of(cid, 4, keys[0]) == w for w, cid in ids)
+    assert len({w for w, _ in ids}) == 4
+    other = keys[0][0] ^ 0x5bd1e995, keys[0][1], keys[0][2]
+    assert sum(_worker_of(cid, 4, other) == w for w, cid in ids) < 30
+
+
+async def test_without_the_filter_a_moved_client_survives_or_closes_fast(
+        monkeypatch, caplog):
+    """Shared by address only, another worker's stateless reset (shared seed)
+    closes the connection promptly; it must never hang."""
+    def refuse(*args):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(_workers, "_attach_filter", refuse)
     port = next_port()
     server = await serve("127.0.0.1", port, configuration=_server_cfg(),
                          create_protocol=Server, workers=2)
-    outcomes = []
     try:
+        assert "shared by address only" in caplog.text
         for _ in range(6):
-            proxy = _RebindingProxy(("127.0.0.1", port))
-            proxy_port = await proxy.start()
             try:
-                async with connect("127.0.0.1", proxy_port,
-                                   configuration=_client_cfg(idle_timeout=30),
-                                   create_protocol=Client) as client:
-                    await client.request()
-                    await proxy.rebind()
-                    try:
-                        await client.request(timeout=5)
-                        outcomes.append("survived")
-                    except ConnectionError:
-                        outcomes.append("closed")
-            finally:
-                proxy.close()
-        assert len(outcomes) == 6
+                await _moving_client(("127.0.0.1", port), [None],
+                                     idle_timeout=30)
+            except ConnectionError:
+                pass
     finally:
         server.close()
 
@@ -340,5 +498,49 @@ async def test_dispatch_workers_serve_raw_and_webtransport():
         workers = {id(t) for t in server.transports}
         assert set(raw_seen) == workers
         assert set(wt_seen) == workers
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("serving", ["webtransport", "dispatch"])
+@pytest.mark.parametrize("host", [None, "127.0.0.2"], ids=["port", "ip"])
+async def test_a_webtransport_session_outlives_address_changes(serving, host):
+    port, got = next_port(), []
+
+    async def handler(session):
+        async for event in session.events():
+            if isinstance(event, WebTransportNewStream):
+                got.append(b"".join(
+                    [bytes(part.data) async for part
+                     in session.receive_stream_data(event.stream_id)]))
+
+    if serving == "webtransport":
+        server = await serve_webtransport(
+            "127.0.0.1", port, "/wt", handler=handler,
+            cert_file=CERT_FILE, key_file=KEY_FILE, workers=3)
+    else:
+        server = await serve_dispatch(
+            "127.0.0.1", port, configuration=_server_cfg(),
+            create_protocol=Server, wt_path="/wt", wt_handler=handler,
+            workers=3)
+
+    async def move(n):
+        proxy = _RebindingProxy(("127.0.0.1", port))
+        try:
+            async with connect_webtransport(
+                    "127.0.0.1", await proxy.start(), "/wt", sni=SNI,
+                    ca_file=CA_FILE) as wt:
+                for step in (b"before", b"after"):
+                    stream = await wt.create_stream(bidir=False)
+                    text = b"%s %d." % (step, n)
+                    wt.send_stream_data(stream, text, end_stream=True)
+                    await _until(lambda: text in got)
+                    if step == b"before":
+                        await proxy.rebind(host)
+        finally:
+            proxy.close()
+
+    try:
+        await asyncio.gather(*(move(n) for n in range(9)))
     finally:
         server.close()

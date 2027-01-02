@@ -33,3 +33,11 @@ class LengthFieldError(OverflowError):
         self.value = value
         self.limit = limit
         self.offset = offset
+
+
+class StreamRingFull(BufferError):
+    """send_stream_data: the stream's own send ring has no room for the
+    write; nothing was committed. get_tx_data_drain_event(stream_id) is
+    set when the worker next pulls from that ring. Any other BufferError
+    from send_stream_data means the connection's TX event ring is full.
+    """

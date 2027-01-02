@@ -142,6 +142,9 @@ async def test_raw_reset_waits_until_its_header_is_sent(tmp_path):
             held = quic.get_next_available_stream_id(is_unidirectional=True)
             quic.send_stream_data(held, header + PAYLOAD)
             quic.reset_stream(held, 0x11, reliable_size=len(header))
+            # Out of the stream map, the context still held for its header.
+            assert held not in quic._stream_ctxs
+            assert quic._tx_gone[held] in quic._sc_owned
             await asyncio.sleep(0.3)
             assert held not in data and held not in resets
             quic.send_stream_data(first, b"", end_stream=True)

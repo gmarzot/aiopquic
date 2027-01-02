@@ -15,11 +15,11 @@ import asyncio
 
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.connection import (
-    QuicEngine, _EVT_CLOSE, _EVT_APP_CLOSE, _EVT_CNX_STACK, drain_and_route,
+    QuicEngine, _EVT_CNX_DELETED, _EVT_CNX_STACK, drain_and_route,
 )
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio._rxwatch import clear_reader, set_reader
-from aiopquic.asyncio._workers import shared_port_args, worker_count
+from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.asyncio.webtransport import (
     serve_webtransport, _EVT_WT_SESSION_READY,
 )
@@ -47,9 +47,11 @@ class _DualRouter:
             self._wt.route_event(ev)
             return
         if ev[0] == _EVT_CNX_STACK:
-            # The worker's routing choice. Always taken, so a new cnx
-            # reusing a freed cnx's address replaces the old entry.
+            # The worker's routing choice.
             self._is_h3[cnx_ptr] = bool(ev[3])
+            return
+        if ev[0] == _EVT_CNX_DELETED:
+            self._is_h3.pop(cnx_ptr, None)
             return
         is_h3 = self._is_h3.get(cnx_ptr)
         if is_h3 is None:
@@ -57,8 +59,6 @@ class _DualRouter:
             # event by its type alone.
             is_h3 = ev[0] >= _EVT_WT_SESSION_READY
         (self._wt if is_h3 else self._engine).route_event(ev)
-        if ev[0] in (_EVT_CLOSE, _EVT_APP_CLOSE):
-            self._is_h3.pop(cnx_ptr, None)
 
 
 class DualStackServer:
@@ -110,11 +110,11 @@ async def serve_dispatch(host: str, port: int, *,
                 conn, stream_handler=stream_handler))
 
     workers = worker_count(workers, port)
-    shared = shared_port_args(workers)
+    shared = SharedPort(workers, host, port, cfg.ip_family)
     loop = asyncio.get_event_loop()
     parts = []
     try:
-        for _ in range(workers):
+        for i in range(workers):
             engine = QuicEngine(configuration=cfg,
                                 create_protocol=create_protocol)
             engine._start_transport(
@@ -128,7 +128,7 @@ async def serve_dispatch(host: str, port: int, *,
                                         if wt_supported_protocols else None),
                 max_datagram_frame_size=(cfg.max_datagram_frame_size
                                          or 64 * 1024),
-                **shared,
+                **shared.start_args(i),
             )
             transport = engine._transport
             parts.append((engine, None, transport, None))
@@ -143,6 +143,7 @@ async def serve_dispatch(host: str, port: int, *,
             )
             router = _DualRouter(loop, transport, engine, wt_server._dispatcher)
             parts[-1] = (engine, wt_server, transport, router)
+        shared.steer()
     except BaseException:
         for engine, wt_server, transport, router in parts:
             if router is not None:

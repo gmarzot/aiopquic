@@ -10,6 +10,8 @@ import os
 from collections import deque
 from enum import IntEnum
 
+from aiopquic.exceptions import StreamRingFull
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,15 +26,24 @@ def route_batch(events, route) -> None:
             logger.exception("event type %s dropped by its handler", ev[0])
 
 
+# One RX wake routes at most RX_DRAIN_WORK events that carry work; teardown
+# entries ride along uncounted, up to RX_DRAIN_MAX_ENTRIES in all, so stream
+# release keeps pace with a busy loop without widening each wake's work.
+RX_DRAIN_WORK = 256
+RX_DRAIN_MAX_ENTRIES = 8192
+
+
 def drain_and_route(transport, route) -> None:
-    """Drain one batch and route it. The stream contexts the batch names
-    stay alive until every event of it has been routed."""
+    """Drain one batch in ring order and route it. The stream contexts the
+    batch names stay alive until every event of it has been routed."""
     try:
-        route_batch(transport.drain_rx(), route)
+        route_batch(transport.drain_rx(RX_DRAIN_WORK, RX_DRAIN_MAX_ENTRIES), route)
     finally:
         transport.release_batch()
 
-from .configuration import QuicConfiguration
+from .configuration import (
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
+)
 from .events import (
     QuicEvent, HandshakeCompleted, ConnectionTerminated,
     ProtocolNegotiated, StreamDataReceived, StreamReset,
@@ -40,7 +51,7 @@ from .events import (
 )
 from aiopquic._binding._transport import (
     TransportContext,
-    FANOUT_QUIC_DATAGRAM, FANOUT_QUIC_STREAM,
+    FANOUT_GONE, FANOUT_QUIC_DATAGRAM, FANOUT_QUIC_STREAM, FANOUT_TOO_LARGE,
     dgram_ring_mark_closed, stream_ctx_mark_gone,
     tx_data_bytes_queued,
     stream_buf_create, stream_buf_destroy,
@@ -83,6 +94,7 @@ _EVT_STREAM_TX_DRAINED = 15
 _EVT_STREAM_DESTROY = 17
 _EVT_DATAGRAM_TX_DRAINED = 19
 _EVT_CNX_STACK = 20
+_EVT_CNX_DELETED = 22
 
 # TX event types
 _TX_STREAM_DATA = 128
@@ -131,7 +143,7 @@ class QuicConnection:
       own TransportContext; calls _start_transport() then connect().
     - Engine-spawned (server side): QuicConnection(configuration=cfg,
       engine=engine, cnx_ptr=cnx). Shares engine's transport; cnx_ptr
-      is the picoquic cnx pointer for this peer. Engine routes events
+      is the transport's handle for this peer. Engine routes events
       to this connection's _events queue; no own drain.
     - Client on a shared engine: QuicConnection(configuration=cfg,
       engine=engine), then connect(). As above, but it learns its cnx
@@ -180,6 +192,13 @@ class QuicConnection:
         # picoquic's context, so a stream can get a second one the map
         # above never names.
         self._sc_owned: set[int] = set()
+        # Streams _tx_backlog() sums: written and not yet FINed, and FINed
+        # with bytes still queued (pruned once empty).
+        self._tx_open: dict[int, int] = {}
+        self._tx_fin: dict[int, int] = {}
+        # Streams reset here or stopped by the peer, out of _stream_ctxs
+        # until STREAM_DESTROY: stream_id -> sc. Writes to them raise.
+        self._tx_gone: dict[int, int] = {}
         # Set once _destroy_stream_ctxs ran: an sc named by a later event
         # is no longer ours to adopt.
         self._stream_ctxs_dropped = False
@@ -198,17 +217,18 @@ class QuicConnection:
         self._datagrams_acked: int = 0
         self._datagrams_lost: int = 0
         # Per-stream "sc->tx drained" events for event-driven TX
-        # backpressure. Set by _handle_raw_event when the picoquic
-        # worker fires SPSC_EVT_STREAM_TX_DRAINED for a stream;
-        # awaited by aiomoqt's stream_write_drain on BufferError.
-        # Lazy-created on first reference from either side.
+        # backpressure, created by get_tx_data_drain_event() and set on
+        # SPSC_EVT_STREAM_TX_DRAINED; a drain nobody waits on creates none.
         self._stream_tx_drain_events: dict[int, asyncio.Event] = {}
         # Set once the worker has answered connect() (ALMOST_READY);
         # _create_failed when it could not create the cnx.
         self._created = asyncio.Event()
         self._create_failed = False
+        self._sni: str | None = None
+        self._offered_alpns: list[str] = []
         if cnx_ptr != 0:
             self._created.set()
+            self._keep_client_hello()
 
     @property
     def configuration(self) -> QuicConfiguration:
@@ -220,6 +240,26 @@ class QuicConnection:
         worker no longer drains TX rings; sends become no-ops, so
         callers in produce loops should stop writing."""
         return self._closed
+
+    def _keep_client_hello(self) -> None:
+        self._sni, self._offered_alpns = (
+            self._transport.client_hello_info(self._cnx_ptr))
+
+    @property
+    def sni(self) -> str | None:
+        """On a server, the TLS server name the client sent, None if it
+        sent none; still readable after the connection closes. None on a
+        client. As sent and unverified: any characters, invalid UTF-8
+        replaced, cut at 255 bytes."""
+        return self._sni
+
+    @property
+    def offered_alpns(self) -> list[str]:
+        """On a server, the ALPN names the client offered, in its order;
+        still readable after the connection closes. [] on a client. As sent
+        and unverified, like sni; names past 1024 bytes in all are left
+        out."""
+        return list(self._offered_alpns)
 
     def _start_transport(self, port: int = 0) -> None:
         """Create and start the TransportContext."""
@@ -261,7 +301,7 @@ class QuicConnection:
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
             is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
@@ -270,7 +310,7 @@ class QuicConnection:
             rx_data_ring_cap=cfg.max_stream_data,
             congestion_control_algorithm=cfg.congestion_control_algorithm,
             congestion_control_options=cfg.congestion_control_options,
-            packet_train_mode=cfg.packet_train_mode,
+            batching=cfg.batching,
             initial_max_data=cfg.max_data,
             initial_max_streams_uni=getattr(cfg, 'max_streams_uni', 0) or 0,
             initial_max_streams_bidi=getattr(cfg, 'max_streams_bidi', 0) or 0,
@@ -339,7 +379,8 @@ class QuicConnection:
         """
         if self._transport is None:
             return
-        self._transport.drain_rx_callback(self._handle_raw_event)
+        self._transport.drain_rx_callback(
+            self._handle_raw_event, RX_DRAIN_WORK, RX_DRAIN_MAX_ENTRIES)
 
     @property
     def peer_transport_parameters(self):
@@ -373,6 +414,14 @@ class QuicConnection:
         IPv4-mapped IPv6 address is returned as IPv4."""
         if self._cnx_ptr and self._transport is not None:
             return self._transport.peer_address(self._cnx_ptr)
+        return None
+
+    def peer_certificate(self, binary_form: bool = False) -> dict | bytes | None:
+        """The client certificate this server verified, as
+        ssl.SSLSocket.getpeercert(): a dict, or DER with binary_form=True.
+        None when the client sent none or the server asks for none."""
+        if self._cnx_ptr and self._transport is not None:
+            return self._transport.peer_certificate(self._cnx_ptr, binary_form)
         return None
 
     def local_address(self) -> tuple[str, int] | None:
@@ -437,11 +486,8 @@ class QuicConnection:
             ))
         elif evt_type == _EVT_STREAM_RESET:
             self._adopt_stream_ctx(stream_id, _stream_ctx_ptr)
-            # Abnormal stream end (peer RESET_STREAM) — surface the code
-            # so drop-under-load investigations see the actual reason
-            # rather than inferring it from the relay's logs.
-            logger.warning("stream %d reset by peer: error=%d",
-                           stream_id, error_code)
+            logger.debug("stream %d reset by peer: error=%d",
+                         stream_id, error_code)
             self._events.append(StreamReset(
                 stream_id=stream_id,
                 error_code=error_code,
@@ -449,6 +495,7 @@ class QuicConnection:
         elif evt_type == _EVT_STOP_SENDING:
             self._adopt_stream_ctx(stream_id, _stream_ctx_ptr)
             stream_ctx_mark_gone(_stream_ctx_ptr)
+            self._drop_stream_tx(stream_id)
             self._events.append(StopSendingReceived(
                 stream_id=stream_id,
                 error_code=error_code,
@@ -470,9 +517,8 @@ class QuicConnection:
             # wakes, loops, observes _closed and exits cleanly.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             # Events still queued for these streams hold their own
             # references.
             self._destroy_stream_ctxs()
@@ -489,6 +535,8 @@ class QuicConnection:
                 self._cnx_ptr = cnx_ptr
                 self._connected = True
                 self._created.set()
+                if self._engine is None:
+                    self._keep_client_hello()
                 alpn = self._negotiated_alpn(cnx_ptr)
                 self._events.append(HandshakeCompleted(
                     alpn_protocol=alpn,
@@ -511,10 +559,8 @@ class QuicConnection:
             # Picoquic worker drained sc->tx after Python had armed
             # tx_drain_pending. Wake the blocked writer.
             event = self._stream_tx_drain_events.get(stream_id)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[stream_id] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_DATAGRAM_TX_DRAINED:
             # Worker popped a record from a ring that had a blocked
             # writer (edge-triggered via db->drain_pending).
@@ -534,16 +580,22 @@ class QuicConnection:
             # here after this batch.
             stream_ctx_mark_gone(_stream_ctx_ptr)
             self._sc_owned.discard(_stream_ctx_ptr)
-            # Wake any producer parked in await sc_event.wait() with
-            # the about-to-be-popped Event still in hand. Without this
-            # set(), the waiter would deadlock — the popped Event is
-            # no longer reachable from this dict so no STREAM_TX_DRAINED
-            # will ever set it again. Mirrors the _EVT_CLOSE handler.
-            ev = self._stream_tx_drain_events.get(stream_id)
-            if ev is not None:
-                ev.set()
-            self._stream_ctxs.pop(stream_id, None)
-            self._stream_tx_drain_events.pop(stream_id, None)
+            self._drop_stream_tx(stream_id)
+            self._tx_gone.pop(stream_id, None)
+
+    def _drop_stream_tx(self, stream_id: int) -> None:
+        """The stream takes no more writes: wake a producer parked on its
+        drain Event, drop the Event, and take the stream out of the
+        queued-bytes sum and of _stream_ctxs. Without the wake the producer
+        holds an Event nothing will set again."""
+        ev = self._stream_tx_drain_events.pop(stream_id, None)
+        if ev is not None:
+            ev.set()
+        self._tx_open.pop(stream_id, None)
+        self._tx_fin.pop(stream_id, None)
+        sc = self._stream_ctxs.pop(stream_id, None)
+        if sc is not None:
+            self._tx_gone[stream_id] = sc
 
     def get_tx_data_drain_event(self, stream_id: int) -> asyncio.Event:
         """Return the asyncio.Event signalling that the picoquic
@@ -596,7 +648,7 @@ class QuicConnection:
         t = self._transport
         if t is None:
             return 0
-        return sum(t.tx_data_ring_used(sc) for sc in list(self._stream_ctxs.values()))
+        return t.tx_data_backlog(self._tx_open, self._tx_fin)
 
     def tx_sent_bytes(self, stream_id: int) -> int:
         """Cumulative bytes of this stream picoquic has taken from its TX
@@ -674,6 +726,8 @@ class QuicConnection:
         self._append_terminated(_EVT_CLOSE, 0, b"engine closed", _CLOSE_LOCAL)
         for ev in self._stream_tx_drain_events.values():
             ev.set()
+        if self._transport is not None:
+            self._transport.tx_event_ring_drain_event.set()
         self._dgram_tx_drain_event.set()
         self._destroy_stream_ctxs()
         self._release_dgram_ring()
@@ -756,18 +810,18 @@ class QuicConnection:
         elif evt_type == _EVT_STOP_SENDING:
             self._adopt_stream_ctx(stream_id, stream_ctx_ptr)
             stream_ctx_mark_gone(stream_ctx_ptr)
+            self._drop_stream_tx(stream_id)
             self._events.append(StopSendingReceived(
                 stream_id=stream_id, error_code=error_code,
             ))
         elif evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE):
             self._closed = True
             self._append_terminated(evt_type, error_code, data, is_fin)
-            # Wake parked drain waiters — see matching block ~line 256.
+            # Wake parked writers, as in _handle_raw_event.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             self._destroy_stream_ctxs()
             # Companion of the client-path close block: last datagram
             # ring release + wake parked datagram writers.
@@ -793,10 +847,8 @@ class QuicConnection:
             # dropped the wake and producers parked in stream_write_drain
             # forever.
             event = self._stream_tx_drain_events.get(stream_id)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[stream_id] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_DATAGRAM_TX_DRAINED:
             # Worker popped a record from a ring that had a blocked
             # writer (edge-triggered via db->drain_pending).
@@ -812,13 +864,8 @@ class QuicConnection:
         elif evt_type == _EVT_STREAM_DESTROY:
             stream_ctx_mark_gone(stream_ctx_ptr)
             self._sc_owned.discard(stream_ctx_ptr)
-            # Wake a producer parked on this stream before dropping the
-            # Event it holds; see the client-path branch.
-            ev = self._stream_tx_drain_events.get(stream_id)
-            if ev is not None:
-                ev.set()
-            self._stream_ctxs.pop(stream_id, None)
-            self._stream_tx_drain_events.pop(stream_id, None)
+            self._drop_stream_tx(stream_id)
+            self._tx_gone.pop(stream_id, None)
 
     def _get_or_create_stream_ctx(self, stream_id: int) -> int:
         """Lazy-allocate the per-stream wrapper. Both TX and RX paths
@@ -831,6 +878,8 @@ class QuicConnection:
             return 0
         sc = self._stream_ctxs.get(stream_id)
         if sc is None:
+            if stream_id in self._tx_gone:
+                raise ConnectionError(f"stream {stream_id} is gone")
             sc = stream_ctx_create()
             self._stream_ctxs[stream_id] = sc
             self._sc_owned.add(sc)
@@ -839,7 +888,8 @@ class QuicConnection:
     def _adopt_stream_ctx(self, stream_id: int, sc: int) -> None:
         if sc and not self._stream_ctxs_dropped:
             self._sc_owned.add(sc)
-            if stream_id not in self._stream_ctxs:
+            if (stream_id not in self._stream_ctxs
+                    and stream_id not in self._tx_gone):
                 self._stream_ctxs[stream_id] = sc
 
     def _destroy_stream_ctxs(self) -> None:
@@ -848,6 +898,9 @@ class QuicConnection:
         queued events and live StreamChunks hold their own. Idempotent."""
         self._stream_ctxs_dropped = True
         self._stream_ctxs.clear()
+        self._tx_open.clear()
+        self._tx_fin.clear()
+        self._tx_gone.clear()
         for sc in self._sc_owned:
             stream_ctx_mark_gone(sc)
             stream_ctx_destroy(sc)
@@ -871,6 +924,9 @@ class QuicConnection:
         allocation failure. `priority` is set_stream_priority() and
         `chain` (with `order`, default 0) set_stream_chain() ahead of
         these bytes, in one event on a stream's first write.
+
+        Raises ConnectionError on a stream reset here or stopped by the
+        peer, until picoquic retires it.
 
         Post-close: returns cleanly without committing or raising.
         Mirrors the WT-side self-protective gate so producers racing
@@ -898,7 +954,7 @@ class QuicConnection:
                 f"TX event ring full (stream={stream_id})"
             )
         if rc == 2:
-            raise BufferError(
+            raise StreamRingFull(
                 f"per-stream send ring full "
                 f"(stream={stream_id}, need={len(data) if data else 0})"
             )
@@ -906,6 +962,11 @@ class QuicConnection:
             raise MemoryError(
                 f"send_stream_data alloc failed (stream={stream_id})"
             )
+        if end_stream:
+            self._tx_open.pop(stream_id, None)
+            self._tx_fin[stream_id] = sc
+        else:
+            self._tx_open[stream_id] = sc
 
     async def send_stream_data_drained(self, stream_id: int, data: bytes,
                                          end_stream: bool = False,
@@ -931,10 +992,13 @@ class QuicConnection:
           - send: atomic push to sc->tx + MARK_ACTIVE under one GIL hold.
           - soft post-send yield: await asyncio.sleep(0) when
             tx_event_ring_fill > soft_yield_at (default 0.5).
-          - BufferError retry: await whichever drain event the Cython
-            side armed (sc->tx-full arms per-stream event; TX-ring-full
-            arms connection-global event). asyncio.wait FIRST_COMPLETED
-            on both wakes us on whichever fires.
+          - BufferError retry: await the one drain event the failed
+            send armed: the stream's event on StreamRingFull, the
+            connection-global ring event otherwise. On StreamRingFull
+            the worker wakes the stream once len(data) bytes are free
+            (set_tx_data_drain_need), not on its next pull. After a
+            stream wake that freed less, re-arm and wait again without
+            retrying the send.
 
         Application-level policies (byte budgets, fairness) belong
         above this layer. The canonical per-stream byte-budget
@@ -958,6 +1022,8 @@ class QuicConnection:
         # run-ahead that per-stream caps miss under short-stream churn
         # (fresh stream = fresh budget).
         if stream_id not in self._stream_ctxs:
+            if stream_id in self._tx_gone:
+                raise ConnectionError(f"stream {stream_id} is gone")
             cap = getattr(self._configuration, 'tx_max_queued_bytes',
                           4 * 1024 * 1024)
             if (cap and tx_data_bytes_queued() > cap
@@ -983,8 +1049,12 @@ class QuicConnection:
             # stream (~600/s at full churn) services the drain and
             # any co-located consumer.
             await asyncio.sleep(0)
-        sc_event = self.get_tx_data_drain_event(stream_id)
+        # Created only on a full stream ring: STREAM_TX_DRAINED is routed
+        # on the loop, so none can arrive between BufferError and creation.
+        sc_event = self._stream_tx_drain_events.get(stream_id)
         ring_event = self._transport.tx_event_ring_drain_event
+        need = len(data) if data else 0
+        refill = False
         while True:
             # Close-time guard: _EVT_CLOSE / _EVT_APP_CLOSE handlers
             # set every per-stream event and the ring event explicitly
@@ -1000,11 +1070,27 @@ class QuicConnection:
             if self._closed:
                 await asyncio.sleep(0)
                 return
-            # STREAM_DESTROY retired the stream while we waited and took
-            # its Event with it; a retry would allocate a fresh sc for a
-            # stream picoquic no longer has.
-            if self._stream_tx_drain_events.get(stream_id) is not sc_event:
-                return
+            # A reset, STOP_SENDING or STREAM_DESTROY took the stream's
+            # Event while we waited; a retry would allocate a fresh sc for
+            # a stream picoquic no longer has.
+            if (sc_event is not None
+                    and self._stream_tx_drain_events.get(stream_id) is not sc_event):
+                raise ConnectionError(f"stream {stream_id} is gone")
+            # A stream wake that freed less than the write needs: re-arm
+            # (clear-arm-recheck) and wait again instead of a failing send.
+            if refill:
+                refill = False
+                sc = self._stream_ctxs.get(stream_id, 0)
+                tx = stream_ctx_get_tx(sc) if sc else 0
+                if tx and stream_buf_free(tx) < need:
+                    sc_event.clear()
+                    self._transport.set_tx_data_drain_need(sc, need)
+                    if stream_buf_free(tx) < need:
+                        await sc_event.wait()
+                        if self._closed:
+                            return
+                        refill = True
+                        continue
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
             # event, NOT the per-stream sc->tx event (which is only
@@ -1021,7 +1107,8 @@ class QuicConnection:
             # Cython arming and us catching the exception), the set
             # will land AFTER our clear and be captured on the wait.
             # Clearing AFTER the BufferError loses that wakeup.
-            sc_event.clear()
+            if sc_event is not None:
+                sc_event.clear()
             ring_event.clear()
             try:
                 self.send_stream_data(stream_id, data, end_stream=end_stream,
@@ -1030,25 +1117,24 @@ class QuicConnection:
                 if self.tx_event_ring_fill() > soft_yield_at:
                     await asyncio.sleep(0)
                 return
+            except StreamRingFull:
+                # The send armed only sc->tx_drain_pending; ask the worker
+                # to wake us once the write fits, not on its next pull. A
+                # pull before this took the send's own arm and wakes us.
+                if sc_event is None:
+                    sc_event = self.get_tx_data_drain_event(stream_id)
+                self._transport.set_tx_data_drain_need(
+                    self._stream_ctxs.get(stream_id, 0), need, own_full=True)
+                wake = sc_event
             except BufferError:
-                # Cython side armed the appropriate signal:
-                # - sc->tx full → per-stream sc->tx_drain_pending
-                # - TX event ring full → connection-global tx_event_ring_drain_pending
-                # Events were cleared BEFORE the call so no lost wakeup.
-                sc_wait = asyncio.create_task(sc_event.wait())
-                ring_wait = asyncio.create_task(ring_event.wait())
-                try:
-                    await asyncio.wait(
-                        [sc_wait, ring_wait],
-                        return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in (sc_wait, ring_wait):
-                        task.cancel()
-                    await asyncio.gather(sc_wait, ring_wait, return_exceptions=True)
-                # Re-check close after the wait — the close handler
-                # may have set our events to unpark us cleanly.
-                if self._closed:
-                    return
+                # The send armed only tx_event_ring_drain_pending.
+                wake = ring_event
+            await wake.wait()
+            # Re-check close after the wait — the close handler
+            # may have set our events to unpark us cleanly.
+            if self._closed:
+                return
+            refill = wake is sc_event
 
     def send_datagram_frame(self, data: bytes) -> int:
         """Queue one datagram for the pull-model send path.
@@ -1166,6 +1252,32 @@ class QuicConnection:
                         _STREAM_RING_CAP),
                 None)
 
+    def _fanout_open_dest(self, size: int):
+        """A new local uni stream for TransportContext.fanout_open():
+        (cnx_ptr, stream_id, sc, ring_cap), or FANOUT_GONE when closed,
+        FANOUT_TOO_LARGE when size is over the stream ring."""
+        if self._closed or self._cnx_ptr == 0:
+            return FANOUT_GONE
+        cap = getattr(self._configuration, 'stream_ring_cap',
+                      _STREAM_RING_CAP)
+        if size > cap:
+            return FANOUT_TOO_LARGE
+        sid = self.get_next_available_stream_id(is_unidirectional=True)
+        sc = self._get_or_create_stream_ctx(sid)
+        if sc:
+            self._tx_open[sid] = sc
+        return (self._cnx_ptr, sid, sc, cap)
+
+    def _fanout_open_undo(self, stream_id: int) -> None:
+        """Take back a _fanout_open_dest() stream that took no bytes."""
+        sc = self._stream_ctxs.pop(stream_id, None)
+        self._tx_open.pop(stream_id, None)
+        if sc:
+            self._sc_owned.discard(sc)
+            stream_ctx_destroy(sc)
+        if self._next_uni_id == stream_id + 4:
+            self._next_uni_id = stream_id
+
     def _fanout_datagram_dest(self):
         """This connection as a DestSet.add_datagram() entry. None when not
         ready or closed."""
@@ -1218,13 +1330,16 @@ class QuicConnection:
         the reset waits until they are sent. Otherwise RESET_STREAM, which
         may lose bytes not yet delivered. On a stream we only receive on,
         the request is dropped and counted in tx_wrong_direction_dropped.
+        Unsent bytes stop counting against the TX budget, and later or
+        parked writes on the stream raise ConnectionError.
 
         Raises:
             ValueError: reliable_size outside 0..2**32-1.
         """
         if not 0 <= reliable_size <= 0xFFFFFFFF:
             raise ValueError("reset_stream: reliable_size out of range")
-        sc = self._stream_ctxs.get(stream_id, 0)
+        sc = (self._stream_ctxs.get(stream_id)
+              or self._tx_gone.get(stream_id, 0))
         stream_ctx_mark_gone(sc)
         self._transport.push_tx_event(
             _TX_STREAM_RESET, stream_id,
@@ -1232,6 +1347,7 @@ class QuicConnection:
             stream_ctx=sc,
             aux=reliable_size,
         )
+        self._drop_stream_tx(stream_id)
         self._transport.wake_up()
 
     def reset_stream_at_negotiated(self) -> bool:
@@ -1249,7 +1365,8 @@ class QuicConnection:
 
         Ask only about streams written to, e.g. after FIN: a stream is
         not tracked until its first write, so asking earlier reads True."""
-        return self._closed or stream_id not in self._stream_ctxs
+        return self._closed or (stream_id not in self._stream_ctxs
+                                and stream_id not in self._tx_gone)
 
     def stop_stream(self, stream_id: int, error_code: int) -> None:
         """Send STOP_SENDING on a stream. On a stream we only send on, the
@@ -1257,7 +1374,8 @@ class QuicConnection:
         self._transport.push_tx_event(
             _TX_STOP_SENDING, stream_id,
             error_code=error_code, cnx_ptr=self._cnx_ptr,
-            stream_ctx=self._stream_ctxs.get(stream_id, 0),
+            stream_ctx=(self._stream_ctxs.get(stream_id)
+                        or self._tx_gone.get(stream_id, 0)),
         )
         self._transport.wake_up()
 
@@ -1396,14 +1514,9 @@ class QuicConnection:
             )
             self._transport.wake_up()
             self._closed = True
-        # NOTE: per-stream send rings are intentionally NOT destroyed
-        # here. picoquic-pthread may still hold stream_ctx pointers to
-        # them; freeing now risks use-after-free. Proper lifecycle
-        # requires an explicit deactivate→free dance via picoquic
-        # mark_active_stream(active=0) before destroy. Until that lands,
-        # buffers are reclaimed at process exit. Acceptable for tests
-        # and short-lived sessions; leaks per long-lived connection
-        # otherwise — TODO before production ship.
+        # The stream contexts and their send rings are released when the
+        # connection's close event arrives, or by stop(): the worker still
+        # sends from them until it handles the close.
 
     def stop(self) -> None:
         """Stop the transport entirely.
@@ -1446,7 +1559,10 @@ class QuicEngine:
 
     def __init__(self, *, configuration: QuicConfiguration,
                  create_protocol, stream_handler=None):
-        self._configuration = configuration
+        # QuicClientEngine passes None and sets its own, a client's, later.
+        self._server = configuration is not None
+        self._configuration = (configuration if configuration is None
+                               else _server_configuration(configuration))
         self._create_protocol = create_protocol
         self._stream_handler = stream_handler
         self._transport: TransportContext | None = None
@@ -1466,11 +1582,8 @@ class QuicEngine:
         else:
             self._transport = TransportContext()
         keylog = cfg.secrets_log_file or os.environ.get('SSLKEYLOGFILE')
-        # Single configured ALPN keeps the simple default_alpn path
-        # (byte-identical to before). Multiple ALPNs switch to the
-        # negotiation path: client offers the list (request_alpn_list),
-        # server selects (alpn_select_fn) — both require default_alpn
-        # NULL, which start() sets when alpn_list is given.
+        # Several ALPNs: a client offers the list (request_alpn_list), a
+        # server selects from it (alpn_select_fn).
         kwargs = dict(
             port=port,
             cert_file=cfg.certificate_file,
@@ -1481,9 +1594,10 @@ class QuicEngine:
             alpn_list=(list(cfg.alpn_protocols)
                        if cfg.alpn_protocols and len(cfg.alpn_protocols) > 1
                        else None),
-            is_client=cfg.is_client,
-            verify_peer=getattr(cfg, 'verify_peer', True),
+            is_client=False if self._server else cfg.is_client,
+            verify_peer=_verifies_server(cfg),
             ca_file=getattr(cfg, 'cafile', None),
+            client_auth=_client_auth(cfg, self._server),
             key_exchange_groups=getattr(cfg, 'key_exchange_groups', None),
             idle_timeout_ms=int(cfg.idle_timeout * 1000),
             max_datagram_frame_size=(cfg.max_datagram_frame_size or 0),
@@ -1491,7 +1605,7 @@ class QuicEngine:
             rx_data_ring_cap=cfg.max_stream_data,
             congestion_control_algorithm=cfg.congestion_control_algorithm,
             congestion_control_options=cfg.congestion_control_options,
-            packet_train_mode=cfg.packet_train_mode,
+            batching=cfg.batching,
             initial_max_data=cfg.max_data,
             initial_max_streams_uni=getattr(cfg, 'max_streams_uni', 0) or 0,
             initial_max_streams_bidi=getattr(cfg, 'max_streams_bidi', 0) or 0,
@@ -1580,9 +1694,8 @@ class QuicEngine:
         whose _stream_ctxs dicts hold the same wrapper pointers, and
         picoquic_free would then walk freed memory.
 
-        Pre-2026-05-05 ordering (clear-then-stop) reproduced an
-        intermittent SEGV in transport.stop on aiomoqt full pytest
-        ~10% of runs.
+        Stopping first guarantees that every wrapper outlives picoquic's
+        last callback.
         """
         # Push CLOSE events for any still-open cnxs; the worker will
         # drain these as it goes through teardown inside transport.stop.

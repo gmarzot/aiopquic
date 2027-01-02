@@ -152,6 +152,9 @@ if platform.system() == "Linux":
         "-lssl",
         "-lcrypto",
         "-lpthread",
+        # Bind calls between the extension's own functions at link time,
+        # whatever the Python in use adds to the link.
+        "-Wl,-Bsymbolic-functions",
     ]
     extra_objects_for_ext = []
     libraries = []
@@ -180,6 +183,8 @@ if os.environ.get("AIOPQUIC_IO_URING", "0") == "1" and platform.system() == "Lin
 # an environment CFLAGS would build the extensions unoptimized. AIOPQUIC_PERF=0
 # keeps a debug build's own flags.
 opt_args = [] if os.environ.get("AIOPQUIC_PERF") == "0" else ["-O3"]
+if opt_args and platform.system() == "Linux":
+    opt_args.append("-fno-semantic-interposition")
 
 print(f"Linking against: {extra_objects}")
 if library_dirs:

@@ -28,15 +28,18 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from aiopquic.quic.configuration import QuicConfiguration
+from aiopquic.quic.configuration import (
+    QuicConfiguration, _client_auth, _server_configuration, _verifies_server,
+)
 from aiopquic.asyncio._rxwatch import clear_reader, release, set_reader
-from aiopquic.asyncio._workers import shared_port_args, worker_count
+from aiopquic.asyncio._workers import SharedPort, worker_count
 from aiopquic.quic.connection import drain_and_route
+from aiopquic.exceptions import StreamRingFull
 from aiopquic._binding._transport import (
     TransportContext, WebTransportSessionState,
     FANOUT_WT_DATAGRAM, FANOUT_WT_STREAM,
-    dgram_ring_mark_closed, stream_ctx_mark_gone,
-    tx_data_bytes_queued,
+    dgram_ring_mark_closed, stream_buf_free, stream_ctx_get_tx,
+    stream_ctx_mark_gone, tx_data_bytes_queued,
 )
 from aiopquic.quic.events import (
     WebTransportSessionRefused,
@@ -226,6 +229,43 @@ class WebTransportSession:
         the session is established (after open() returns / acceptance)."""
         return self._state.negotiated_wt_protocol
 
+    # What the client sent when it opened a server session: unverified peer
+    # input, any characters, invalid UTF-8 replaced. Readable after the
+    # session closes. None or [] on a client session.
+
+    @property
+    def sni(self) -> str | None:
+        """The TLS server name the client sent, None if it sent none.
+        Unverified; cut at 255 bytes. None on a client session."""
+        return self._state.client_sni
+
+    @property
+    def authority(self) -> str | None:
+        """The :authority of the client's CONNECT, None if absent.
+        Unverified; cut at 512 bytes. None on a client session."""
+        return self._state.client_authority
+
+    @property
+    def path(self) -> str | None:
+        """The :path of the client's CONNECT with its query, which may hold
+        a token. Unverified; cut at 1024 bytes. None on a client session."""
+        return self._state.client_path
+
+    @property
+    def origin(self) -> str | None:
+        """The Origin header of the client's CONNECT, None if absent, as
+        from most clients that are not browsers. Unverified; cut at 512
+        bytes. None on a client session."""
+        return self._state.client_origin
+
+    @property
+    def offered_protocols(self) -> list[str]:
+        """The names in the client's WT-Available-Protocols, in its order,
+        without quotes and parameters; [] if absent. Unverified; a name is
+        cut at 255 bytes and names past 1024 bytes in all are left out. []
+        on a client session."""
+        return self._state.client_protocols
+
     @property
     def is_server(self) -> bool:
         return self._role == "server"
@@ -392,7 +432,7 @@ class WebTransportSession:
             raise WebTransportError("WT stream create rejected")
         return sid
 
-    def create_stream_nowait(self, bidir: bool = False, *,
+    def create_stream_nowait(self, bidir: bool = True, *,
                              initial: bytes = b"", end_stream: bool = False,
                              priority: int | None = None,
                              chain: int | None = None,
@@ -401,7 +441,8 @@ class WebTransportSession:
         """create_stream() without waiting for the stream id: True once
         the create is submitted, False, with nothing submitted, when it
         would have to wait. on_created(stream_id) runs when the id
-        arrives, with 0 for a refused create."""
+        arrives, with 0 for a refused create. An initial write larger than
+        the stream's ring also returns False, each time."""
         if self.session_closed or not self.session_ready:
             return False
         if len(initial) > self.stream_ring_cap:
@@ -540,9 +581,8 @@ class WebTransportSession:
     def _tx_backlog(self) -> int:
         """Bytes queued in this session's stream rings, not yet pulled,
         plus the initial bytes of creates not yet answered."""
-        return self._tx_reserved + sum(
-            self._transport.tx_data_ring_used(sc_ptr)
-            for sc_ptr in list(self._stream_tx_ctxs.values()))
+        return self._tx_reserved + self._transport.tx_data_backlog(
+            self._stream_tx_ctxs)
 
     def _pop_pending_create(self) -> asyncio.Future | None:
         """Take the oldest submitted create, releasing its reservation."""
@@ -596,6 +636,16 @@ class WebTransportSession:
             return None
         return self._transport.peer_address(cnx_ptr)
 
+    def peer_certificate(self, binary_form: bool = False) -> dict | bytes | None:
+        """The client certificate the server verified on the underlying
+        connection, as ssl.SSLSocket.getpeercert(): a dict, or DER with
+        binary_form=True. None when the client sent none or the server
+        asks for none."""
+        cnx_ptr = self.cnx_ptr
+        if not cnx_ptr:
+            return None
+        return self._transport.peer_certificate(cnx_ptr, binary_form)
+
     def local_address(self) -> tuple[str, int] | None:
         """This side's (host, port) on the underlying connection, as
         peer_address()."""
@@ -636,10 +686,13 @@ class WebTransportSession:
           - send: atomic push to sc->tx + MARK_ACTIVE under one GIL hold.
           - soft post-send yield: `await asyncio.sleep(0)` when
             `tx_event_ring_fill > soft_yield_at` (default 0.5).
-          - BufferError retry: await whichever drain event the Cython
-            side armed (sc->tx-full arms per-stream event; TX-ring-full
-            arms connection-global event). asyncio.wait FIRST_COMPLETED
-            on both wakes us on whichever fires.
+          - BufferError retry: await the one drain event the failed
+            send armed: the stream's event on StreamRingFull, the
+            connection-global ring event otherwise. On StreamRingFull
+            the worker wakes the stream once len(data) bytes are free
+            (set_tx_data_drain_need), not on its next pull. After a
+            stream wake that freed less, re-arm and wait again without
+            retrying the send.
 
         Application-level policies (byte budgets, fairness) belong
         above this layer. The canonical per-stream byte-budget
@@ -654,6 +707,8 @@ class WebTransportSession:
         """
         sc_event = self.get_tx_data_drain_event(stream_id)
         ring_event = self._transport.tx_event_ring_drain_event
+        need = len(data) if data else 0
+        refill = False
         while True:
             # Close-time guard: SESSION_CLOSED / per-stream-terminal
             # handlers set every drain event explicitly to unpark
@@ -663,6 +718,22 @@ class WebTransportSession:
             # caller. Return cleanly instead.
             if self.session_closed:
                 return
+            # A stream wake that freed less than the write needs: re-arm
+            # (clear-arm-recheck) and wait again instead of a failing send.
+            # A gone stream has no sc and falls through to the send.
+            if refill:
+                refill = False
+                sc = self._stream_tx_ctxs.get(stream_id, 0)
+                tx = stream_ctx_get_tx(sc) if sc else 0
+                if tx and stream_buf_free(tx) < need:
+                    sc_event.clear()
+                    self._transport.set_tx_data_drain_need(sc, need)
+                    if stream_buf_free(tx) < need:
+                        await sc_event.wait()
+                        if self.session_closed:
+                            return
+                        refill = True
+                        continue
             # Connection-global ring pressure: tx_event_ring_fill reads the
             # SPSC TX event ring. Wait on the connection-global ring
             # event, NOT the per-stream sc->tx event (which is only
@@ -688,25 +759,22 @@ class WebTransportSession:
                 if self.tx_event_ring_fill() > soft_yield_at:
                     await asyncio.sleep(0)
                 return
+            except StreamRingFull:
+                # The send armed only sc->tx_drain_pending; ask the worker
+                # to wake us once the write fits, not on its next pull. A
+                # pull before this took the send's own arm and wakes us.
+                self._transport.set_tx_data_drain_need(
+                    self._stream_tx_ctxs.get(stream_id, 0), need, own_full=True)
+                wake = sc_event
             except BufferError:
-                # Cython side armed the appropriate signal:
-                # - sc->tx full → per-stream sc->tx_drain_pending
-                # - TX event ring full → connection-global tx_event_ring_drain_pending
-                # Events were cleared BEFORE the call so no lost wakeup.
-                sc_wait = asyncio.create_task(sc_event.wait())
-                ring_wait = asyncio.create_task(ring_event.wait())
-                try:
-                    await asyncio.wait(
-                        [sc_wait, ring_wait],
-                        return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for task in (sc_wait, ring_wait):
-                        task.cancel()
-                    await asyncio.gather(sc_wait, ring_wait, return_exceptions=True)
-                # Re-check close after the wait — the session-close
-                # handler may have set our events to unpark us cleanly.
-                if self.session_closed:
-                    return
+                # The send armed only tx_event_ring_drain_pending.
+                wake = ring_event
+            await wake.wait()
+            # Re-check close after the wait — the session-close
+            # handler may have set our events to unpark us cleanly.
+            if self.session_closed:
+                return
+            refill = wake is sc_event
 
     def reset_stream(self, stream_id: int, error_code: int = 0,
                      reliable_size: int = 0) -> None:
@@ -1016,10 +1084,7 @@ class WebTransportSession:
         # session_closed and returns cleanly.
         for tx_ev in self._stream_tx_drain_events.values():
             tx_ev.set()
-        ring_ev = getattr(self._transport,
-                            '_tx_event_ring_drain_event', None)
-        if ring_ev is not None:
-            ring_ev.set()
+        self._transport.tx_event_ring_drain_event.set()
         # Inbox queues are only popped on per-stream STREAM_DESTROY, so
         # without this every stream that arrived leaks its asyncio.Queue
         # and any undrained payload keeps a Cython chunk alive.
@@ -1050,13 +1115,18 @@ class WebTransportSession:
 
     async def _retry_push(self, push, what: str) -> None:
         ring_ev = self._transport.tx_event_ring_drain_event
-        for _ in range(3):
+        # Closes of other sessions set the event too: a wake that finds the
+        # ring still full is not a failed try.
+        tries = 0
+        while tries < 3:
             ring_ev.clear()
             if self._transport.arm_tx_event_ring_drain_pending():
                 try:
                     await asyncio.wait_for(ring_ev.wait(), 1.0)
                 except asyncio.TimeoutError:
-                    pass
+                    tries += 1
+            else:
+                tries += 1
             try:
                 push()
                 return
@@ -1079,6 +1149,7 @@ class WebTransportSession:
             # events() returns once it reads the close.
             self._event_queue.put_nowait(WebTransportSessionClosed(
                 error_code=error_code, reason=memoryview(bytes(reason))))
+            self._leave_server()
 
     def drain(self) -> None:
         self._state.push_drain()
@@ -1129,9 +1200,18 @@ class WebTransportSession:
         """Yield non-stream events: SessionDraining, NewStream,
         Datagram, etc., ending with the session's close. Stream data is
         delivered via receive_stream_data(stream_id) on demand."""
-        while not self._session_closed.is_set():
-            ev = await self._event_queue.get()
+        while True:
+            if self._session_closed.is_set():
+                # No event is sure to follow: take what is queued, never wait.
+                try:
+                    ev = self._event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+            else:
+                ev = await self._event_queue.get()
             yield ev
+            if isinstance(ev, WebTransportSessionClosed):
+                return
 
     # --- internal: dispatcher hook ------------------------------------
 
@@ -1168,16 +1248,21 @@ class WebTransportSession:
         self._release_session_resources()
         if (self._session_ready
                 and not self._session_ready.done()):
+            cause = (f"{local_reason} (0x{local_error:x})" if local_error
+                     else f"error_code={error_code}")
             self._session_ready.set_exception(WebTransportError(
-                "WT session closed before READY"))
+                f"WT session closed before READY ({cause})"))
         self._event_queue.put_nowait(ev)
         # §6: answer an inbound close with our FIN on CONNECT.
         if not self._fin_sent:
             self._fin_sent = True
             self._push_or_retry(self._state.push_fin, "FIN")
+        self._leave_server()
+
+    def _leave_server(self) -> None:
+        """A closed server session leaves the dispatcher's table; the
+        dispatcher stays for the next CONNECT."""
         if self._role == "server":
-            # A closed server session leaves the dispatcher's table;
-            # the dispatcher stays for the next CONNECT.
             _get_dispatcher_registry().release(
                 self._loop, self._transport, self)
 
@@ -1223,10 +1308,8 @@ class WebTransportSession:
             # Picoquic worker drained bytes from this stream's sc->tx
             # and the edge-trigger CAS won. Wake any blocked writer.
             event = self._stream_tx_drain_events.get(sid)
-            if event is None:
-                event = asyncio.Event()
-                self._stream_tx_drain_events[sid] = event
-            event.set()
+            if event is not None:
+                event.set()
         elif evt_type == _EVT_WT_SESSION_READY:
             if self._session_ready and not self._session_ready.done():
                 self._session_ready.set_result(None)
@@ -1459,7 +1542,9 @@ class _Dispatcher:
         self._sessions[session._state.session_ptr] = session
 
     def remove_session(self, session: WebTransportSession) -> None:
-        self._sessions.pop(session._state.session_ptr, None)
+        ptr = session._state.session_ptr
+        self._sessions.pop(ptr, None)
+        self._spawned.discard(ptr)
 
     def set_acceptor(self, acceptor) -> None:
         """Install the server-side handler invoked once per
@@ -1666,7 +1751,9 @@ async def connect_webtransport(
     The server's certificate is verified unless `verify_peer` is False
     (else `configuration.verify_mode` decides); `ca_file` (else
     `configuration.cafile`, else certifi's bundle) holds the trusted
-    roots. Both apply only to a transport created here.
+    roots. Both apply only to a transport created here, as does the
+    certificate the client presents when the server asks:
+    `configuration.load_cert_chain()`.
 
     Empty path "" is normalized to "/" — HTTP/3 root request semantics
     (RFC 9114 §4.3.1). Picoquic's path-match is exact, so registering
@@ -1685,13 +1772,17 @@ async def connect_webtransport(
         else:
             transport = TransportContext()
         if verify_peer is None:
-            verify_peer = (configuration.verify_peer
+            verify_peer = (_verifies_server(configuration)
                            if configuration is not None else True)
         if ca_file is None and configuration is not None:
             ca_file = configuration.cafile
         start_kwargs = dict(
             is_client=True, alpn="h3",
             verify_peer=verify_peer, ca_file=ca_file,
+            cert_file=(configuration.certificate_file
+                       if configuration is not None else None),
+            key_file=(configuration.private_key_file
+                      if configuration is not None else None),
             max_datagram_frame_size=(
                 configuration.max_datagram_frame_size or 64 * 1024
                 if configuration is not None else 64 * 1024))
@@ -1710,7 +1801,7 @@ async def connect_webtransport(
                     configuration.congestion_control_algorithm),
                 congestion_control_options=(
                     configuration.congestion_control_options),
-                packet_train_mode=configuration.packet_train_mode,
+                batching=configuration.batching,
                 keep_alive_interval_ms=int(
                     (configuration.keep_alive_interval or 0) * 1000),
                 socket_buffer_size=(
@@ -1836,26 +1927,34 @@ async def serve_webtransport(
     web_folder serves files from that directory to HTTP/3 GET requests
     for paths other than `path`. workers > 1 (Linux) runs that many
     picoquic contexts on the port.
+
+    `configuration.verify_mode` CERT_OPTIONAL or CERT_REQUIRED asks
+    clients for a certificate signed by `configuration.cafile`, whatever
+    `is_client` says; `session.peer_certificate()` returns it.
     """
     if path == "":
         path = "/"
+    if configuration is not None:
+        configuration = _server_configuration(configuration)
     if workers != 1:
         if transport is not None:
             raise ValueError("workers > 1 needs serve_webtransport to own "
                              "its transports")
         workers = worker_count(workers, port)
     if workers > 1:
-        shared = shared_port_args(workers)
+        shared = SharedPort(workers, host, port,
+                            configuration and configuration.ip_family)
         servers = []
         try:
-            for _ in range(workers):
+            for i in range(workers):
                 servers.append(await serve_webtransport(
                     host, port, path, handler=handler,
                     cert_file=cert_file, key_file=key_file,
                     session_factory=session_factory,
                     configuration=configuration,
                     wt_supported_protocols=wt_supported_protocols,
-                    web_folder=web_folder, _start_extra=shared))
+                    web_folder=web_folder, _start_extra=shared.start_args(i)))
+            shared.steer()
         except BaseException:
             for server in servers:
                 server.close()
@@ -1895,7 +1994,7 @@ async def serve_webtransport(
                     configuration.congestion_control_algorithm),
                 congestion_control_options=(
                     configuration.congestion_control_options),
-                packet_train_mode=configuration.packet_train_mode,
+                batching=configuration.batching,
                 keep_alive_interval_ms=int(
                     (configuration.keep_alive_interval or 0) * 1000),
                 socket_buffer_size=(
@@ -1908,6 +2007,8 @@ async def serve_webtransport(
                 ip_family=(-1 if configuration.ip_family is None
                            else configuration.ip_family),
                 pmtud_policy=configuration.pmtud,
+                client_auth=_client_auth(configuration, True),
+                ca_file=configuration.cafile,
             )
         if web_folder is not None:
             start_kwargs["web_folder"] = web_folder

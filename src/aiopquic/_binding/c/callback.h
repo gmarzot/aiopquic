@@ -19,9 +19,14 @@
 #include "stream_buf.h"
 #include "stream_ctx.h"
 #include "datagram_buf.h"
+#include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
 #include <picoquic.h>
 #include <picoquic_packet_loop.h>
 #include "picoquic_internal.h"
+#include <openssl/x509.h>
+#include <picotls/openssl.h>
 
 /* =====================================================================
  * Resource defaults — single source of truth for aiopquic tunables.
@@ -79,8 +84,7 @@
  * drops to/below this fraction while a Python writer has armed
  * tx_event_ring_drain_pending. 50% leaves the producer half-empty
  * headroom on wake. Overridable via AIOPQUIC_TX_RING_WAKE_PCT
- * env var at ctx_create time. (Temporarily reverted from 75%
- * while investigating control-stream delivery regression.) */
+ * env var at ctx_create time. */
 #define AIOPQUIC_TX_RING_WAKE_PCT_DEFAULT 50
 
 /* A worker that planned and slept a wait at least this long, then wakes
@@ -95,99 +99,156 @@
 #include <string.h>
 #include <unistd.h>
 
-/* O(N_connections) walk over picoquic's live-cnx list: the cnx of a TX
- * event may have been freed between the Python push and our pop, and any
- * deref into a freed cnx is a UAF. aiopquic_cnx_live() answers from
- * ctx->live_cnxs first and walks only on a miss. */
-static inline int aiopquic_cnx_is_alive(picoquic_quic_t* quic,
-                                         picoquic_cnx_t* cnx) {
-    picoquic_cnx_t* cur = picoquic_get_first_cnx(quic);
-    while (cur) {
-        if (cur == cnx) {
-            return 1;
-        }
-        cur = picoquic_get_next_cnx(cur);
+/* Connection handles. Everything that outlives a callback (ring entries,
+ * Python's cnx_ptr, fanout sets) names a connection by handle, not by
+ * picoquic_cnx_t*: a later connection can get a freed one's address. A
+ * handle is serial << AIOPQUIC_CNX_SLOT_BITS | slot: the serial is unique
+ * in the process, the slot leads to the cnx. */
+#define AIOPQUIC_CNX_SLOT_BITS (sizeof(uintptr_t) * 4)
+#define AIOPQUIC_CNX_SLOT_MASK (((uintptr_t)1 << AIOPQUIC_CNX_SLOT_BITS) - 1)
+
+/* What a client sent about itself is copied, cut at these many bytes. */
+#define AIOPQUIC_SNI_MAX    255
+#define AIOPQUIC_NAMES_MAX  1024    /* a list of names, see aiopquic_names_add */
+
+/* An owned copy of peer bytes; freed with free(). */
+typedef struct {
+    uint32_t len;
+    uint8_t  data[];
+} aiopquic_bytes_t;
+
+/* NULL for a NULL src or out of memory. */
+static inline aiopquic_bytes_t* aiopquic_bytes_dup(const void* src, size_t len,
+                                                   size_t max) {
+    if (src == NULL) return NULL;
+    if (len > max) len = max;
+    aiopquic_bytes_t* b = (aiopquic_bytes_t*)malloc(sizeof(*b) + len);
+    if (b == NULL) return NULL;
+    b->len = (uint32_t)len;
+    if (len > 0) memcpy(b->data, src, len);
+    return b;
+}
+
+/* Append a name to a list of AIOPQUIC_NAMES_MAX bytes: a length byte, then
+ * the name, cut at 255 bytes. Returns 0 once the list is full. */
+static inline int aiopquic_names_add(uint8_t* list, size_t* used,
+                                     const void* name, size_t len) {
+    if (len > 255) len = 255;
+    if (*used + 1 + len > AIOPQUIC_NAMES_MAX) return 0;
+    list[*used] = (uint8_t)len;
+    if (len > 0) memcpy(list + *used + 1, name, len);
+    *used += 1 + len;
+    return 1;
+}
+
+typedef struct {
+    picoquic_cnx_t* cnx;    /* NULL in a free slot */
+    void*           handle; /* in a free slot the next one's number + 1, 0: none */
+    /* Verified client certificate: room for a snapshot, its DER
+     * (peer_cert_len bytes), room for AIOPQUIC_CLIENT_TAIL_MAX; owned. */
+    uint8_t*        peer_cert;
+    uint32_t        peer_cert_len;
+    aiopquic_bytes_t* offered_alpns;    /* the client's offer, a list of names */
+} aiopquic_cnx_slot_t;
+
+/* Worker thread only. */
+typedef struct {
+    aiopquic_cnx_slot_t* slots;
+    uint32_t n;
+    uint32_t cap;
+    uint32_t free_head;     /* slot + 1, 0: none */
+    uint32_t live;          /* slots in use */
+} aiopquic_cnx_table_t;
+
+/* cnx -> slot of the table, linear probing, at most half full; cap a power
+ * of 2. Worker thread only. */
+typedef struct {
+    picoquic_cnx_t** keys;  /* NULL: empty */
+    uint32_t* vals;
+    uint32_t cap;
+    uint32_t count;
+} aiopquic_cnx_index_t;
+
+static inline uint32_t aiopquic_cnx_hash(const picoquic_cnx_t* cnx,
+                                         uint32_t mask) {
+    uint64_t k = (uint64_t)(uintptr_t)cnx;
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)k & mask;
+}
+
+/* cnx's slot, or UINT32_MAX. */
+static inline uint32_t aiopquic_cnx_index_find(const aiopquic_cnx_index_t* x,
+                                               const picoquic_cnx_t* cnx) {
+    if (x->cap == 0) return UINT32_MAX;
+    uint32_t mask = x->cap - 1;
+    for (uint32_t i = aiopquic_cnx_hash(cnx, mask);; i = (i + 1) & mask) {
+        if (x->keys[i] == cnx) return x->vals[i];
+        if (x->keys[i] == NULL) return UINT32_MAX;
     }
+}
+
+static inline void aiopquic_cnx_index_place(aiopquic_cnx_index_t* x,
+                                            picoquic_cnx_t* cnx, uint32_t v) {
+    uint32_t mask = x->cap - 1, i = aiopquic_cnx_hash(cnx, mask);
+    while (x->keys[i] != NULL) i = (i + 1) & mask;
+    x->keys[i] = cnx;
+    x->vals[i] = v;
+}
+
+/* 0, or -1 out of memory with the index unchanged. */
+static int aiopquic_cnx_index_put(aiopquic_cnx_index_t* x,
+                                  picoquic_cnx_t* cnx, uint32_t v) {
+    if ((uint64_t)(x->count + 1) * 2 > x->cap) {
+        uint32_t cap = x->cap ? x->cap * 2 : 128;
+        picoquic_cnx_t** keys = (picoquic_cnx_t**)calloc(cap, sizeof(*keys));
+        uint32_t* vals = (uint32_t*)malloc(cap * sizeof(*vals));
+        if (keys == NULL || vals == NULL) {
+            free(keys);
+            free(vals);
+            return -1;
+        }
+        picoquic_cnx_t** old_keys = x->keys;
+        uint32_t* old_vals = x->vals;
+        uint32_t old_cap = x->cap;
+        x->keys = keys;
+        x->vals = vals;
+        x->cap = cap;
+        for (uint32_t i = 0; i < old_cap; i++) {
+            if (old_keys[i] != NULL) {
+                aiopquic_cnx_index_place(x, old_keys[i], old_vals[i]);
+            }
+        }
+        free(old_keys);
+        free(old_vals);
+    }
+    aiopquic_cnx_index_place(x, cnx, v);
+    x->count++;
     return 0;
 }
 
-/* Open-addressed pointer set (linear probing), worker thread only. */
-typedef struct {
-    picoquic_cnx_t** slots;
-    uint32_t mask;      /* capacity - 1; 0 while unallocated */
-    uint32_t count;
-} aiopquic_cnx_set_t;
-
-static inline uint32_t aiopquic_cnx_set_slot(const aiopquic_cnx_set_t* s,
-                                             const picoquic_cnx_t* cnx) {
-    uint64_t h = (uint64_t)(uintptr_t)cnx * 0x9E3779B97F4A7C15ull;
-    return (uint32_t)(h >> 32) & s->mask;
-}
-
-static inline int aiopquic_cnx_set_has(const aiopquic_cnx_set_t* s,
-                                       const picoquic_cnx_t* cnx) {
-    if (s->mask == 0 || cnx == NULL) return 0;
-    for (uint32_t i = aiopquic_cnx_set_slot(s, cnx);; i = (i + 1) & s->mask) {
-        if (s->slots[i] == cnx) return 1;
-        if (s->slots[i] == NULL) return 0;
+/* Backward-shift deletion: later entries of the probe run move up, so
+ * lookups need no tombstones. */
+static void aiopquic_cnx_index_del(aiopquic_cnx_index_t* x,
+                                   const picoquic_cnx_t* cnx) {
+    if (x->cap == 0) return;
+    uint32_t mask = x->cap - 1, i = aiopquic_cnx_hash(cnx, mask);
+    while (x->keys[i] != cnx) {
+        if (x->keys[i] == NULL) return;
+        i = (i + 1) & mask;
     }
-}
-
-static inline void aiopquic_cnx_set_put_slot(aiopquic_cnx_set_t* s,
-                                             picoquic_cnx_t* cnx) {
-    uint32_t i = aiopquic_cnx_set_slot(s, cnx);
-    while (s->slots[i] != NULL) i = (i + 1) & s->mask;
-    s->slots[i] = cnx;
-    s->count++;
-}
-
-/* Keeps the load at or under 1/2. A failed grow leaves cnx out, which only
- * costs the walk. */
-static void aiopquic_cnx_set_add(aiopquic_cnx_set_t* s, picoquic_cnx_t* cnx) {
-    if (cnx == NULL || aiopquic_cnx_set_has(s, cnx)) return;
-    if (s->mask == 0 || (s->count + 1) * 2 > s->mask + 1) {
-        uint32_t old_cap = s->mask ? s->mask + 1 : 0;
-        uint32_t cap = old_cap ? old_cap * 2 : 64;
-        picoquic_cnx_t** old = s->slots;
-        picoquic_cnx_t** slots = (picoquic_cnx_t**)calloc(cap, sizeof(*slots));
-        if (slots == NULL) return;
-        s->slots = slots;
-        s->mask = cap - 1;
-        s->count = 0;
-        for (uint32_t i = 0; i < old_cap; i++) {
-            if (old[i] != NULL) aiopquic_cnx_set_put_slot(s, old[i]);
-        }
-        free(old);
-    }
-    aiopquic_cnx_set_put_slot(s, cnx);
-}
-
-/* Backward-shift delete keeps every probe chain unbroken. */
-static void aiopquic_cnx_set_del(aiopquic_cnx_set_t* s, const picoquic_cnx_t* cnx) {
-    if (s->mask == 0 || cnx == NULL) return;
-    uint32_t i = aiopquic_cnx_set_slot(s, cnx);
-    while (s->slots[i] != cnx) {
-        if (s->slots[i] == NULL) return;
-        i = (i + 1) & s->mask;
-    }
-    s->slots[i] = NULL;
-    s->count--;
-    for (uint32_t j = (i + 1) & s->mask; s->slots[j] != NULL; j = (j + 1) & s->mask) {
-        uint32_t home = aiopquic_cnx_set_slot(s, s->slots[j]);
-        /* Move j into the hole unless its home lies cyclically in (i, j]. */
-        if (((j - home) & s->mask) >= ((j - i) & s->mask)) {
-            s->slots[i] = s->slots[j];
-            s->slots[j] = NULL;
+    for (uint32_t j = (i + 1) & mask; x->keys[j] != NULL; j = (j + 1) & mask) {
+        /* Move j's entry into the hole unless its home lies in (i, j]. */
+        uint32_t home = aiopquic_cnx_hash(x->keys[j], mask);
+        if (((j - home) & mask) >= ((j - i) & mask)) {
+            x->keys[i] = x->keys[j];
+            x->vals[i] = x->vals[j];
             i = j;
         }
     }
-}
-
-static void aiopquic_cnx_set_clear(aiopquic_cnx_set_t* s) {
-    free(s->slots);
-    s->slots = NULL;
-    s->mask = 0;
-    s->count = 0;
+    x->keys[i] = NULL;
+    x->count--;
 }
 
 /* RFC 9000 §2.1: a unidirectional stream carries data only from its
@@ -431,34 +492,28 @@ typedef struct {
     uint64_t        cnt_loop_cb;                   /* worker loop callbacks: moves while the worker runs */
     uint64_t        last_tx_event_ring_arm_ns;           /* CLOCK_MONOTONIC of last arm */
     uint64_t        last_tx_event_ring_fire_ns;          /* CLOCK_MONOTONIC of last fire */
-    /* RX flow-control observability (added 2026-05-25). Drain side
-     * (asyncio) pushes OPEN_FLOW_CONTROL events; worker handles them.
-     * cnt_fc_credit_pushed must equal cnt_fc_credit_handled + cnt_fc_credit_dropped
-     * in steady state — otherwise events are leaking on the worker side. */
+    /* RX flow control: asyncio pushes OPEN_FLOW_CONTROL events, the
+     * worker handles them. With the ring empty, pushed equals handled
+     * plus cnt_sc_destroy_fc_credit_dead_cnx; dropped were never pushed. */
     uint64_t        cnt_fc_credit_pushed;          /* asyncio push of SPSC_EVT_TX_OPEN_FLOW_CONTROL */
     uint64_t        cnt_fc_credit_handled;         /* worker processed SPSC_EVT_TX_OPEN_FLOW_CONTROL */
     uint64_t        cnt_fc_credit_dropped;         /* push failed (tx_event_ring full) */
-    /* WT-side sc/link leak diagnostic. Incremented when
-     * picohttp_callback_free fires with a non-NULL link but
-     * stream_ctx->path_callback_ctx no longer matches — the
-     * "skipped cleanup" path that may correlate with the May-23
-     * sub-side sc retention. Zero in healthy steady-state; growth
-     * rate = sc leak rate per cnx. */
+    /* picohttp_callback_free calls whose link no longer matches
+     * stream_ctx->path_callback_ctx, so its cleanup was skipped.
+     * Growth points to leaked links and scs. */
     uint64_t        cnt_wt_callback_free_skipped;
-    /* Per-site sc create/ref/destroy counters (added 2026-06-06).
-     * Invariant: Σ create + Σ ref == Σ destroy at process end.
-     * Per-site imbalance localizes the May-23 sub-side retention. */
-    uint64_t        cnt_sc_create_raw_quic;         /* callback.h ~803 first-touch */
-    uint64_t        cnt_sc_create_wt_link;          /* h3wt_callback.h ~163 link create */
-    uint64_t        cnt_sc_ref_fc_credit;           /* callback.h ~440 FC credit push ref */
+    /* sc create, ref and destroy counts per site, to localize a leak. */
+    uint64_t        cnt_sc_create_raw_quic;         /* first event of a stream */
+    uint64_t        cnt_sc_create_wt_link;          /* link create */
+    uint64_t        cnt_sc_ref_fc_credit;           /* FC credit push ref */
     /* No total "cnt_sc_destroy_wt_link" — accessing link->session inside
      * aiopquic_wt_stream_link_destroy is a UAF on shutdown (session freed
      * before all LINK_RELEASE events drain). The split counters below are
      * incremented at call sites where session validity is guaranteed. */
     uint64_t        cnt_sc_destroy_wt_link_callback_free; /* via picohttp_callback_free cleanup */
-    uint64_t        cnt_sc_destroy_wt_link_close_walker;  /* via session-close walker sweep */
-    uint64_t        cnt_sc_destroy_fc_credit_pushfail; /* callback.h ~464 push-fail unref */
-    uint64_t        cnt_sc_destroy_fc_credit_worker;   /* callback.h ~1114 worker unref */
+    uint64_t        cnt_sc_destroy_wt_link_close_walker;  /* not incremented: always 0 */
+    uint64_t        cnt_sc_destroy_fc_credit_pushfail; /* push-fail unref */
+    uint64_t        cnt_sc_destroy_fc_credit_worker;   /* worker unref */
     /* QUIC keep-alive interval (microseconds). 0 = disabled. Applied
      * per-cnx by the worker thread at the ready callback via
      * picoquic_enable_keep_alive — PING frames hold an otherwise-quiet
@@ -517,7 +572,8 @@ typedef struct {
     uint64_t        worker_cc_applied;
     uint64_t        worker_cc_applied_cwin;
     uint64_t        worker_cc_applied_min_cwin;
-    /* The cnx watched after the last switch (NULL once done), and until. */
+    /* Handle of the cnx watched after the last switch (NULL once done), and
+     * until. */
     void*           cc_watch_cnx;
     uint64_t        cc_watch_until;
     /* TX events discarded because their cnx was freed between push
@@ -548,11 +604,7 @@ typedef struct {
     uint64_t        cnt_tx_wake_lost;       /* TX entries found after a long sleep no producer woke */
     /* Reasons lent to picoquic_close_ex (worker only). */
     struct aiopquic_close_reason* close_reasons;
-    /* Cnxs a liveness walk confirmed, until picoquic deletes them (worker
-     * only; unused unless live_cnxs_hooked). */
-    aiopquic_cnx_set_t live_cnxs;
-    uint8_t         live_cnxs_hooked;
-    uint64_t        cnt_cnx_live_walks;     /* liveness checks that missed live_cnxs */
+    aiopquic_cnx_table_t live_cnxs;         /* by handle (worker only) */
     uint64_t        cnt_tx_park_kept_active; /* parks a racing commit kept active */
     uint64_t        cnt_tx_mark_active_skipped; /* commits that needed no MARK_ACTIVE (Python) */
     /* Stream chain outcomes, as the priority ones. */
@@ -568,7 +620,174 @@ typedef struct {
     uint64_t        cnt_chain_promotes;
     uint64_t        cnt_chain_preempts;
     uint64_t        cnt_chain_drops;
+    /* Outcome of a loop's start: start_done is set once per start, with
+     * start_errno 0 when its sockets are bound. Guarded by start_lock. */
+    pthread_mutex_t start_lock;
+    pthread_cond_t  start_cond;
+    int             start_done;
+    int             start_errno;
+    aiopquic_cnx_index_t cnx_index;         /* live_cnxs by cnx (worker only) */
+    /* Streams owed a STREAM_TX_DRAINED the RX push refused, linked by
+     * sc->drain_owed_next, and how many owed wakes were posted later
+     * (worker only). */
+    aiopquic_stream_ctx_t* drain_owed;
+    uint64_t        cnt_drain_owed_posted;
+    uint64_t        cnt_drain_owed_dropped;  /* forgotten: cnx gone or closing */
+    uint64_t        cnt_drain_owed_released; /* forgotten: WT session released */
+    /* Test only: refuse the next drain_push_faults drain-wake pushes of
+     * the AIOPQUIC_DRAIN_FAULT_* kinds in drain_push_fault_kinds. */
+    _Atomic(uint32_t) drain_push_faults;
+    _Atomic(uint32_t) drain_push_fault_kinds;
 } aiopquic_ctx_t;
+
+#define AIOPQUIC_DRAIN_FAULT_NEXT 1u
+#define AIOPQUIC_DRAIN_FAULT_FULL 2u
+#define AIOPQUIC_DRAIN_FAULT_NEED 4u
+#define AIOPQUIC_DRAIN_FAULT_OWED 8u   /* the later post of an owed wake */
+
+/* Asyncio thread, test only: refuse the next n pushes of these kinds;
+ * returns the count left from before. */
+static inline uint32_t aiopquic_drain_push_faults_set(aiopquic_ctx_t* ctx,
+                                                      uint32_t n,
+                                                      uint32_t kinds) {
+    atomic_store_explicit(&ctx->drain_push_fault_kinds, kinds,
+                          memory_order_relaxed);
+    return atomic_exchange_explicit(&ctx->drain_push_faults, n,
+                                    memory_order_relaxed);
+}
+
+/* Worker: 1 when a test asked to refuse the push of a fired arm, or of
+ * an owed wake for armed 0. Normally one relaxed load of a zero count. */
+static inline int aiopquic_drain_push_fault(aiopquic_ctx_t* ctx,
+                                            uint32_t armed) {
+    uint32_t n = atomic_load_explicit(&ctx->drain_push_faults,
+                                      memory_order_relaxed);
+    if (n == 0) return 0;
+    uint32_t kind = armed == 0 ? AIOPQUIC_DRAIN_FAULT_OWED
+                  : armed == AIOPQUIC_TX_DRAIN_NEXT ? AIOPQUIC_DRAIN_FAULT_NEXT
+                  : armed == AIOPQUIC_TX_DRAIN_FULL ? AIOPQUIC_DRAIN_FAULT_FULL
+                  : AIOPQUIC_DRAIN_FAULT_NEED;
+    if ((atomic_load_explicit(&ctx->drain_push_fault_kinds,
+                              memory_order_relaxed) & kind) == 0) {
+        return 0;
+    }
+    while (n != 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &ctx->drain_push_faults, &n, n - 1,
+                memory_order_relaxed, memory_order_relaxed)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Worker: owe sc a STREAM_TX_DRAINED the RX push refused (out of memory).
+ * The pull that made it due may be the stream's last, so the owed event
+ * is posted before the worker next waits, not on a later pull. Takes no
+ * allocation; one owed event covers later refusals. */
+static inline void aiopquic_drain_owe(aiopquic_ctx_t* ctx,
+                                      aiopquic_stream_ctx_t* sc,
+                                      const spsc_entry_t* e) {
+    if (sc->drain_owed) return;
+    sc->drain_owed = 1;
+    sc->drain_owed_sid = e->stream_id;
+    sc->drain_owed_cnx = e->cnx;
+    sc->drain_owed_ctx = e->stream_ctx;
+    aiopquic_stream_ctx_ref(sc);
+    sc->drain_owed_next = ctx->drain_owed;
+    ctx->drain_owed = sc;
+}
+
+static inline void aiopquic_drain_owed_unlink(aiopquic_stream_ctx_t** pp) {
+    aiopquic_stream_ctx_t* sc = *pp;
+    *pp = (aiopquic_stream_ctx_t*)sc->drain_owed_next;
+    sc->drain_owed_next = NULL;
+    sc->drain_owed = 0;
+    aiopquic_stream_ctx_destroy(sc);
+}
+
+/* Worker: forget owed wakes naming WT session `session`, or all of them
+ * for NULL. */
+static inline void aiopquic_drain_owed_drop(aiopquic_ctx_t* ctx,
+                                            const void* session) {
+    aiopquic_stream_ctx_t** pp = &ctx->drain_owed;
+    while (*pp) {
+        if (session == NULL || (*pp)->drain_owed_ctx == session) {
+            ctx->cnt_drain_owed_released++;
+            aiopquic_drain_owed_unlink(pp);
+        } else {
+            pp = (aiopquic_stream_ctx_t**)&(*pp)->drain_owed_next;
+        }
+    }
+}
+
+static _Atomic(uintptr_t) aiopquic_cnx_serial = 1;
+
+/* cnx's handle, given on first use; NULL for a NULL cnx or out of memory.
+ * Found through the index, which the deleted callback clears: a connection
+ * at a reused address gets a new handle. */
+static void* aiopquic_cnx_handle(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
+    aiopquic_cnx_table_t* t = &ctx->live_cnxs;
+    if (cnx == NULL) return NULL;
+    uint32_t found = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
+    if (found != UINT32_MAX) return t->slots[found].handle;
+    uint32_t i;
+    if (t->free_head != 0) {
+        i = t->free_head - 1;
+        t->free_head = (uint32_t)(uintptr_t)t->slots[i].handle;
+    } else {
+        if (t->n == t->cap) {
+            uint32_t cap = t->cap ? t->cap * 2 : 64;
+            aiopquic_cnx_slot_t* grown = (aiopquic_cnx_slot_t*)realloc(
+                t->slots, cap * sizeof(*grown));
+            if (grown == NULL) return NULL;
+            t->slots = grown;
+            t->cap = cap;
+        }
+        i = t->n++;
+    }
+    uintptr_t serial;
+    do {
+        serial = atomic_fetch_add_explicit(&aiopquic_cnx_serial, 1,
+                                           memory_order_relaxed)
+                 & AIOPQUIC_CNX_SLOT_MASK;
+    } while (serial == 0);
+    void* handle = (void*)(serial << AIOPQUIC_CNX_SLOT_BITS | i);
+    t->slots[i].cnx = cnx;
+    t->slots[i].handle = handle;
+    t->slots[i].peer_cert = NULL;
+    t->slots[i].peer_cert_len = 0;
+    t->slots[i].offered_alpns = NULL;
+    if (aiopquic_cnx_index_put(&ctx->cnx_index, cnx, i) != 0) {
+        t->slots[i].cnx = NULL;
+        t->slots[i].handle = (void*)(uintptr_t)t->free_head;
+        t->free_head = i + 1;
+        return NULL;
+    }
+    t->live++;
+    return handle;
+}
+
+/* The slot that holds handle, or NULL. A value that is no handle (NULL
+ * among them) finds nothing or a free slot, whose cnx is NULL. */
+static inline aiopquic_cnx_slot_t* aiopquic_cnx_slot_of(
+        const aiopquic_cnx_table_t* t, const void* handle) {
+    uintptr_t i = (uintptr_t)handle & AIOPQUIC_CNX_SLOT_MASK;
+    return (i < t->n && t->slots[i].handle == handle) ? &t->slots[i] : NULL;
+}
+
+static inline void aiopquic_cnx_slot_free(aiopquic_cnx_table_t* t,
+                                          aiopquic_cnx_slot_t* e) {
+    free(e->peer_cert);
+    e->peer_cert = NULL;
+    e->peer_cert_len = 0;
+    free(e->offered_alpns);
+    e->offered_alpns = NULL;
+    e->cnx = NULL;
+    e->handle = (void*)(uintptr_t)t->free_head;
+    t->free_head = (uint32_t)(e - t->slots) + 1;
+    t->live--;
+}
 
 static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx);
 /* The sc behind WT stream sid of cnx, or NULL. Defined in h3wt_callback.h. */
@@ -577,7 +796,7 @@ static aiopquic_stream_ctx_t* aiopquic_wt_sc_of_stream(picoquic_cnx_t* cnx,
 
 typedef struct aiopquic_close_reason {
     struct aiopquic_close_reason* next;
-    picoquic_cnx_t* cnx;
+    void* handle;
     char text[];
 } aiopquic_close_reason_t;
 
@@ -585,7 +804,8 @@ typedef struct aiopquic_close_reason {
  * takes no reliable size beyond the bytes it has sent. */
 typedef struct aiopquic_deferred_reset {
     struct aiopquic_deferred_reset* next;
-    picoquic_cnx_t*        cnx;
+    void*                  handle;
+    picoquic_cnx_t*        cnx;         /* what handle resolved to last */
     aiopquic_stream_ctx_t* sc;          /* referenced */
     uint64_t               stream_id;
     uint64_t               error_code;  /* as sent */
@@ -636,10 +856,11 @@ static inline void aiopquic_deferred_reset_free(aiopquic_deferred_reset_t* d) {
 /* Forget the held resets of a closing cnx. Worker only. */
 static inline void aiopquic_deferred_resets_drop_cnx(aiopquic_ctx_t* ctx,
                                                      picoquic_cnx_t* cnx) {
+    const void* handle = aiopquic_cnx_handle(ctx, cnx);
     aiopquic_deferred_reset_t** pp = &ctx->deferred_resets;
     while (*pp) {
         aiopquic_deferred_reset_t* d = *pp;
-        if (d->cnx == cnx) {
+        if (d->handle == handle) {
             *pp = d->next;
             aiopquic_deferred_reset_free(d);
         } else {
@@ -654,8 +875,9 @@ static inline const char* aiopquic_close_reason_hold(aiopquic_ctx_t* ctx,
     if (len == 0 || data == NULL) {
         return NULL;
     }
+    void* handle = aiopquic_cnx_handle(ctx, cnx);
     for (aiopquic_close_reason_t* r = ctx->close_reasons; r; r = r->next) {
-        if (r->cnx == cnx) {
+        if (r->handle == handle) {
             return r->text;
         }
     }
@@ -664,7 +886,7 @@ static inline const char* aiopquic_close_reason_hold(aiopquic_ctx_t* ctx,
     if (!r) {
         return NULL;
     }
-    r->cnx = cnx;
+    r->handle = handle;
     memcpy(r->text, data, len);
     r->text[len] = '\0';
     r->next = ctx->close_reasons;
@@ -675,10 +897,11 @@ static inline const char* aiopquic_close_reason_hold(aiopquic_ctx_t* ctx,
 /* Only from cnx's final callback: close or stateless reset. */
 static inline void aiopquic_close_reason_drop(aiopquic_ctx_t* ctx,
                                               picoquic_cnx_t* cnx) {
+    const void* handle = aiopquic_cnx_handle(ctx, cnx);
     aiopquic_close_reason_t** pp = &ctx->close_reasons;
     while (*pp) {
         aiopquic_close_reason_t* r = *pp;
-        if (r->cnx == cnx) {
+        if (r->handle == handle) {
             *pp = r->next;
             free(r);
             return;
@@ -698,6 +921,7 @@ static inline int aiopquic_defer_reset(aiopquic_ctx_t* ctx,
     aiopquic_stream_ctx_ref(sc);
     sc->tx_reset_pending = 1;
     sc->tx_reliable_size = reliable;
+    d->handle = aiopquic_cnx_handle(ctx, cnx);
     d->cnx = cnx;
     d->sc = sc;
     d->stream_id = stream_id;
@@ -784,6 +1008,8 @@ static inline aiopquic_ctx_t* aiopquic_ctx_create(uint32_t tx_cap,
     ctx->eventfd = p[0];
     ctx->wake_write_fd = p[1];
 #endif
+    pthread_mutex_init(&ctx->start_lock, NULL);
+    pthread_cond_init(&ctx->start_cond, NULL);
 
     return ctx;
 }
@@ -802,6 +1028,8 @@ static inline void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx) {
 static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     if (ctx) {
         aiopquic_ctx_close_wake(ctx);
+        pthread_cond_destroy(&ctx->start_cond);
+        pthread_mutex_destroy(&ctx->start_lock);
         spsc_overflow_destroy(&ctx->rx_overflow);
         spsc_ring_destroy(ctx->rx_event_ring);
         spsc_ring_destroy(ctx->tx_event_ring);
@@ -816,11 +1044,18 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
             ctx->close_reasons = r->next;
             free(r);
         }
+        aiopquic_drain_owed_drop(ctx, NULL);
         for (uint32_t i = 0; i < ctx->dgram_release_owed_n; i++) {
             aiopquic_dgram_buf_unref(ctx->dgram_release_owed[i].db);
         }
         free(ctx->dgram_release_owed);
-        aiopquic_cnx_set_clear(&ctx->live_cnxs);
+        for (uint32_t i = 0; i < ctx->live_cnxs.n; i++) {
+            free(ctx->live_cnxs.slots[i].peer_cert);
+            free(ctx->live_cnxs.slots[i].offered_alpns);
+        }
+        free(ctx->live_cnxs.slots);
+        free(ctx->cnx_index.keys);
+        free(ctx->cnx_index.vals);
         aiopquic_chain_drop_cnx(ctx, NULL);
         if (ctx->alpn_list) {
             for (size_t i = 0; i < ctx->alpn_list_count; i++)
@@ -831,58 +1066,12 @@ static inline void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx) {
     }
 }
 
-/* picoquic calls perflog_fn from picoquic_delete_cnx (cnx, 0) and from
- * picoquic_free (NULL, 1), on the thread that owns the quic. */
-static int aiopquic_cnx_delete_hook(picoquic_quic_t* quic, picoquic_cnx_t* cnx,
-                                    int should_delete) {
-    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)quic->v_perflog_ctx;
-    if (ctx != NULL) {
-        if (cnx != NULL) {
-            aiopquic_cnx_set_del(&ctx->live_cnxs, cnx);
-            aiopquic_chain_drop_cnx(ctx, cnx);
-        }
-        if (should_delete) {
-            aiopquic_cnx_set_clear(&ctx->live_cnxs);
-            ctx->live_cnxs_hooked = 0;
-            quic->perflog_fn = NULL;
-            quic->v_perflog_ctx = NULL;
-        }
-    }
-    return 0;
-}
-
-/* Call before the quic has a cnx. A quic with its own perflog only walks. */
-static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
-                                            picoquic_quic_t* quic) {
-    aiopquic_cnx_set_clear(&ctx->live_cnxs);
-    ctx->live_cnxs_hooked = 0;
-    if (quic->perflog_fn == NULL) {
-        quic->perflog_fn = aiopquic_cnx_delete_hook;
-        quic->v_perflog_ctx = ctx;
-        ctx->live_cnxs_hooked = 1;
-    }
-}
-
-/* A cnx joins live_cnxs on its first confirmed walk and leaves it when
- * picoquic deletes it, so a hit is live. A perflog set after attach (e.g.
- * picoquic_perflog_setup) stops the delete hook, so the set is dropped. */
-static inline int aiopquic_cnx_live(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
-                                    picoquic_cnx_t* cnx) {
-    if (ctx->live_cnxs_hooked && quic->perflog_fn != aiopquic_cnx_delete_hook) {
-        aiopquic_cnx_set_clear(&ctx->live_cnxs);
-        ctx->live_cnxs_hooked = 0;
-    }
-    if (aiopquic_cnx_set_has(&ctx->live_cnxs, cnx)) {
-        return 1;
-    }
-    ctx->cnt_cnx_live_walks++;
-    if (!aiopquic_cnx_is_alive(quic, cnx)) {
-        return 0;
-    }
-    if (ctx->live_cnxs_hooked) {
-        aiopquic_cnx_set_add(&ctx->live_cnxs, cnx);
-    }
-    return 1;
+/* The live connection a handle names, or NULL once picoquic deleted it.
+ * Worker thread. */
+static inline picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
+                                                   const void* handle) {
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&ctx->live_cnxs, handle);
+    return e != NULL ? e->cnx : NULL;
 }
 
 /* Usable datagram payload ceiling for this cnx: min(local TP, remote
@@ -961,6 +1150,7 @@ typedef struct {
     picoquic_connection_id_t cid_remote;
     picoquic_connection_id_t cid_initial;
     picoquic_path_quality_t path_quality;
+    uint64_t time_us;                   /* picoquic time when taken */
     /* The congestion controller's alg_observe on the default path. */
     uint64_t cc_state;
     uint64_t cc_param;
@@ -969,6 +1159,22 @@ typedef struct {
     aiopquic_addr_t peer_addr;
     aiopquic_addr_t local_addr;
     uint8_t session_resumed;            /* TLS resumed with a PSK */
+    uint32_t peer_cert_len;             /* bytes of peer DER that follow */
+    uint16_t sni_len;                   /* then the client's server name */
+    uint16_t alpns_len;                 /* then its ALPN offer, a list of names */
+    /* Default path: packet size (UDP payload), last probe size lost,
+     * probe in flight. */
+    uint32_t send_mtu;
+    uint32_t send_mtu_max_tried;
+    uint8_t mtu_probe_sent;
+    /* 0 from the worker: the reader counts send_mtu changes between
+     * snapshots. */
+    uint32_t send_mtu_changes;
+    uint64_t send_mtu_changed_us;
+    /* Whole connection: UDP datagrams prepared for sending (coalesced
+     * packets count once); QUIC packets received and accepted. */
+    uint64_t packets_sent;
+    uint64_t packets_received;
 } aiopquic_cnx_snapshot_t;
 
 /* Worker thread only. */
@@ -994,14 +1200,22 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     s->cid_remote = picoquic_get_remote_cnxid(cnx);
     s->cid_initial = picoquic_get_initial_cnxid(cnx);
     picoquic_get_default_path_quality(cnx, &s->path_quality);
+    s->time_us = picoquic_get_quic_time(cnx->quic);
     if (cnx->nb_paths > 0 && cnx->path[0]->congestion_alg_state != NULL
             && cnx->congestion_alg != NULL
             && cnx->congestion_alg->alg_observe != NULL) {
         cnx->congestion_alg->alg_observe(cnx->path[0], &s->cc_state,
                                          &s->cc_param);
     }
+    if (cnx->nb_paths > 0 && cnx->path[0] != NULL) {
+        s->send_mtu = (uint32_t)cnx->path[0]->send_mtu;
+        s->send_mtu_max_tried = (uint32_t)cnx->path[0]->send_mtu_max_tried;
+        s->mtu_probe_sent = (uint8_t)cnx->path[0]->mtu_probe_sent;
+    }
     s->data_sent = picoquic_get_data_sent(cnx);
     s->data_received = picoquic_get_data_received(cnx);
+    s->packets_sent = cnx->nb_packets_sent;
+    s->packets_received = cnx->nb_packets_received;
     s->session_resumed = picoquic_tls_is_psk_handshake(cnx) ? 1 : 0;
     struct sockaddr* sa = NULL;
     picoquic_get_peer_addr(cnx, &sa);
@@ -1009,6 +1223,54 @@ static inline void aiopquic_cnx_snapshot_fill(picoquic_cnx_t* cnx,
     sa = NULL;
     picoquic_get_local_addr(cnx, &sa);
     aiopquic_addr_fill(sa, &s->local_addr);
+}
+
+#define AIOPQUIC_CLIENT_TAIL_MAX (AIOPQUIC_SNI_MAX + AIOPQUIC_NAMES_MAX)
+
+typedef struct {
+    aiopquic_cnx_snapshot_t snap;
+    uint8_t tail[AIOPQUIC_CLIENT_TAIL_MAX];
+} aiopquic_cnx_first_t;
+
+/* A connection's first snapshot, followed by the verified peer
+ * certificate's DER when it has one, then on a server by the client's
+ * server name and ALPN offer. Built in *first, or with a certificate in the
+ * buffer the slot allocated at verification, so this cannot fail. Returns
+ * the bytes to push and sets *len. Worker only. */
+static inline const uint8_t* aiopquic_cnx_snapshot_first(
+        aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+        aiopquic_cnx_first_t* first, uint32_t* len) {
+    aiopquic_cnx_snapshot_t* snap = &first->snap;
+    aiopquic_cnx_snapshot_fill(cnx, snap);
+    uint32_t found = ctx != NULL
+        ? aiopquic_cnx_index_find(&ctx->cnx_index, cnx) : UINT32_MAX;
+    aiopquic_cnx_slot_t* e = found != UINT32_MAX
+        ? &ctx->live_cnxs.slots[found] : NULL;
+    const char* sni = picoquic_is_client(cnx) ? NULL : picoquic_tls_get_sni(cnx);
+    if (sni != NULL) {
+        snap->sni_len = (uint16_t)strnlen(sni, AIOPQUIC_SNI_MAX);
+    }
+    if (e != NULL && e->offered_alpns != NULL) {
+        snap->alpns_len = (uint16_t)e->offered_alpns->len;
+    }
+    uint8_t* buf = (uint8_t*)first;
+    size_t n = sizeof(*snap);
+    if (e != NULL && e->peer_cert != NULL) {
+        buf = e->peer_cert;
+        snap->peer_cert_len = e->peer_cert_len;
+        memcpy(buf, snap, sizeof(*snap));
+        n += e->peer_cert_len;
+    }
+    if (snap->sni_len > 0) {
+        memcpy(buf + n, sni, snap->sni_len);
+        n += snap->sni_len;
+    }
+    if (snap->alpns_len > 0) {
+        memcpy(buf + n, e->offered_alpns->data, snap->alpns_len);
+        n += snap->alpns_len;
+    }
+    *len = (uint32_t)n;
+    return buf;
 }
 
 /* Producer, after a TX event ring push: 1 if the caller must wake the
@@ -1125,17 +1387,22 @@ static inline int aiopquic_tx_push_sc(aiopquic_ctx_t* ctx,
 /* One stream of a mark batch; sc is referenced while queued. wt: h3zero
  * owns the stream's app context. */
 typedef struct {
-    void*                  cnx;
+    void*                  cnx;         /* handle */
     aiopquic_stream_ctx_t* sc;
     uint64_t               stream_id;
     uint32_t               wt;
     uint32_t               reserved;
 } aiopquic_mark_t;
 
-/* Payload of SPSC_EVT_TX_MARK_ACTIVE_BATCH. */
+/* Payload of SPSC_EVT_TX_MARK_ACTIVE_BATCH. fanout_open() sets priority
+ * (-1: none) and the chain (has_chain), applied to each raw QUIC stream
+ * ahead of its mark; fanout() leaves them unset. */
 typedef struct {
     uint32_t        n;
     uint32_t        cap;
+    int32_t         priority;
+    uint32_t        has_chain;
+    aiopquic_stream_chain_arg_t chain;
     aiopquic_mark_t marks[];
 } aiopquic_mark_batch_t;
 
@@ -1145,6 +1412,8 @@ static inline aiopquic_mark_batch_t* aiopquic_mark_batch_new(uint32_t cap) {
     if (b != NULL) {
         b->n = 0;
         b->cap = cap;
+        b->priority = -1;
+        b->has_chain = 0;
     }
     return b;
 }
@@ -1266,7 +1535,7 @@ static inline void aiopquic_push_fc_credit(aiopquic_ctx_t* ctx,
     memset(&entry, 0, sizeof(entry));
     entry.event_type = SPSC_EVT_TX_OPEN_FLOW_CONTROL;
     entry.stream_id = stream_id;
-    entry.cnx = (picoquic_cnx_t*)cnx;
+    entry.cnx = cnx;
     entry.stream_ctx = sc;
     if (spsc_ring_push(ctx->tx_event_ring, &entry, NULL, 0) == 0) {
         ctx->cnt_tx_event_ring_pushes++;
@@ -1634,6 +1903,43 @@ static inline void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx,
     ctx->alpn_list_count = n;
 }
 
+/* A server's allowlist of the one name `alpn`, taken as it is. */
+static inline void aiopquic_ctx_set_alpn(aiopquic_ctx_t* ctx,
+                                         const char* alpn) {
+    aiopquic_ctx_set_alpn_list(ctx, NULL);
+    size_t n = strlen(alpn) + 1;
+    char** arr = (char**)malloc(sizeof(char*));
+    char* s = (char*)malloc(n);
+    if (arr == NULL || s == NULL) {
+        free(arr);
+        free(s);
+        return;
+    }
+    memcpy(s, alpn, n);
+    arr[0] = s;
+    ctx->alpn_list = arr;
+    ctx->alpn_list_count = 1;
+}
+
+/* Keep the ALPN offer of the connection whose ClientHello picoquic is
+ * handling. */
+static void aiopquic_keep_offered_alpns(aiopquic_ctx_t* ctx,
+                                        picoquic_quic_t* quic,
+                                        const picoquic_iovec_t* list,
+                                        size_t count) {
+    picoquic_cnx_t* cnx = picoquic_get_cnx_in_progress(quic);
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(
+        &ctx->live_cnxs, aiopquic_cnx_handle(ctx, cnx));
+    if (e == NULL || e->cnx != cnx) return;
+    uint8_t names[AIOPQUIC_NAMES_MAX];
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!aiopquic_names_add(names, &used, list[i].base, list[i].len)) break;
+    }
+    free(e->offered_alpns);
+    e->offered_alpns = aiopquic_bytes_dup(names, used, sizeof(names));
+}
+
 /* Server-side ALPN selector (picoquic_alpn_select_fn_v2). Picks the
  * highest-preference protocol in the server's configured allowlist
  * (bridge->alpn_list) that the client also offered and returns its index
@@ -1642,7 +1948,7 @@ static inline void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx,
  * this resolves to the newest mutually-supported draft. Returns count
  * (reject → TLS no_application_protocol / PICOQUIC_TLS_ALERT_WRONG_ALPN)
  * when there is no overlap or no allowlist is set. Reached only when
- * default_alpn is NULL, i.e. a multi-ALPN server. */
+ * default_alpn is NULL. */
 static size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
                                       picoquic_iovec_t* list, size_t count) {
     aiopquic_ctx_t* bridge =
@@ -1653,6 +1959,7 @@ static size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
         for (size_t i = 0; i < count; i++) {
             if (list[i].len == alen &&
                 memcmp(list[i].base, bridge->alpn_list[a], alen) == 0) {
+                aiopquic_keep_offered_alpns(bridge, quic, list, count);
                 return i;
             }
         }
@@ -1664,6 +1971,33 @@ static size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
  * which the worker pushes only once the cnx is disconnecting or later. */
 static inline int aiopquic_cnx_closing(picoquic_cnx_t* cnx) {
     return picoquic_get_cnx_state(cnx) >= picoquic_state_disconnecting;
+}
+
+/* Worker, before it waits: post the owed STREAM_TX_DRAINED events, and
+ * forget those of a cnx that is gone or closing. What the push refuses
+ * again stays owed. */
+static void aiopquic_drain_owed_post(aiopquic_ctx_t* ctx) {
+    aiopquic_stream_ctx_t** pp = &ctx->drain_owed;
+    while (*pp) {
+        aiopquic_stream_ctx_t* sc = *pp;
+        picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, sc->drain_owed_cnx);
+        if (cnx != NULL && !aiopquic_cnx_closing(cnx)) {
+            spsc_entry_t e = {0};
+            e.event_type = SPSC_EVT_STREAM_TX_DRAINED;
+            e.stream_id = sc->drain_owed_sid;
+            e.cnx = sc->drain_owed_cnx;
+            e.stream_ctx = sc->drain_owed_ctx;
+            if (aiopquic_drain_push_fault(ctx, 0)
+                    || aiopquic_rx_push(ctx, &e, NULL, 0) != 0) {
+                pp = (aiopquic_stream_ctx_t**)&sc->drain_owed_next;
+                continue;
+            }
+            ctx->cnt_drain_owed_posted++;
+        } else {
+            ctx->cnt_drain_owed_dropped++;
+        }
+        aiopquic_drain_owed_unlink(pp);
+    }
 }
 
 /* Stream chains on stock picoquic. Of a chain's streams only one, the
@@ -1933,7 +2267,7 @@ static void aiopquic_chain_reorder(aiopquic_ctx_t* ctx, aiopquic_chain_t* c,
 
 /* Put sc (stream `sid`) in chain `id` at `order`; id 0 takes it out.
  * Returns 0, or a picoquic error: a stream whose FIN or reset is under
- * way joins no chain. */
+ * way, or that picoquic has retired, joins no chain. */
 static int aiopquic_chain_join(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
                                aiopquic_stream_ctx_t* sc, uint64_t sid,
                                int is_wt, uint64_t id, uint64_t order) {
@@ -1943,8 +2277,9 @@ static int aiopquic_chain_join(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
         return 0;
     }
     picoquic_stream_head_t* st = picoquic_find_stream(cnx, sid);
-    if (id != 0 && (sc->tx_reset_pending
-                    || (st != NULL && (st->fin_requested || st->reset_requested)))) {
+    int ended = st != NULL ? st->fin_requested || st->reset_requested
+                           : sid < cnx->next_stream_id[STREAM_TYPE_FROM_ID(sid)];
+    if (id != 0 && (sc->tx_reset_pending || ended)) {
         return PICOQUIC_ERROR_STREAM_ALREADY_CLOSED;
     }
     int had_data = 0;
@@ -2008,6 +2343,120 @@ static void aiopquic_chain_drop_cnx(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx) {
         free(ctx->chains);
         ctx->chains = NULL;
     }
+}
+
+/* picoquic's deletion callback, on the worker. The cnx's last callbacks come
+ * before it and still resolve. */
+static void aiopquic_cnx_deleted_cb(picoquic_cnx_t* cnx, void* v_ctx) {
+    aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)v_ctx;
+    aiopquic_chain_drop_cnx(ctx, cnx);
+    uint32_t found = aiopquic_cnx_index_find(&ctx->cnx_index, cnx);
+    if (found == UINT32_MAX) return;
+    aiopquic_cnx_slot_t* e = &ctx->live_cnxs.slots[found];
+    void* handle = e->handle;
+    aiopquic_cnx_index_del(&ctx->cnx_index, cnx);
+    aiopquic_cnx_slot_free(&ctx->live_cnxs, e);
+    spsc_entry_t entry = {0};
+    entry.event_type = SPSC_EVT_CNX_DELETED;
+    entry.cnx = handle;
+    (void)aiopquic_rx_push(ctx, &entry, NULL, 0);
+}
+
+/* Call before the quic has a cnx. */
+static inline void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx,
+                                            picoquic_quic_t* quic) {
+    picoquic_set_cnx_deleted_callback(quic, aiopquic_cnx_deleted_cb, ctx);
+}
+
+/* A server's check of client certificates. picotls passes each verified
+ * leaf to the override, which keeps its DER in the connection's slot. */
+typedef struct {
+    ptls_openssl_verify_certificate_t super;    /* first: picotls casts */
+    ptls_openssl_override_verify_certificate_t override;
+    aiopquic_ctx_t* ctx;
+    int optional;
+} aiopquic_client_verifier_t;
+
+/* Network thread, during the handshake. */
+static int aiopquic_client_verify_override(
+        ptls_openssl_override_verify_certificate_t* self, ptls_t* tls,
+        int ret, int ossl_ret, X509* cert, STACK_OF(X509)* chain) {
+    (void)ossl_ret;
+    (void)chain;
+    aiopquic_client_verifier_t* v = (aiopquic_client_verifier_t*)(void*)(
+        (char*)self - offsetof(aiopquic_client_verifier_t, override));
+    if (ret == PTLS_ALERT_CERTIFICATE_REQUIRED && v->optional) return 0;
+    if (ret != 0 || cert == NULL) return ret;
+    picoquic_cnx_t* cnx = (picoquic_cnx_t*)*ptls_get_data_ptr(tls);
+    void* handle = aiopquic_cnx_handle(v->ctx, cnx);
+    if (handle == NULL) return PTLS_ERROR_NO_MEMORY;
+    aiopquic_cnx_slot_t* e = aiopquic_cnx_slot_of(&v->ctx->live_cnxs, handle);
+    if (e == NULL || e->cnx != cnx) return PTLS_ERROR_NO_MEMORY;
+    int n = i2d_X509(cert, NULL);
+    if (n <= 0) return PTLS_ERROR_LIBRARY;
+    uint8_t* buf = (uint8_t*)malloc(sizeof(aiopquic_cnx_snapshot_t) + (size_t)n
+                                    + AIOPQUIC_CLIENT_TAIL_MAX);
+    if (buf == NULL) return PTLS_ERROR_NO_MEMORY;
+    uint8_t* p = buf + sizeof(aiopquic_cnx_snapshot_t);
+    i2d_X509(cert, &p);
+    free(e->peer_cert);
+    e->peer_cert = buf;
+    e->peer_cert_len = (uint32_t)n;
+    return 0;
+}
+
+static void aiopquic_client_verifier_free(ptls_verify_certificate_t* p) {
+    aiopquic_client_verifier_t* v = (aiopquic_client_verifier_t*)(void*)p;
+    ptls_openssl_dispose_verify_certificate(&v->super);
+    free(v);
+}
+
+/* Ask every client for a certificate and check it against the PEM roots
+ * in ca_file; optional admits a client that sends none. picoquic owns the
+ * verifier and frees it with the quic. Call before the network thread
+ * starts. Returns 0, or -1 if ca_file loads nothing or out of memory. */
+static int aiopquic_client_auth_install(aiopquic_ctx_t* ctx,
+                                        picoquic_quic_t* quic,
+                                        const char* ca_file, int optional) {
+    X509_STORE* store = X509_STORE_new();
+    if (store == NULL) return -1;
+    X509_LOOKUP* lookup = X509_STORE_add_lookup(store, X509_LOOKUP_file());
+    if (lookup == NULL
+            || X509_LOOKUP_load_file(lookup, ca_file, X509_FILETYPE_PEM) != 1) {
+        X509_STORE_free(store);
+        return -1;
+    }
+    aiopquic_client_verifier_t* v =
+        (aiopquic_client_verifier_t*)calloc(1, sizeof(*v));
+    if (v == NULL || ptls_openssl_init_verify_certificate(&v->super, store) != 0) {
+        free(v);
+        X509_STORE_free(store);
+        return -1;
+    }
+    X509_STORE_free(store);     /* the verifier holds its own reference */
+    v->override.cb = aiopquic_client_verify_override;
+    v->super.override_callback = &v->override;
+    v->ctx = ctx;
+    v->optional = optional;
+    picoquic_set_verify_certificate_callback(quic, &v->super.super,
+                                             aiopquic_client_verifier_free);
+    picoquic_set_client_authentication(quic, 1);
+    return 0;
+}
+
+/* Tell Python, once, that picoquic is done with a stream: STREAM_DESTROY
+ * gives up the stream's reference on sc. */
+static void aiopquic_stream_retire(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
+                                   uint64_t stream_id,
+                                   aiopquic_stream_ctx_t* sc) {
+    if (sc->retired) return;
+    sc->retired = 1;
+    spsc_entry_t entry = {0};
+    entry.event_type = SPSC_EVT_STREAM_DESTROY;
+    entry.stream_id = stream_id;
+    entry.cnx = aiopquic_cnx_handle(ctx, cnx);
+    entry.stream_ctx = sc;
+    (void)aiopquic_rx_push(ctx, &entry, NULL, 0);
 }
 
 /*
@@ -2092,39 +2541,31 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                  * counter dump can tell idle from productive cycles. */
                 ctx->cnt_prepare_to_send_empty++;
             }
-            /* No sender-side STREAM_DESTROY here: picoquic may still
-             * callback with stream_ctx=sc after our FIN (retransmit
-             * / ACK), so early destroy is a UAF. Deferred to 0.3.6. */
-            /* Edge-trigger TX backpressure: if a Python writer was
-             * blocked (set tx_drain_pending=1 after seeing sc->tx
-             * full OR via the soft byte-budget arm in path B),
-             * CAS-clear and emit one SPSC event so it can wake and
-             * retry. Single-shot per cycle — only the CAS winner
-             * pushes the event.
+            /* No STREAM_DESTROY after our FIN: picoquic may still call
+             * back with this sc (retransmit, ACK) until
+             * picoquic_callback_stream_released, which retires it. */
+            /* Edge-trigger TX backpressure: take the drain arm a full
+             * send, a byte budget or a parked writer's need set, and
+             * emit one SPSC event when it is due; a need the ring
+             * cannot meet yet is put back. Only the taker pushes.
              *
-             * Hoisted OUTSIDE the to_send > 0 guard: prepare_to_send
-             * may legitimately arrive with to_send == 0 (sc->tx drained
-             * by a prior call, picoquic still calling us to ask) yet
-             * the writer's "wait for sc->tx room" precondition is in
-             * fact satisfied (avail == 0 means maximum room). Keeping
-             * the fire inside the guard caused a deterministic miss
-             * after the LAST drain emptied sc->tx — pending stayed
-             * at 1 forever, sc_event never fired. Mirrors the WT
-             * fix at h3wt_callback.h. */
-            if (aiopquic_stream_ctx_tx_drain_take(sc)) {
+             * Also when to_send == 0: an earlier call may have emptied
+             * sc->tx, and the writer waiting for room must still wake. */
+            uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
+            if (drain_armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = stream_id;
-                drain_entry.cnx = cnx;
-                if (aiopquic_rx_push(ctx, &drain_entry, NULL, 0) == 0) {
+                drain_entry.cnx = aiopquic_cnx_handle(ctx, cnx);
+                if (!aiopquic_drain_push_fault(ctx, drain_armed)
+                        && aiopquic_rx_push(ctx, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
                 } else {
-                    /* Out of memory: re-arm so the next pull fires again. */
+                    /* Out of memory: post it before the worker waits. */
                     sc->cnt_drain_dropped++;
-                    atomic_store_explicit(
-                        &sc->tx_drain_pending, 1,
-                        memory_order_release);
+                    aiopquic_drain_owe(ctx, sc, &drain_entry);
                 }
             }
             if (sc->chain != NULL) {
@@ -2165,12 +2606,8 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
      * lifetime ref is safe. */
     if (fin_or_event == picoquic_callback_stream_released) {
         if (stream_ctx != NULL) {
-            spsc_entry_t destroy_entry = {0};
-            destroy_entry.event_type = SPSC_EVT_STREAM_DESTROY;
-            destroy_entry.stream_id = stream_id;
-            destroy_entry.cnx = cnx;
-            destroy_entry.stream_ctx = stream_ctx;
-            (void)aiopquic_rx_push(ctx, &destroy_entry, NULL, 0);
+            aiopquic_stream_retire(ctx, cnx, stream_id,
+                                   (aiopquic_stream_ctx_t*)stream_ctx);
         }
         return 0;
     }
@@ -2194,7 +2631,8 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
     if (fin_or_event == picoquic_callback_prepare_datagram) {
         ctx->worker_dgram_prepare_calls++;
         aiopquic_dgram_buf_t* db =
-            aiopquic_dgram_table_get(&ctx->dgram_table, cnx);
+            aiopquic_dgram_table_get(&ctx->dgram_table,
+                                     aiopquic_cnx_handle(ctx, cnx));
         uint32_t rec = db ? aiopquic_dgram_buf_peek_len(db) : 0;
         if (rec == 0) {
             (void)picoquic_provide_datagram_buffer_ex(
@@ -2218,7 +2656,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                 if (aiopquic_dgram_buf_drain_take(db)) {
                     spsc_entry_t drain_entry = {0};
                     drain_entry.event_type = SPSC_EVT_DATAGRAM_TX_DRAINED;
-                    drain_entry.cnx = cnx;
+                    drain_entry.cnx = aiopquic_cnx_handle(ctx, cnx);
                     if (aiopquic_rx_push(ctx, &drain_entry, NULL, 0) != 0) {
                         /* Out of memory: re-arm so a later pop fires again. */
                         atomic_store_explicit(&db->drain_pending, 1,
@@ -2254,7 +2692,7 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
     spsc_entry_t entry = {0};
     entry.event_type = (uint32_t)evt;
     entry.stream_id = stream_id;
-    entry.cnx = cnx;
+    entry.cnx = aiopquic_cnx_handle(ctx, cnx);
     entry.stream_ctx = stream_ctx;
 
     if (fin_or_event == picoquic_callback_stream_reset) {
@@ -2264,14 +2702,14 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
             picoquic_get_remote_stop_sending_error(cnx, stream_id);
     } else if (fin_or_event == picoquic_callback_application_close) {
         entry.error_code = picoquic_get_application_error(cnx);
-        aiopquic_dgram_table_remove(&ctx->dgram_table, cnx);
+        aiopquic_dgram_table_remove(&ctx->dgram_table, entry.cnx);
     } else if (fin_or_event == picoquic_callback_close) {
         entry.error_code = picoquic_get_remote_error(cnx);
         if (entry.error_code == 0 && picoquic_get_local_error(cnx) != 0) {
             entry.error_code = picoquic_get_local_error(cnx);
             entry.is_fin = AIOPQUIC_CLOSE_LOCAL;
         }
-        aiopquic_dgram_table_remove(&ctx->dgram_table, cnx);
+        aiopquic_dgram_table_remove(&ctx->dgram_table, entry.cnx);
     }
 
     /* Canonical RX path: stream_data / stream_fin bytes are pushed
@@ -2397,10 +2835,11 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
         /* The handshake-time state asyncio needs rides with READY; a
          * server's ALMOST_READY creates its connection, so it carries one
          * too. */
-        aiopquic_cnx_snapshot_t snap;
-        aiopquic_cnx_snapshot_fill(cnx, &snap);
-        ret = aiopquic_rx_push(ctx, &entry,
-                               (const uint8_t*)&snap, sizeof(snap));
+        aiopquic_cnx_first_t first;
+        uint32_t snap_len;
+        const uint8_t* snap_buf =
+            aiopquic_cnx_snapshot_first(ctx, cnx, &first, &snap_len);
+        ret = aiopquic_rx_push(ctx, &entry, snap_buf, snap_len);
     } else if (fin_or_event == picoquic_callback_close
                || fin_or_event == picoquic_callback_application_close) {
         /* The peer's reason phrase, or the local cause's name. */
@@ -2480,14 +2919,14 @@ static void aiopquic_run_deferred_resets(picoquic_quic_t* quic,
             pp = &d->next;
             continue;
         }
-        int alive = aiopquic_cnx_live(ctx, quic, d->cnx);
-        if (alive && !ready) {
+        d->cnx = aiopquic_cnx_resolve(ctx, d->handle);
+        if (d->cnx != NULL && !ready) {
             pp = &d->next;
             continue;
         }
         *pp = d->next;
         d->next = NULL;
-        if (alive && !aiopquic_cnx_closing(d->cnx)) {
+        if (d->cnx != NULL && !aiopquic_cnx_closing(d->cnx)) {
             d->sc->tx_reset_pending = 0;
             if (d->is_wt) {
                 aiopquic_wt_deferred_reset(ctx, d);
@@ -2573,17 +3012,18 @@ static void aiopquic_apply_cc_algorithm(aiopquic_ctx_t* ctx,
     ctx->worker_cc_applied_cwin = cwin;
     ctx->worker_cc_applied_min_cwin = cwin;
     ctx->cc_watch_until = now + watch;
-    __atomic_store_n(&ctx->cc_watch_cnx, cnx, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->cc_watch_cnx, aiopquic_cnx_handle(ctx, cnx),
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&ctx->worker_cc_applied, ctx->worker_cc_applied + 1,
                      __ATOMIC_RELEASE);
 }
 
 /* Lowest path-0 window of the cnx watched after a switch, until the
  * watch ends or the cnx goes. */
-static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx, picoquic_quic_t* quic) {
-    picoquic_cnx_t* cnx = (picoquic_cnx_t*)ctx->cc_watch_cnx;
+static inline void aiopquic_cc_watch(aiopquic_ctx_t* ctx) {
+    picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, ctx->cc_watch_cnx);
     if (picoquic_current_time() >= ctx->cc_watch_until
-            || !aiopquic_cnx_live(ctx, quic, cnx) || cnx->nb_paths == 0) {
+            || cnx == NULL || cnx->nb_paths == 0) {
         __atomic_store_n(&ctx->cc_watch_cnx, NULL, __ATOMIC_RELEASE);
         return;
     }
@@ -2626,7 +3066,8 @@ static inline const aiopquic_stream_chain_arg_t* aiopquic_tx_chain_arg(
 }
 
 /* MARK_ACTIVE on a live cnx: chain readiness for a chained csc, else
- * activate. sc is NULL for a WT stream. */
+ * activate. sc is NULL for a WT stream. A write to a stream picoquic has
+ * retired can never go out: its bytes are dropped and sc given up. */
 static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx,
                                         uint64_t stream_id,
                                         aiopquic_stream_ctx_t* sc,
@@ -2636,8 +3077,10 @@ static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx
     } else if (sc != NULL) {
         if (aiopquic_cnx_closing(cnx)) {
             ctx->cnt_tx_reattach_after_close++;
-        } else {
-            picoquic_mark_active_stream(cnx, stream_id, 1, sc);
+        } else if (picoquic_mark_active_stream(cnx, stream_id, 1, sc)
+                   == PICOQUIC_ERROR_STREAM_ALREADY_CLOSED) {
+            aiopquic_stream_ctx_tx_abandon(sc);
+            aiopquic_stream_retire(ctx, cnx, stream_id, sc);
         }
     } else {
         picoquic_mark_active_stream_v2(cnx, stream_id, 1);
@@ -2645,12 +3088,12 @@ static void aiopquic_mark_stream_active(aiopquic_ctx_t* ctx, picoquic_cnx_t* cnx
 }
 
 /* Each mark checks its own cnx, as the stale-cnx guard does per event. */
-static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
+static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx,
                                       aiopquic_mark_batch_t* b) {
     for (uint32_t i = 0; i < b->n; i++) {
         aiopquic_mark_t* m = &b->marks[i];
-        picoquic_cnx_t* cnx = (picoquic_cnx_t*)m->cnx;
-        if (!cnx || !aiopquic_cnx_live(ctx, quic, cnx)) {
+        picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, m->cnx);
+        if (cnx == NULL) {
             ctx->cnt_tx_event_dropped_dead_cnx++;
         } else if (m->wt) {
             aiopquic_mark_stream_active(
@@ -2659,6 +3102,14 @@ static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic
                     ? aiopquic_wt_sc_of_stream(cnx, m->stream_id) : NULL);
             ctx->worker_mark_active_processed++;
         } else {
+            if (b->priority >= 0) {
+                aiopquic_apply_stream_priority(ctx, cnx, m->stream_id,
+                                               (uint8_t)b->priority);
+            }
+            if (b->has_chain) {
+                aiopquic_apply_stream_chain(ctx, cnx, m->stream_id, m->sc, 0,
+                                            &b->chain);
+            }
             aiopquic_mark_stream_active(ctx, cnx, m->stream_id, m->sc, m->sc);
             ctx->worker_mark_active_processed++;
         }
@@ -2668,6 +3119,17 @@ static void aiopquic_mark_batch_apply(aiopquic_ctx_t* ctx, picoquic_quic_t* quic
     ctx->worker_mark_batch_processed++;
 }
 
+/* The first report stands: a loop that was ready also reports its exit. */
+static void aiopquic_start_report(aiopquic_ctx_t* ctx, int err) {
+    pthread_mutex_lock(&ctx->start_lock);
+    if (!ctx->start_done) {
+        ctx->start_done = 1;
+        ctx->start_errno = err;
+        pthread_cond_signal(&ctx->start_cond);
+    }
+    pthread_mutex_unlock(&ctx->start_lock);
+}
+
 static int aiopquic_loop_cb(picoquic_quic_t* quic,
                              picoquic_packet_loop_cb_enum cb_mode,
                              void* callback_ctx,
@@ -2675,7 +3137,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
     aiopquic_ctx_t* ctx = (aiopquic_ctx_t*)callback_ctx;
     ctx->cnt_loop_cb++;
     if (ctx->cc_watch_cnx != NULL && quic != NULL) {
-        aiopquic_cc_watch(ctx, quic);
+        aiopquic_cc_watch(ctx);
     }
     /* Running: producers may skip the wake until time_check re-arms. */
     if (__atomic_load_n(&ctx->tx_worker_idle, __ATOMIC_RELAXED) != 0) {
@@ -2707,12 +3169,16 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 ready.event_type = SPSC_EVT_READY;
                 (void)aiopquic_rx_push(ctx, &ready, NULL, 0);
             }
+            aiopquic_start_report(ctx, 0);
             break;
 
         case picoquic_packet_loop_time_check: {
             /* Runs before every wait that can block. */
             packet_loop_time_check_arg_t* tc =
                 (packet_loop_time_check_arg_t*)callback_argv;
+            if (ctx->drain_owed != NULL) {
+                aiopquic_drain_owed_post(ctx);
+            }
             uint64_t next_wake = picoquic_get_next_wake_time(quic, tc->current_time);
             ctx->cnt_loop_late_checks++;
             if (next_wake < tc->current_time) {
@@ -2739,8 +3205,6 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
             while (1) {
                 spsc_entry_t* entry = spsc_ring_peek(ctx->tx_event_ring);
                 if (!entry) break;
-
-                picoquic_cnx_t* cnx = (picoquic_cnx_t*)entry->cnx;
 
                 if (entry->event_type == SPSC_EVT_TX_CONNECT) {
                     const uint8_t* raw = (const uint8_t*)entry->data_buf;
@@ -2784,7 +3248,8 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                                 picoquic_set_desired_version(new_cnx,
                                                              p->desired_version);
                             }
-                            if (picoquic_start_client_cnx(new_cnx) != 0) {
+                            if (aiopquic_cnx_handle(ctx, new_cnx) == NULL
+                                    || picoquic_start_client_cnx(new_cnx) != 0) {
                                 picoquic_delete_cnx(new_cnx);
                                 new_cnx = NULL;
                             }
@@ -2794,7 +3259,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                     {
                         spsc_entry_t resp = {0};
                         resp.event_type = SPSC_EVT_ALMOST_READY;
-                        resp.cnx = new_cnx;
+                        resp.cnx = aiopquic_cnx_handle(ctx, new_cnx);
                         (void)aiopquic_rx_push(ctx, &resp, NULL, 0);
                     }
                     ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
@@ -2816,7 +3281,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                         (aiopquic_mark_batch_t*)entry->stream_ctx;
                     entry->stream_ctx = NULL;
                     if (b != NULL) {
-                        aiopquic_mark_batch_apply(ctx, quic, b);
+                        aiopquic_mark_batch_apply(ctx, b);
                     }
                     ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
                     aiopquic_maybe_fire_tx_event_ring_drained(ctx);
@@ -2842,10 +3307,9 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                  * picoquic_cnx_t*. TX_WT_OPEN in particular CREATES the
                  * picoquic cnx (via picowt_prepare_client_cnx) and stashes
                  * it into wt_session->cnx. The raw-QUIC liveness guard
-                 * below must not be applied to these: walking picoquic's
-                 * live-cnx list with a wt_session pointer always misses
-                 * and drops the event. WT sessions track their own
-                 * lifecycle inside aiopquic_wt_handle_tx. */
+                 * below must not be applied to these: a wt_session pointer
+                 * is no handle, so it would drop them. WT sessions track
+                 * their own lifecycle inside aiopquic_wt_handle_tx. */
                 if ((entry->event_type >= SPSC_EVT_TX_WT_OPEN &&
                      entry->event_type <= SPSC_EVT_TX_WT_STOP_SENDING) ||
                     entry->event_type == SPSC_EVT_TX_WT_SESSION_CLEANUP ||
@@ -2864,7 +3328,8 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                 /* Stale-cnx guard. Drops events whose cnx was freed
                  * between the Python push and this pop. Without this,
                  * any picoquic_* call below UAFs. */
-                if (!cnx || !aiopquic_cnx_live(ctx, quic, cnx)) {
+                picoquic_cnx_t* cnx = aiopquic_cnx_resolve(ctx, entry->cnx);
+                if (cnx == NULL) {
                     ctx->cnt_tx_event_dropped_dead_cnx++;
                     if (entry->event_type == SPSC_EVT_TX_OPEN_FLOW_CONTROL &&
                         entry->stream_ctx != NULL) {
@@ -2927,7 +3392,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                             (aiopquic_dgram_buf_t*)entry->stream_ctx;
                         if (db) {
                             (void)aiopquic_dgram_table_put(
-                                &ctx->dgram_table, cnx, db);
+                                &ctx->dgram_table, entry->cnx, db);
                             (void)picoquic_mark_datagram_ready(cnx, 1);
                         }
                         ctx->worker_dgram_mark_ready_processed++;
@@ -2970,12 +3435,12 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                         break;
                     case SPSC_EVT_TX_CNX_REFRESH: {
                         /* cnx liveness already verified by the outer
-                         * aiopquic_cnx_live() guard above. */
+                         * stale-cnx guard above. */
                         aiopquic_cnx_snapshot_t snap;
                         aiopquic_cnx_snapshot_fill(cnx, &snap);
                         spsc_entry_t out = {0};
                         out.event_type = SPSC_EVT_CNX_SNAPSHOT;
-                        out.cnx = cnx;
+                        out.cnx = entry->cnx;
                         (void)aiopquic_rx_push(ctx, &out, (const uint8_t*)&snap,
                                                sizeof(snap));
                         ctx->cnt_tx_event_ring_pops++; spsc_ring_pop(ctx->tx_event_ring);
@@ -2984,7 +3449,7 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
                     }
                     case SPSC_EVT_TX_CLOSE: {
                         /* cnx liveness already verified by the outer
-                         * aiopquic_cnx_live() guard above. */
+                         * stale-cnx guard above. */
                         const char* reason = aiopquic_close_reason_hold(
                             ctx, cnx, entry->data_buf, entry->data_length);
                         if (reason) {
@@ -3138,6 +3603,48 @@ static int aiopquic_loop_cb(picoquic_quic_t* quic,
 }
 
 #include "client_loop.h"
+
+static void aiopquic_loop_exit(void* v_ctx) {
+    int err = errno;
+    aiopquic_start_report((aiopquic_ctx_t*)v_ctx, err != 0 ? err : EIO);
+}
+
+/* picoquic's loop makes no callback when it cannot open its sockets, and
+ * ends in pthread_exit: a cleanup handler reports the failure. */
+static void* aiopquic_loop(void* v_ctx) {
+    picoquic_network_thread_ctx_t* thread_ctx = (picoquic_network_thread_ctx_t*)v_ctx;
+    pthread_cleanup_push(aiopquic_loop_exit, thread_ctx->loop_callback_ctx);
+    errno = 0;
+    (void)picoquic_packet_loop_v3(v_ctx);
+    pthread_cleanup_pop(1);
+    return NULL;
+}
+
+static int aiopquic_loop_thread_create(void** thread_id, picoquic_thread_fn thread_fn, void* arg) {
+    (void)thread_fn;
+    return picoquic_internal_thread_create(thread_id, aiopquic_loop, arg);
+}
+
+/* Start picoquic's loop; again after a failed start, once its thread is deleted. */
+static picoquic_network_thread_ctx_t* aiopquic_start_loop(picoquic_quic_t* quic,
+    picoquic_packet_loop_param_t* param, aiopquic_ctx_t* ctx, int* ret)
+{
+    ctx->start_done = 0;
+    return picoquic_start_custom_network_thread(quic, param, aiopquic_loop_thread_create,
+        NULL, NULL, NULL, aiopquic_loop_cb, ctx, ret);
+}
+
+/* Wait until the loop has bound its sockets (0) or failed (errno). */
+static int aiopquic_wait_loop(aiopquic_ctx_t* ctx) {
+    int err;
+    pthread_mutex_lock(&ctx->start_lock);
+    while (!ctx->start_done) {
+        pthread_cond_wait(&ctx->start_cond, &ctx->start_lock);
+    }
+    err = ctx->start_errno;
+    pthread_mutex_unlock(&ctx->start_lock);
+    return err;
+}
 
 #ifdef __cplusplus
 }
