@@ -2,6 +2,8 @@
 
 ## v0.8.1 (unreleased)
 
+- `QuicConfiguration.mtu_max` sets the largest IP packet a connection may use; with `AIOPQUIC_MAX_PACKET_SIZE=9000` at build time, two ends that both set 9000 use jumbo frames. Unset, and in default builds and wheels, packet sizes are unchanged.
+
 ## v0.8.0
 
 ### Breaking changes

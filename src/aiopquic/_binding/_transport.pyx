@@ -163,6 +163,8 @@ cdef extern from "picoquic.h":
         picoquic_pmtud_blocked
     void picoquic_set_default_pmtud_policy(picoquic_quic_t* quic,
                                            picoquic_pmtud_policy_enum pmtud_policy)
+    void picoquic_set_mtu_max(picoquic_quic_t* quic, uint32_t mtu_max)
+    int PICOQUIC_MAX_PACKET_SIZE
     int PICOQUIC_INITIAL_MTU_IPV4
     int PICOQUIC_INITIAL_MTU_IPV6
     int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
@@ -1591,6 +1593,22 @@ _PMTUD_POLICIES = {
     "delayed": picoquic_pmtud_delayed,
     "blocked": picoquic_pmtud_blocked,
 }
+
+# Largest packet this build sends or receives (AIOPQUIC_MAX_PACKET_SIZE at build).
+MAX_PACKET_SIZE = PICOQUIC_MAX_PACKET_SIZE
+
+
+def check_mtu_max(mtu_max) -> None:
+    """Raise ValueError unless mtu_max is None or a size this build supports."""
+    if mtu_max is None:
+        return
+    if mtu_max > MAX_PACKET_SIZE:
+        raise ValueError(
+            f"mtu_max {mtu_max} is above this build's maximum packet size, "
+            f"{MAX_PACKET_SIZE}: AIOPQUIC_MAX_PACKET_SIZE raises it at build time")
+    if mtu_max < PICOQUIC_INITIAL_MTU_IPV4:
+        raise ValueError(
+            f"mtu_max {mtu_max} is below {PICOQUIC_INITIAL_MTU_IPV4}")
 
 
 cdef bint _cc_registered = False
@@ -4786,7 +4804,8 @@ cdef class TransportContext:
               reset_seed=None,
               ticket_key=None,
               cid_steer=None,
-              int client_auth=0):
+              int client_auth=0,
+              mtu_max=None):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4836,6 +4855,9 @@ cdef class TransportContext:
                 ahead of data once the handshake completes), "delayed"
                 (only with a lot to send) or "blocked"; None keeps
                 picoquic's default (basic).
+            mtu_max: Largest IP packet to send, headers included, and the
+                largest UDP payload the peer is told to send. None keeps
+                picoquic's defaults. ValueError above MAX_PACKET_SIZE.
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
                 warning unless the host has no IPv6). A server whose port
@@ -4884,6 +4906,7 @@ cdef class TransportContext:
         if self._ctx.eventfd < 0:
             raise RuntimeError("Transport stopped")
         check_congestion_control_algorithm(congestion_control_algorithm)
+        check_mtu_max(mtu_max)
         _check_openssl()
         check_congestion_control_options(congestion_control_options,
                                          congestion_control_algorithm)
@@ -5189,6 +5212,8 @@ cdef class TransportContext:
             picoquic_set_cookie_mode(self._quic, 1)
         if pmtud_policy is not None:
             picoquic_set_default_pmtud_policy(self._quic, _PMTUD_POLICIES[pmtud_policy])
+        if mtu_max is not None:
+            picoquic_set_mtu_max(self._quic, mtu_max)
         if cipher_suite != 0 and picoquic_set_cipher_suite(self._quic, cipher_suite) != 0:
             picoquic_free(self._quic)
             self._quic = NULL

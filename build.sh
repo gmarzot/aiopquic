@@ -28,6 +28,8 @@
 #   AIOPQUIC_WHEEL_BUILD=1  portable build (caller drives PICOQUIC_C_FLAGS)
 #   AIOPQUIC_IO_URING=1     enable io_uring (Linux; EXPERIMENTAL)
 #   AIOPQUIC_SKIP_PATCHES=1 skip patches/*.patch application
+#   AIOPQUIC_MAX_PACKET_SIZE=N  largest packet picoquic can send or receive
+#                           (1536 to 65535, default 1536); 9000 for jumbo frames
 #
 # Outputs (under third_party/picoquic/build/):
 #   picotls-build/libpicotls-*.a    picotls static libs
@@ -70,11 +72,22 @@ _sha256() {
 
 # --- Build flavor + fingerprint -----------------------------------------
 
+# setup.py applies the same limits. The default counts as unset.
+check_max_packet_size() {
+    local n="${AIOPQUIC_MAX_PACKET_SIZE:-}"
+    [ -n "${n}" ] || return 0
+    if ! [[ "${n}" =~ ^[1-9][0-9]{3,4}$ ]] || [ "${n}" -lt 1536 ] || [ "${n}" -gt 65535 ]; then
+        die "AIOPQUIC_MAX_PACKET_SIZE must be 1536 to 65535, not '${n}'"
+    fi
+    [ "${n}" != "1536" ] || unset AIOPQUIC_MAX_PACKET_SIZE
+}
+
 # One string capturing the requested build variant. Baked into the
 # fingerprint so switching flavor forces a rebuild.
 build_flavor() {
     local io=""
     [ "${AIOPQUIC_IO_URING:-0}" = "1" ] && io="+iouring"
+    [ -n "${AIOPQUIC_MAX_PACKET_SIZE:-}" ] && io="${io}+maxpkt${AIOPQUIC_MAX_PACKET_SIZE}"
     if [ "${AIOPQUIC_WHEEL_BUILD:-0}" = "1" ]; then
         echo "wheel${io}"
     elif [ "${AIOPQUIC_PERF:-1}" = "1" ]; then
@@ -212,8 +225,9 @@ install_extension() {
 
 # Verify the imported aiopquic resolves to THIS source tree (not a
 # site-packages wheel) and, when a host-tuned x86_64 build is expected,
-# that Fusion AES-GCM is actually linked into the extension. Returns
-# nonzero on any mismatch. Prints one status line per check.
+# that Fusion AES-GCM is actually linked into the extension. The extension
+# must also be built for the requested maximum packet size. Returns nonzero
+# on any mismatch. Prints one status line per check.
 verify_imported() {
     local expect_fusion=0 flavor arch
     flavor="$(build_flavor)"
@@ -221,9 +235,9 @@ verify_imported() {
     if [[ "${flavor}" == perf* ]] && { [ "${arch}" = "x86_64" ] || [ "${arch}" = "amd64" ]; }; then
         expect_fusion=1
     fi
-    "${PYTHON}" - "${SCRIPT_DIR}" "${expect_fusion}" <<'PY'
+    "${PYTHON}" - "${SCRIPT_DIR}" "${expect_fusion}" "${AIOPQUIC_MAX_PACKET_SIZE:-1536}" <<'PY'
 import sys, os, glob, subprocess
-script_dir, expect_fusion = sys.argv[1], sys.argv[2] == "1"
+script_dir, expect_fusion, max_packet = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
 ok = True
 try:
     import aiopquic
@@ -256,6 +270,16 @@ if expect_fusion:
             else:
                 print("  fusion     : FAIL - Fusion not linked (portable / PERF=0 build)")
                 ok = False
+try:
+    from aiopquic._binding._transport import MAX_PACKET_SIZE
+except ImportError:
+    MAX_PACKET_SIZE = None
+if MAX_PACKET_SIZE != max_packet:
+    print("  max packet : FAIL - extension built for %s, AIOPQUIC_MAX_PACKET_SIZE asks for %d"
+          % (MAX_PACKET_SIZE, max_packet))
+    ok = False
+elif max_packet != 1536:
+    print("  max packet : %d OK" % max_packet)
 # The OpenSSL a program runs on. `ssl` first, as asyncio imports it: it may
 # load the system's copy, which the binding then shares. Never fails the verify.
 try:
@@ -537,6 +561,15 @@ build_native() {
         CMAKE_FLAG_ARGS=("-DCMAKE_C_FLAGS_RELEASE=${PICOQUIC_C_FLAGS}")
     fi
 
+    if [ -n "${AIOPQUIC_MAX_PACKET_SIZE:-}" ]; then
+        PICOQUIC_C_FLAGS="${PICOQUIC_C_FLAGS:--O3 -DNDEBUG} -DPICOQUIC_MAX_PACKET_SIZE=${AIOPQUIC_MAX_PACKET_SIZE}"
+        CMAKE_FLAG_ARGS=("-DCMAKE_C_FLAGS_RELEASE=${PICOQUIC_C_FLAGS}")
+    elif [ ${#CMAKE_FLAG_ARGS[@]} -eq 0 ] \
+            && grep -q PICOQUIC_MAX_PACKET_SIZE= "${BUILD_DIR}/CMakeCache.txt" 2>/dev/null; then
+        # The cached flags would keep an earlier build's size.
+        CMAKE_FLAG_ARGS=("-UCMAKE_C_FLAGS_RELEASE")
+    fi
+
     echo -e "${COLOR_GREEN}Building picotls from ${PICOTLS_DIR}...${COLOR_OFF}"
     mkdir -p "${PTLS_BUILD_DIR}"
     cmake -S "${PICOTLS_DIR}" -B "${PTLS_BUILD_DIR}" \
@@ -712,6 +745,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+check_max_packet_size
 locate_openssl
 
 case "${MODE}" in
