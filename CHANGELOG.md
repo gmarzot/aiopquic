@@ -2,6 +2,8 @@
 
 ## v0.8.1 (unreleased)
 
+- `congestion_control_algorithm="bbr1-floor"` and `"bbr-floor"` (prototypes): bbr1 or bbr that keeps pacing above the media rate, measured from app-limited acks, by enough to carry the measured loss and below the measured bottleneck, and cwin at twice that rate's BDP, so random or bursty loss no longer cuts a live stream below its own rate. They fall back to the plain algorithm while RTT grows past its level when the floor engaged or more than half the last RTT's bytes were lost. Options: `K<ratio>` fixes the ratio, `R<bits/s>` pins the media rate. `path_quality()` reports the floor in `cc_state` and `cc_param`.
+
 ## v0.8.0
 
 ### Breaking changes
