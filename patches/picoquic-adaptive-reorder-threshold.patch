@@ -1,14 +1,14 @@
 diff --git a/UnitTest1/unittest1.cpp b/UnitTest1/unittest1.cpp
-index db074b65..903c65cc 100644
+index ce054931..6675b453 100644
 --- a/UnitTest1/unittest1.cpp
 +++ b/UnitTest1/unittest1.cpp
-@@ -3617,6 +3617,13 @@ namespace UnitTest1
+@@ -4022,6 +4022,13 @@ namespace UnitTest1
              Assert::AreEqual(ret, 0);
          }
  
-+        TEST_METHOD(reorder_threshold)
++        TEST_METHOD(reorder_gap_threshold)
 +        {
-+            int ret = reorder_threshold_test();
++            int ret = reorder_gap_threshold_test();
 +
 +            Assert::AreEqual(ret, 0);
 +        }
@@ -17,10 +17,10 @@ index db074b65..903c65cc 100644
          {
              int ret = bbr1_test();
 diff --git a/picoquic/loss_recovery.c b/picoquic/loss_recovery.c
-index 02610bd8..936e9955 100644
+index cc4ca26a..6e276cfd 100644
 --- a/picoquic/loss_recovery.c
 +++ b/picoquic/loss_recovery.c
-@@ -572,9 +572,9 @@ static int picoquic_is_packet_probably_lost(picoquic_cnx_t* cnx,
+@@ -567,9 +567,9 @@ static int picoquic_is_packet_probably_lost(picoquic_cnx_t* cnx,
              &old_p->send_path->pkt_ctx : &cnx->pkt_ctx[old_p->pc];
          delta_seq = pkt_ctx->highest_acknowledged - old_p->sequence_number;
  
@@ -34,22 +34,22 @@ index 02610bd8..936e9955 100644
              retransmit_time = current_time;
              is_probably_lost = 1;
 diff --git a/picoquic_t/picoquic_t.c b/picoquic_t/picoquic_t.c
-index 4f2c114e..a0d9f072 100644
+index 115bd254..3ad9a435 100644
 --- a/picoquic_t/picoquic_t.c
 +++ b/picoquic_t/picoquic_t.c
-@@ -626,6 +626,7 @@ static const picoquic_test_def_t test_table[] = {
-     { "cc_persistent_congestion", cc_persistent_congestion_test },
-     { "fastcc_timeout", fastcc_timeout_test },
+@@ -689,6 +689,7 @@ static const picoquic_test_def_t test_table[] = {
      { "bbr1_rto_recovery", bbr1_rto_recovery_test },
-+    { "reorder_threshold", reorder_threshold_test },
+     { "bbr_rto_undo", bbr_rto_undo_test },
+     { "bbr_probe_rtt", bbr_probe_rtt_test },
++    { "reorder_gap_threshold", reorder_gap_threshold_test },
      { "bbr1", bbr1_test },
      { "bbr1_long", bbr1_long_test },
      { "l4s_reno", l4s_reno_test },
 diff --git a/picoquictest/congestion_test.c b/picoquictest/congestion_test.c
-index f2a1a813..037741e4 100644
+index da17b90c..44bfe547 100644
 --- a/picoquictest/congestion_test.c
 +++ b/picoquictest/congestion_test.c
-@@ -2458,3 +2458,74 @@ int cc_persistent_congestion_test(void)
+@@ -4624,3 +4624,74 @@ int cc_persistent_congestion_test(void)
      }
      return ret;
  }
@@ -105,7 +105,7 @@ index f2a1a813..037741e4 100644
 +    return ret;
 +}
 +
-+int reorder_threshold_test(void)
++int reorder_gap_threshold_test(void)
 +{
 +    /* No reordering seen: 3 later packets declare the loss. */
 +    int ret = reorder_threshold_one(0, 3, 0, 1);
@@ -124,15 +124,46 @@ index f2a1a813..037741e4 100644
 +    }
 +    return ret;
 +}
+diff --git a/picoquictest/ood_aqm_test.c b/picoquictest/ood_aqm_test.c
+index c87c6d03..4918d569 100644
+--- a/picoquictest/ood_aqm_test.c
++++ b/picoquictest/ood_aqm_test.c
+@@ -280,7 +280,7 @@ int reorder_threshold_test(void)
+     return ret;
+ }
+ 
+-/* With a 10 ms delay, 8 packets pass the packet held, which is declared lost. */
++/* With a 10 ms delay, 8 packets pass the packet held, which is declared lost until the path's reorder gap is known. */
+ int reorder_late_test(void)
+ {
+     int ret = 0;
+@@ -291,7 +291,7 @@ int reorder_late_test(void)
+     };
+ 
+     for (size_t i = 0; ret == 0 && i < sizeof(specs) / sizeof(ood_test_spec_t); i++) {
+-        ret = ood_transfer_test_one(&specs[i], 2, 10000, 0, 500, 100, 200);
++        ret = ood_transfer_test_one(&specs[i], 2, 10000, 0, 500, 20, 100);
+     }
+     return ret;
+ }
+@@ -307,7 +307,7 @@ int short_first_transfer_test(void)
+     };
+ 
+     for (size_t i = 0; ret == 0 && i < sizeof(specs) / sizeof(ood_test_spec_t); i++) {
+-        ret = ood_transfer_test_one(&specs[i], 3, 0, 64, 1, 0, 400);
++        ret = ood_transfer_test_one(&specs[i], 3, 0, 64, 1, 0, 500);
+     }
+     return ret;
+ }
 diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
-index 5e07e15d..ab83486f 100644
+index e6781e6a..0ab8df52 100644
 --- a/picoquictest/picoquictest.h
 +++ b/picoquictest/picoquictest.h
-@@ -637,6 +637,7 @@ int cc_reset_gate_test(void);
- int cc_persistent_congestion_test(void);
- int fastcc_timeout_test(void);
+@@ -710,6 +710,7 @@ int prague_restore_loss_test(void);
  int bbr1_rto_recovery_test(void);
-+int reorder_threshold_test(void);
+ int bbr_rto_undo_test(void);
+ int bbr_probe_rtt_test(void);
++int reorder_gap_threshold_test(void);
  int l4s_reno_test(void);
  int l4s_prague_test(void);
  int l4s_prague_updown_test(void);

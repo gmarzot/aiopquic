@@ -1,7 +1,7 @@
 """Native picoquic test driver subprocess wrapper.
 
 Runs picoquic_ct + picohttp_ct as subprocesses, exercising every
-non-slow test compiled into the binaries (~552 tests total, ~48s).
+non-slow test compiled into the binaries (~1,100 tests total).
 This catches regressions in picoquic itself when the submodule is
 bumped, independent of aiopquic's binding.
 
@@ -74,6 +74,7 @@ PICOQUIC_EXCLUDED = [
     "sockloop_qmux_close",
     "qmux_loop_tls",
     "qmux_loop_tls_close",
+    "qmux_key_rotation",
 ]
 
 

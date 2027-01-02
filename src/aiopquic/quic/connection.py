@@ -1212,10 +1212,11 @@ class QuicConnection:
         return self._datagrams_lost
 
     def max_datagram_payload(self) -> int:
-        """Guaranteed per-datagram payload ceiling right now:
-        min(local TP, peer TP, 1200 — the size picoquic admits without
-        consulting live path MTU). 0 = peer did not negotiate datagrams
-        or handshake not complete; doubles as the capability check."""
+        """Guaranteed per-datagram payload ceiling right now: the smaller of
+        the local and peer TP less the frame's type and length, at most
+        1200 — the size picoquic admits without consulting live path MTU.
+        0 = peer did not negotiate datagrams or handshake not complete;
+        doubles as the capability check."""
         if self._cnx_ptr == 0:
             return 0
         cap = self._transport.datagram_payload_ceiling(self._cnx_ptr)

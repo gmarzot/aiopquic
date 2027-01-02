@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 23ef4492..f75592c8 100644
+index 6db2c15f..686da6c0 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -111,6 +111,7 @@ set(PICOQUIC_LIBRARY_FILES
+@@ -113,6 +113,7 @@ set(PICOQUIC_LIBRARY_FILES
      picoquic/performance_log.c
      picoquic/picohash.c
      picoquic/picoquic_lb.c
@@ -10,7 +10,7 @@ index 23ef4492..f75592c8 100644
      picoquic/picoquic_ptls_minicrypto.c
      picoquic/picoquic_ptls_openssl.c
      picoquic/picoquic_mbedtls.c
-@@ -238,6 +239,7 @@ set(PICOQUIC_TEST_LIBRARY_FILES
+@@ -241,6 +242,7 @@ set(PICOQUIC_TEST_LIBRARY_FILES
      picoquictest/performance_log_test.c
      picoquictest/picolog_test.c
      picoquictest/picoquic_lb_test.c
@@ -18,7 +18,7 @@ index 23ef4492..f75592c8 100644
      picoquictest/pn2pn64test.c
      picoquictest/qlog_frame_test.c
      picoquictest/qlog_test.c
-@@ -333,9 +335,6 @@ if(PICOQUIC_FETCH_PTLS)
+@@ -337,9 +339,6 @@ if(PICOQUIC_FETCH_PTLS)
      # shared libraries even when Brotli development packages are installed.
      set(WITH_BROTLI OFF CACHE BOOL "Build picotls with Brotli certificate compression" FORCE)
      set(WITH_BROTLI OFF)
@@ -28,7 +28,7 @@ index 23ef4492..f75592c8 100644
      if(WITH_AEGIS)
          FetchContent_Declare(picotls
              GIT_REPOSITORY      https://github.com/h2o/picotls.git
-@@ -405,6 +404,18 @@ int main(void)
+@@ -409,6 +408,18 @@ int main(void)
      list(APPEND PICOQUIC_CRYPTO_EXTRA_LIBRARIES ${AEGIS_LIBRARIES})
  endif()
  
@@ -187,7 +187,7 @@ index 9aafa101..e51a3b8f 100644
  endif(PICOQUIC_FETCH_PTLS)
  
 diff --git a/picoquic/packet.c b/picoquic/packet.c
-index ef5532a6..063fb11e 100644
+index 0f5ffb02..8a2f68e2 100644
 --- a/picoquic/packet.c
 +++ b/picoquic/packet.c
 @@ -123,7 +123,7 @@ int picoquic_screen_initial_packet(
@@ -209,10 +209,10 @@ index ef5532a6..063fb11e 100644
              /* Make sure that the payload length is encoded in the header */
              /* Using encryption, the "payload" length also includes the encrypted packet length */
 diff --git a/picoquic/picoquic.h b/picoquic/picoquic.h
-index 424fdecb..1e18368d 100644
+index 024045e2..f4b989cb 100644
 --- a/picoquic/picoquic.h
 +++ b/picoquic/picoquic.h
-@@ -738,7 +738,11 @@ void picoquic_free(picoquic_quic_t* quic);
+@@ -740,7 +740,11 @@ void picoquic_free(picoquic_quic_t* quic);
  int picoquic_set_ticket_key(picoquic_quic_t* quic,
      const uint8_t* ticket_key, size_t ticket_key_length);
  
@@ -257,10 +257,10 @@ index c813b998..1683cfdb 100644
  #define PICOQUIC_KEY_EXCHANGES_NB_MAX 8
      extern ptls_key_exchange_algorithm_t* picoquic_key_exchanges[PICOQUIC_KEY_EXCHANGES_NB_MAX + 1];
 diff --git a/picoquic/picoquic_internal.h b/picoquic/picoquic_internal.h
-index 9243eb48..2548a6e2 100644
+index 0c5df11a..73f4f8b2 100644
 --- a/picoquic/picoquic_internal.h
 +++ b/picoquic/picoquic_internal.h
-@@ -586,6 +586,7 @@ typedef struct st_picoquic_quic_t {
+@@ -595,6 +595,7 @@ typedef struct st_picoquic_quic_t {
      unsigned int random_initial : 2; /* Randomize the initial PN number */
      unsigned int packet_train_mode : 1; /* Tune pacing for sending packet trains */
      unsigned int use_constant_challenges : 1; /* Use predictable challenges when producing constant logs. */
@@ -399,10 +399,10 @@ index e91b28fc..91e7fc47 100644
          picoquic_register_key_exchange_algorithm(&ptls_minicrypto_secp256r1);
          picoquic_register_key_exchange_algorithm(&ptls_minicrypto_x25519);
 diff --git a/picoquic/picoquic_ptls_openssl.c b/picoquic/picoquic_ptls_openssl.c
-index b4a630c7..7c73b553 100644
+index 134632fd..f360cca0 100644
 --- a/picoquic/picoquic_ptls_openssl.c
 +++ b/picoquic/picoquic_ptls_openssl.c
-@@ -428,8 +428,8 @@ void picoquic_ptls_openssl_load(int unload)
+@@ -463,8 +463,8 @@ void picoquic_ptls_openssl_load(int unload)
          (void)aegis_init();
  #endif
  
@@ -413,7 +413,7 @@ index b4a630c7..7c73b553 100644
          picoquic_register_key_exchange_algorithm(&ptls_openssl_secp256r1);
          picoquic_register_hpke_cipher_suite(&picoquic_openssl_hpke_aes128gcmsha256);
          picoquic_register_hpke_cipher_suite(&picoquic_openssl_hpke_aes128gcmsha512);
-@@ -438,7 +438,7 @@ void picoquic_ptls_openssl_load(int unload)
+@@ -473,7 +473,7 @@ void picoquic_ptls_openssl_load(int unload)
          picoquic_register_hpke_kem(&picoquic_openssl_hpke_kem_p384sha384);
  
  #ifdef PTLS_OPENSSL_HAVE_CHACHA20_POLY1305
@@ -422,7 +422,7 @@ index b4a630c7..7c73b553 100644
          picoquic_register_key_exchange_algorithm(&ptls_openssl_x25519);
          picoquic_register_hpke_cipher_suite(&picoquic_openssl_hpke_chacha20poly1305sha256);
          picoquic_register_hpke_kem(&picoquic_openssl_hpke_kem_x25519sha256);
-@@ -461,8 +461,8 @@ void picoquic_ptls_openssl_load(int unload)
+@@ -496,8 +496,8 @@ void picoquic_ptls_openssl_load(int unload)
  #endif
  
  #ifdef PTLS_HAVE_AEGIS
@@ -434,10 +434,10 @@ index b4a630c7..7c73b553 100644
          picoquic_register_tls_key_provider_fn(
              set_openssl_private_key_from_key_file,
 diff --git a/picoquic/quicctx.c b/picoquic/quicctx.c
-index 03497570..9e7aad5a 100644
+index 4659c65f..8a05fffa 100644
 --- a/picoquic/quicctx.c
 +++ b/picoquic/quicctx.c
-@@ -1199,13 +1199,11 @@ void picoquic_free(picoquic_quic_t* quic)
+@@ -1189,13 +1189,11 @@ void picoquic_free(picoquic_quic_t* quic)
      }
  }
  
@@ -455,7 +455,7 @@ index 03497570..9e7aad5a 100644
  }
  
  void picoquic_set_null_verifier(picoquic_quic_t* quic) {
-@@ -4142,7 +4140,7 @@ picoquic_cnx_t* picoquic_create_cnx_internal(picoquic_quic_t* quic,
+@@ -4428,7 +4426,7 @@ picoquic_cnx_t* picoquic_create_cnx_internal(picoquic_quic_t* quic,
          if (initial_aead_dec != NULL && initial_pn_dec != NULL) {
              cnx->crypto_context[picoquic_epoch_initial].aead_decrypt = initial_aead_dec;
              cnx->crypto_context[picoquic_epoch_initial].pn_dec = initial_pn_dec;
@@ -465,7 +465,7 @@ index 03497570..9e7aad5a 100644
                  &cnx->crypto_context[picoquic_epoch_initial].aead_encrypt,
                  &cnx->crypto_context[picoquic_epoch_initial].pn_enc) != 0) {
 diff --git a/picoquic/tls_api.c b/picoquic/tls_api.c
-index 52c2d40b..7fcdc759 100644
+index 53006bff..2e1f7ad8 100644
 --- a/picoquic/tls_api.c
 +++ b/picoquic/tls_api.c
 @@ -44,6 +44,10 @@
@@ -479,7 +479,7 @@ index 52c2d40b..7fcdc759 100644
  #endif
  
  #include <stddef.h>
-@@ -102,7 +106,7 @@ static void picoquic_free_log_event_ctx(ptls_context_t* ctx);
+@@ -141,7 +145,7 @@ static void picoquic_free_log_event_ctx(ptls_context_t* ctx);
  
  #ifdef CRYPTO_PROVIDERS_REGION
  
@@ -488,7 +488,7 @@ index 52c2d40b..7fcdc759 100644
  
  ptls_key_exchange_algorithm_t* picoquic_key_exchanges[PICOQUIC_KEY_EXCHANGES_NB_MAX + 1] = { 0 };
  ptls_key_exchange_algorithm_t* picoquic_key_exchange_secp256r1[2] = { 0 };
-@@ -155,6 +159,9 @@ size_t nb_picoquic_key_exchanges_default_order = sizeof(picoquic_key_exchanges_d
+@@ -194,6 +198,9 @@ size_t nb_picoquic_key_exchanges_default_order = sizeof(picoquic_key_exchanges_d
  void picoquic_mbedtls_load(int unload);
  void picoquic_mbedtls_log_version(picoquic_cnx_t* cnx);
  #endif
@@ -498,7 +498,7 @@ index 52c2d40b..7fcdc759 100644
  /* void picoquic_bcrypt_load(int unload); */
  #ifndef PTLS_WITHOUT_OPENSSL
  void picoquic_ptls_openssl_load(int unload);
-@@ -190,6 +197,16 @@ void picoquic_tls_api_init_providers(int unload)
+@@ -229,6 +236,16 @@ void picoquic_tls_api_init_providers(int unload)
      }
  #endif
      // picoquic_bcrypt_load(unload);
@@ -515,7 +515,7 @@ index 52c2d40b..7fcdc759 100644
  
  #ifdef PICOQUIC_WITH_MBEDTLS
      if ((tls_api_init_flags & TLS_API_INIT_FLAGS_NO_MBEDTLS) == 0) {
-@@ -202,7 +219,7 @@ void picoquic_tls_api_init_providers(int unload)
+@@ -241,7 +258,7 @@ void picoquic_tls_api_init_providers(int unload)
  
  static void picoquic_tls_api_zero(void)
  {
@@ -524,7 +524,7 @@ index 52c2d40b..7fcdc759 100644
      memset((void*)picoquic_key_exchanges, 0, sizeof(picoquic_key_exchanges));
  
      picoquic_set_private_key_from_file_fn = NULL;
-@@ -232,6 +249,11 @@ void picoquic_tls_api_log_versions(picoquic_cnx_t * cnx)
+@@ -271,6 +288,11 @@ void picoquic_tls_api_log_versions(picoquic_cnx_t * cnx)
      }
  #endif
      // picoquic_bcrypt_load(unload);
@@ -536,7 +536,7 @@ index 52c2d40b..7fcdc759 100644
  
  #ifdef PICOQUIC_WITH_MBEDTLS
      if ((tls_api_init_flags & TLS_API_INIT_FLAGS_NO_MBEDTLS) == 0) {
-@@ -274,13 +296,16 @@ void picoquic_tls_api_reset(uint64_t init_flags)
+@@ -313,13 +335,16 @@ void picoquic_tls_api_reset(uint64_t init_flags)
  /* Registration of ciphersuites.
   * This API is called by crypto providers to register available cipher suites.
   */
@@ -557,7 +557,7 @@ index 52c2d40b..7fcdc759 100644
              break;
          }
      }
-@@ -548,16 +573,23 @@ static ptls_cipher_algorithm_t* picoquic_get_header_protection_cipher(ptls_ciphe
+@@ -705,16 +730,23 @@ static ptls_cipher_context_t* picoquic_hp_cipher_new(ptls_cipher_suite_t* cipher
  }
  
  /* List of cipher suites that are suitable for this context */
@@ -585,7 +585,7 @@ index 52c2d40b..7fcdc759 100644
          }
      }
  
-@@ -565,7 +597,7 @@ static int picoquic_set_cipher_suite_list(ptls_cipher_suite_t** selected_suites,
+@@ -722,7 +754,7 @@ static int picoquic_set_cipher_suite_list(ptls_cipher_suite_t** selected_suites,
  }
  
  /* Set the cipher suites */
@@ -594,7 +594,7 @@ index 52c2d40b..7fcdc759 100644
  {
      ptls_cipher_suite_t** selected_suites = (ptls_cipher_suite_t**)malloc(sizeof(ptls_cipher_suite_t*) * (PICOQUIC_SELECTED_CIPHER_SUITES_NB_MAX + 1));
      int nb_suites = 0;
-@@ -580,7 +612,7 @@ static int picoquic_set_cipher_suite_in_ctx(ptls_context_t* ctx, int cipher_suit
+@@ -737,7 +769,7 @@ static int picoquic_set_cipher_suite_in_ctx(ptls_context_t* ctx, int cipher_suit
              free((void*)ctx->cipher_suites);
          }
  
@@ -603,7 +603,7 @@ index 52c2d40b..7fcdc759 100644
  
          if (nb_suites == 0) {
              ctx->cipher_suites = NULL;
-@@ -603,15 +635,15 @@ int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
+@@ -760,15 +792,15 @@ int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
      ptls_context_t* ctx;
      PICOQUIC_THREAD_CHECK(quic);
      ctx = (ptls_context_t*)quic->tls_master_ctx;
@@ -622,7 +622,7 @@ index 52c2d40b..7fcdc759 100644
      if (nb_suites <= 0) {
          cipher = NULL;
      }
-@@ -626,12 +658,17 @@ static ptls_cipher_algorithm_t* picoquic_get_ecb_cipher_by_id(const char* ecb_ci
+@@ -783,12 +815,17 @@ static ptls_cipher_algorithm_t* picoquic_get_ecb_cipher_by_id(const char* ecb_ci
  {
      ptls_cipher_algorithm_t* ecb_cipher = NULL;
  
@@ -645,7 +645,7 @@ index 52c2d40b..7fcdc759 100644
          }
      }
      return ecb_cipher;
-@@ -665,11 +702,11 @@ ptls_hash_algorithm_t* picoquic_get_hash_algorithm_by_name(const char* hash_algo
+@@ -822,11 +859,11 @@ ptls_hash_algorithm_t* picoquic_get_hash_algorithm_by_name(const char* hash_algo
      ptls_hash_algorithm_t* hash = NULL;
  
      for (int i = 0; i < PICOQUIC_CIPHER_SUITES_NB_MAX && hash == NULL; i++) {
@@ -660,7 +660,7 @@ index 52c2d40b..7fcdc759 100644
              break;
          }
      }
-@@ -884,20 +921,20 @@ void picoquic_clear_crypto_errors(void)
+@@ -1063,20 +1100,20 @@ void picoquic_clear_crypto_errors(void)
  
  
  /* Get the AES128GCM+SHA256 cipher suite required for Initial packets */
@@ -687,7 +687,7 @@ index 52c2d40b..7fcdc759 100644
  
      if (cipher != NULL) {
          aead = (void*)(cipher->aead);
-@@ -905,9 +942,9 @@ void* picoquic_get_aes128gcm_v(void)
+@@ -1084,9 +1121,9 @@ void* picoquic_get_aes128gcm_v(void)
      return aead;
  }
  
@@ -699,7 +699,7 @@ index 52c2d40b..7fcdc759 100644
  }
  
  void picoquic_hash_update(uint8_t* input, size_t input_length, void* hash_context) {
-@@ -1529,7 +1566,8 @@ static int picoquic_set_aead_from_secret(void ** v_aead,ptls_cipher_suite_t * ci
+@@ -1688,7 +1725,8 @@ static int picoquic_set_aead_from_secret(void ** v_aead,ptls_cipher_suite_t * ci
      }
  
      if (cipher == NULL) {
@@ -709,7 +709,7 @@ index 52c2d40b..7fcdc759 100644
          ret = PTLS_ERROR_NO_MEMORY;
      }
      else if ((*v_aead = ptls_aead_new(cipher->aead, cipher->hash, is_enc, secret, prefix_label)) == NULL) {
-@@ -1710,13 +1748,13 @@ int picoquic_setup_initial_secrets(
+@@ -1869,13 +1907,13 @@ int picoquic_setup_initial_secrets(
      return ret;
  }
  
@@ -725,7 +725,7 @@ index 52c2d40b..7fcdc759 100644
      if (*cipher == NULL) {
          ret = -1;
      }
-@@ -1741,7 +1779,7 @@ int picoquic_setup_initial_traffic_keys(picoquic_cnx_t* cnx)
+@@ -1900,7 +1938,7 @@ int picoquic_setup_initial_traffic_keys(picoquic_cnx_t* cnx)
      uint8_t server_secret[256];
      uint8_t *secret1, *secret2;
  
@@ -734,7 +734,7 @@ index 52c2d40b..7fcdc759 100644
  
      /* derive the initial keys */
      if (ret == 0) {
-@@ -1763,7 +1801,7 @@ int picoquic_setup_initial_traffic_keys(picoquic_cnx_t* cnx)
+@@ -1922,7 +1960,7 @@ int picoquic_setup_initial_traffic_keys(picoquic_cnx_t* cnx)
      return ret;
  }
  
@@ -743,7 +743,7 @@ index 52c2d40b..7fcdc759 100644
      int is_client, int is_enc, void** aead_ctx, void ** pn_enc_ctx)
  {
      int ret = 0;
-@@ -1775,7 +1813,7 @@ int picoquic_get_initial_aead_context(int version_index, picoquic_connection_id_
+@@ -1934,7 +1972,7 @@ int picoquic_get_initial_aead_context(int version_index, picoquic_connection_id_
      *aead_ctx = NULL;
      *pn_enc_ctx = NULL;
  
@@ -752,7 +752,7 @@ index 52c2d40b..7fcdc759 100644
  
      if (ret == 0) {
          uint8_t* selected_secret;
-@@ -2157,7 +2195,7 @@ static int picoquic_create_ptls_context(picoquic_quic_t* quic,
+@@ -2323,7 +2361,7 @@ static int picoquic_create_ptls_context(picoquic_quic_t* quic,
              picoquic_set_random_provider_in_ctx(ctx);
              ret = picoquic_set_key_exchange_in_ctx(ctx, quic->key_exchange_selected, 0);
              if (ret == 0) {
@@ -761,7 +761,7 @@ index 52c2d40b..7fcdc759 100644
              }
              ctx->send_change_cipher_spec = 0;
              ctx->hkdf_label_prefix__obsolete = NULL;
-@@ -2806,7 +2844,7 @@ void * picoquic_pn_enc_create_for_test(const uint8_t * secret, const char *prefi
+@@ -2989,7 +3027,7 @@ void * picoquic_pn_enc_create_for_test(const uint8_t * secret, const char *prefi
       * rely on some other test having initialized them first. */
      picoquic_tls_api_init();
  
@@ -770,16 +770,16 @@ index 52c2d40b..7fcdc759 100644
  
      (void)picoquic_set_pn_enc_from_secret(&v_pn_enc, cipher, 1, secret, prefix_label);
  
-@@ -2815,7 +2853,7 @@ void * picoquic_pn_enc_create_for_test(const uint8_t * secret, const char *prefi
+@@ -2998,7 +3036,7 @@ void * picoquic_pn_enc_create_for_test(const uint8_t * secret, const char *prefi
  
  void * picoquic_hp_enc_create_for_test(int cipher_suite_id, const uint8_t * hp_key)
  {
 -    ptls_cipher_suite_t* cipher = picoquic_get_cipher_suite_by_id(cipher_suite_id);
 +    ptls_cipher_suite_t* cipher = picoquic_get_cipher_suite_by_id(cipher_suite_id, 0);
-     ptls_cipher_algorithm_t* hp_cipher = picoquic_get_header_protection_cipher(cipher);
  
-     return (hp_cipher == NULL) ? NULL : ptls_cipher_new(hp_cipher, 1, hp_key);
-@@ -2861,7 +2899,7 @@ void * picoquic_setup_test_aead_context(int is_encrypt, const uint8_t * secret,
+     return picoquic_hp_cipher_new(cipher, 1, hp_key);
+ }
+@@ -3043,7 +3081,7 @@ void * picoquic_setup_test_aead_context(int is_encrypt, const uint8_t * secret,
       * rely on some other test having initialized them first. */
      picoquic_tls_api_init();
  
@@ -788,7 +788,7 @@ index 52c2d40b..7fcdc759 100644
  
      (void)picoquic_set_aead_from_secret(&v_aead, cipher, is_encrypt, secret, prefix_label);
  
-@@ -2874,7 +2912,7 @@ static int picoquic_setup_ticket_key_aead_contexts(picoquic_quic_t* quic,
+@@ -3056,7 +3094,7 @@ static int picoquic_setup_ticket_key_aead_contexts(picoquic_quic_t* quic,
  {
      int ret = 0;
      uint8_t temp_secret[256]; /* secret_max */
@@ -797,7 +797,7 @@ index 52c2d40b..7fcdc759 100644
      picoquic_ticket_key_state_t new_key = { 0 };
      uint8_t key_slot = 0;
  
-@@ -3550,7 +3588,7 @@ int picoquic_cid_get_under_mask_ctx(void ** v_cid_enc, const void *secret, const
+@@ -3739,7 +3777,7 @@ int picoquic_cid_get_under_mask_ctx(void ** v_cid_enc, const void *secret, const
  {
      uint8_t cidkey[PTLS_MAX_SECRET_SIZE];
      uint8_t long_secret[PTLS_MAX_DIGEST_SIZE];
@@ -836,10 +836,10 @@ index f068fa36..ebcd980f 100644
  /* AES ECB function used for CID encryption */
  void* picoquic_ecb_create_by_name(int is_enc, const void* ecb_key, char const * alg_name);
 diff --git a/picoquic_t/picoquic_t.c b/picoquic_t/picoquic_t.c
-index 851aa3eb..d790ebf7 100644
+index 1f6447ae..59951b71 100644
 --- a/picoquic_t/picoquic_t.c
 +++ b/picoquic_t/picoquic_t.c
-@@ -245,6 +245,7 @@ static const picoquic_test_def_t test_table[] = {
+@@ -273,6 +273,7 @@ static const picoquic_test_def_t test_table[] = {
      { "pacing", pacing_test },
      { "pacing_repeat", pacing_repeat_test },
      { "packet_names", packet_names_test },
@@ -955,10 +955,10 @@ index 71dc66ef..88602b98 100644
      }
  
 diff --git a/picoquictest/minicrypto_test.c b/picoquictest/minicrypto_test.c
-index 43faf829..7979d582 100644
+index 4aee4f84..81f1920a 100644
 --- a/picoquictest/minicrypto_test.c
 +++ b/picoquictest/minicrypto_test.c
-@@ -111,21 +111,28 @@ int minicrypto_is_last_test(void)
+@@ -114,21 +114,28 @@ int minicrypto_is_last_test(void)
  {
      int ret = 0;
      int expected_aes128gcm_sha256 = 1;
@@ -989,7 +989,7 @@ index 43faf829..7979d582 100644
      actual_set_key = (picoquic_set_private_key_from_file_fn == picoquic_minicrypto_set_key_fn);
      if (using_aes128gcm_sha256 != expected_aes128gcm_sha256) {
          DBG_PRINTF("Wrong aes gcm 128 sha 256. Expected: %s, actual: %s",
-@@ -133,6 +140,12 @@ int minicrypto_is_last_test(void)
+@@ -136,6 +143,12 @@ int minicrypto_is_last_test(void)
              (using_aes128gcm_sha256) ? "minicrypto" : "other");
          ret = -1;
      }
@@ -1084,22 +1084,22 @@ index 00000000..846a8a95
 +}
 +#endif
 diff --git a/picoquictest/picoquictest.h b/picoquictest/picoquictest.h
-index 2f1283ea..af9804e7 100644
+index ca2ad43f..2f6f5480 100644
 --- a/picoquictest/picoquictest.h
 +++ b/picoquictest/picoquictest.h
-@@ -678,6 +678,7 @@ int initial_race_test(void);
+@@ -814,6 +814,7 @@ int initial_race_test(void);
  int pacing_test(void);
  int pacing_repeat_test(void);
  int packet_names_test(void);
 +int picoquic_ptls_fusion_test(void);
  int aegis_cipher_suite_test(void);
  int aegis_hp_vector_test(void);
- int aegis128l_test(void);
+ int hp_aes_test(void);
 diff --git a/picoquictest/tls_api_test.c b/picoquictest/tls_api_test.c
-index 1a90d80f..79271ea0 100644
+index ae6da6da..c0c42f59 100644
 --- a/picoquictest/tls_api_test.c
 +++ b/picoquictest/tls_api_test.c
-@@ -12555,8 +12555,8 @@ static uint16_t tls_api_selected_cipher_suite_id(picoquic_cnx_t* cnx)
+@@ -13661,8 +13661,8 @@ static uint16_t tls_api_selected_cipher_suite_id(picoquic_cnx_t* cnx)
  
  static int aegis_is_available(void)
  {
@@ -1110,7 +1110,71 @@ index 1a90d80f..79271ea0 100644
  }
  
  #ifdef PICOQUIC_WITH_AEGIS
-@@ -12929,7 +12929,7 @@ int aegis_initial_aes_test(void)
+@@ -13832,7 +13832,7 @@ int aegis_hp_vector_test(void)
+ #define HP_AES_TEST_MAX 48
+ 
+ static int hp_aes_compare(ptls_cipher_context_t* hp_ctx, ptls_cipher_context_t* ref_ctx,
+-    const uint8_t* sample, int cipher_suite_id)
++    const uint8_t* sample, int cipher_suite_id, int is_one_block)
+ {
+     int ret = 0;
+     static const size_t lengths[] = { 1, 4, 5, 15, 16, 17, 32, 33, HP_AES_TEST_MAX };
+@@ -13847,7 +13847,7 @@ static int hp_aes_compare(ptls_cipher_context_t* hp_ctx, ptls_cipher_context_t*
+     ptls_cipher_init(ref_ctx, sample);
+     ptls_cipher_encrypt(ref_ctx, ref, clear, sizeof(clear));
+ 
+-    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]) && ret == 0; i++) {
++    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]) && ret == 0 && (!is_one_block || lengths[i] <= 16); i++) {
+         memset(out, 0, sizeof(out));
+         picoquic_pn_encrypt(hp_ctx, sample, out, clear, lengths[i]);
+         if (memcmp(out, ref, lengths[i]) != 0) {
+@@ -13855,7 +13855,7 @@ static int hp_aes_compare(ptls_cipher_context_t* hp_ctx, ptls_cipher_context_t*
+             ret = -1;
+         }
+     }
+-    if (ret == 0) {
++    if (ret == 0 && !is_one_block) {
+         /* Same output if it is produced in several calls. */
+         memset(out, 0, sizeof(out));
+         ptls_cipher_init(hp_ctx, sample);
+@@ -13881,7 +13881,7 @@ static int hp_aes_compare(ptls_cipher_context_t* hp_ctx, ptls_cipher_context_t*
+ static int hp_aes_suite_test(int cipher_suite_id, int is_aes)
+ {
+     int ret = 0;
+-    ptls_cipher_suite_t* suite = (ptls_cipher_suite_t*)picoquic_get_cipher_suite_by_id_v(cipher_suite_id);
++    ptls_cipher_suite_t* suite = (ptls_cipher_suite_t*)picoquic_get_cipher_suite_by_id_v(cipher_suite_id, 0);
+     uint8_t key[PTLS_MAX_SECRET_SIZE];
+     /* Samples: an ordinary one, and counter blocks for which the increment
+      * carries over one byte, eight bytes, and the whole block. */
+@@ -13899,12 +13899,17 @@ static int hp_aes_suite_test(int cipher_suite_id, int is_aes)
+     else {
+         ptls_cipher_context_t* hp_ctx;
+         ptls_cipher_context_t* ref_ctx;
++        ptls_cipher_suite_t* ref_suite;
++        int is_one_block;
+ 
+         for (size_t i = 0; i < sizeof(key); i++) {
+             key[i] = (uint8_t)(0x30 + 7 * i);
+         }
+         hp_ctx = (ptls_cipher_context_t*)picoquic_hp_enc_create_for_test(cipher_suite_id, key);
+-        ref_ctx = ptls_cipher_new(suite->aead->ctr_cipher, 1, key);
++        /* Fusion has no ECB cipher, and its CTR cipher encrypts one block per init: compare that block with the other provider's. */
++        is_one_block = is_aes && suite->aead->ecb_cipher == NULL;
++        ref_suite = (is_one_block) ? (ptls_cipher_suite_t*)picoquic_get_cipher_suite_by_id_v(cipher_suite_id, 1) : suite;
++        ref_ctx = (ref_suite == NULL) ? NULL : ptls_cipher_new(ref_suite->aead->ctr_cipher, 1, key);
+         if (hp_ctx == NULL || ref_ctx == NULL) {
+             DBG_PRINTF("Suite 0x%04x: cannot create the header protection contexts", cipher_suite_id);
+             ret = -1;
+@@ -13920,7 +13925,7 @@ static int hp_aes_suite_test(int cipher_suite_id, int is_aes)
+         }
+         else {
+             for (int i = 0; i < 4 && ret == 0; i++) {
+-                ret = hp_aes_compare(hp_ctx, ref_ctx, samples[i], cipher_suite_id);
++                ret = hp_aes_compare(hp_ctx, ref_ctx, samples[i], cipher_suite_id, is_one_block);
+             }
+         }
+         if (hp_ctx != NULL) {
+@@ -14190,7 +14195,7 @@ int aegis_initial_aes_test(void)
      }
  
      if (ret == 0) {
@@ -1119,7 +1183,7 @@ index 1a90d80f..79271ea0 100644
      }
  
      if (ret == 0) {
-@@ -14056,7 +14056,7 @@ int bad_chello_fill_initial(picoquic_quic_t * quic, uint8_t *buffer, size_t buff
+@@ -15319,7 +15324,7 @@ int bad_chello_fill_initial(picoquic_quic_t * quic, uint8_t *buffer, size_t buff
      }
      if (ret == 0) {
          /* create an encryption context */
@@ -1128,7 +1192,7 @@ index 1a90d80f..79271ea0 100644
              1 /* is_client=1 */, 1 /* is_enc = 1 */, &aead_ctx, &pn_enc_ctx)) == 0) {
              /* encrypt the payload. */
              size_t send_length = picoquic_aead_encrypt_generic(buffer + /* header_length */ header_length,
-@@ -15075,7 +15075,7 @@ int get_tls_errors_test(void)
+@@ -16338,7 +16343,7 @@ int get_tls_errors_test(void)
      if (ret == 0 && picoquic_ecb_create_by_name(0, data, invalid_stuff) != NULL) {
          ret = -1;
      }
@@ -1137,25 +1201,25 @@ index 1a90d80f..79271ea0 100644
          ret = -1;
      }
      if (ret == 0 && picoquic_set_cipher_suite(test_ctx->qserver, invalid_id) == 0) {
-@@ -15085,8 +15085,16 @@ int get_tls_errors_test(void)
+@@ -16348,8 +16353,16 @@ int get_tls_errors_test(void)
          ret = -1;
      }
      if (ret == 0 &&
 -        picoquic_get_cipher_suite_by_id_v(PICOQUIC_AES_128_GCM_SHA256) == NULL) {
 +        picoquic_get_cipher_suite_by_id_v(PICOQUIC_AES_128_GCM_SHA256, 1) == NULL &&
 +        picoquic_get_cipher_suite_by_id_v(PICOQUIC_AES_128_GCM_SHA256, 0) == NULL) {
-         ret = -1;
++        ret = -1;
 +    }
 +    if (ret == 0 &&
 +        picoquic_get_cipher_suite_by_id_v(invalid_id, 1) != NULL) {
-+        ret = -1;
+         ret = -1;
 +    }
 +    if (ret == 0) {
 +
      }
      if (ret == 0) {
          /* Unload the TLS API to force internal errors. */
-@@ -15581,7 +15589,7 @@ static size_t wrong_addr_fill_initial(picoquic_cnx_t* cnx, picoquic_connection_i
+@@ -16844,7 +16857,7 @@ static size_t wrong_addr_fill_initial(picoquic_cnx_t* cnx, picoquic_connection_i
      buffer[header_length] = picoquic_frame_type_ping;
      picoquic_update_payload_length(buffer, pn_offset, header_length - pn_length, buffer_size);
      /* Encrypt with the server side Initial keys derived from the initial CID */

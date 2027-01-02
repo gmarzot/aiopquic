@@ -1,46 +1,15 @@
 diff --git a/picoquic/sockloop.c b/picoquic/sockloop.c
-index 35c925f2..571d3940 100644
+index 356184c9..09ee519e 100644
 --- a/picoquic/sockloop.c
 +++ b/picoquic/sockloop.c
-@@ -2175,7 +2175,17 @@ int picoquic_packet_loop_poll(
- 
-     picoquic_packet_loop_set_fds(poll_list, poll_list_size, s_ctx, nb_sockets, sqmux_ctx, nb_qmux_sockets,
-         thread_ctx, current_time);
-+#if defined(__linux__)
-+    /* ppoll() waits in microseconds instead of the rounded milliseconds. */
-+    struct timespec poll_ts = { 0, 0 };
-+    if (delta_t > 0) {
-+        poll_ts.tv_sec = (time_t)(delta_t / 1000000);
-+        poll_ts.tv_nsec = (long)(delta_t % 1000000) * 1000;
-+    }
-+    ret_poll = ppoll(poll_list, poll_max, (delta_t_ms < 0) ? NULL : &poll_ts, NULL);
-+#else
-     ret_poll = poll(poll_list, poll_max, delta_t_ms);
-+#endif
- 
-     if (received_ecn != NULL) {
-         *received_ecn = 0;
-@@ -3142,12 +3152,17 @@ void* picoquic_packet_loop_v3(void* v_ctx)
-             &addr_from, &addr_to, &if_index_to, &received_ecn,
-             &received_buffer, &action, &socket_rank);
- #elif defined(PICOQUIC_WITH_POLL)
--        /* poll() is millisecond resolution. If picoquic already has send-ready
--         * streams (delta_t < 1ms), skip it and try a nonblocking recv so ACKs
--         * still land while we keep sending. select() does not need this shortcut:
--         * its timeout is a timeval in microseconds, so a sub-millisecond delta_t
--         * is already exact. QMux still needs poll for TCP events. */
--        if (delta_t < 1000 && nb_qmux_sockets == 0) {
-+        /* poll() rounds to milliseconds: when a send is due within 1 ms, skip
-+         * it and try a nonblocking recv so ACKs still land while we keep
-+         * sending. Linux waits with ppoll() in microseconds; a send due now
-+         * polls with a zero timeout, which reads only the ready fds. QMux
-+         * still needs poll for TCP events. */
-+#if defined(__linux__)
-+        const int skip_poll = 0;
-+#else
-+        const int skip_poll = (delta_t < 1000);
-+#endif
-+        if (skip_poll && nb_qmux_sockets == 0) {
-             bytes_recv = picoquic_packet_loop_try_recv(
-                 s_ctx, nb_sockets_available,
-                 &addr_from, &addr_to, &if_index_to, &received_ecn,
+@@ -2204,7 +2204,9 @@ static void picoquic_packet_loop_set_dest_port(struct sockaddr_storage* addr_des
+  * quantum: a late wake up then loses credit and lowers the data rate. The
+  * loop thus only waits for delays that are long compared to that error. */
+ #ifdef PICOQUIC_LOOP_WITH_PPOLL
+-#define PICOQUIC_LOOP_WAIT_MIN 100
++/* aiopquic runs the loop with 1 microsecond of timer slack, so every delay can
++ * be waited for; with a send due now, ppoll() only reads the ready sockets. */
++#define PICOQUIC_LOOP_WAIT_MIN 0
+ #else
+ #define PICOQUIC_LOOP_WAIT_MIN 1000
+ #endif

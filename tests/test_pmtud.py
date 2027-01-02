@@ -372,7 +372,8 @@ async def test_webtransport_reports_send_mtu(policy, expect):
         async with connect_webtransport("127.0.0.1", port, "/wt", sni=SNI,
                                         ca_file=CA_FILE,
                                         configuration=_wt_cfg(True, policy)) as wt:
-            assert wt.path_quality()["send_mtu"] == START
+            # Under "required" the first probe may be acked by now.
+            assert wt.path_quality()["send_mtu"] in (START, expect)
             await _eventually(lambda: bool(sessions))
             if expect == START:
                 sid = await wt.create_stream(bidir=False)
