@@ -2,6 +2,8 @@
 
 ## v0.8.1 (unreleased)
 
+- Memory follows the streams in use: freed stream buffers are kept for the next streams, no more than are in use, and the rest go back to the system. They stayed resident, so a relay with viewers coming and going grew to several times the memory it used.
+
 ## v0.8.0
 
 ### Breaking changes
