@@ -84,8 +84,7 @@
  * drops to/below this fraction while a Python writer has armed
  * tx_event_ring_drain_pending. 50% leaves the producer half-empty
  * headroom on wake. Overridable via AIOPQUIC_TX_RING_WAKE_PCT
- * env var at ctx_create time. (Temporarily reverted from 75%
- * while investigating control-stream delivery regression.) */
+ * env var at ctx_create time. */
 #define AIOPQUIC_TX_RING_WAKE_PCT_DEFAULT 50
 
 /* A worker that planned and slept a wait at least this long, then wakes
@@ -493,34 +492,28 @@ typedef struct {
     uint64_t        cnt_loop_cb;                   /* worker loop callbacks: moves while the worker runs */
     uint64_t        last_tx_event_ring_arm_ns;           /* CLOCK_MONOTONIC of last arm */
     uint64_t        last_tx_event_ring_fire_ns;          /* CLOCK_MONOTONIC of last fire */
-    /* RX flow-control observability (added 2026-05-25). Drain side
-     * (asyncio) pushes OPEN_FLOW_CONTROL events; worker handles them.
-     * cnt_fc_credit_pushed must equal cnt_fc_credit_handled + cnt_fc_credit_dropped
-     * in steady state — otherwise events are leaking on the worker side. */
+    /* RX flow control: asyncio pushes OPEN_FLOW_CONTROL events, the
+     * worker handles them. With the ring empty, pushed equals handled
+     * plus cnt_sc_destroy_fc_credit_dead_cnx; dropped were never pushed. */
     uint64_t        cnt_fc_credit_pushed;          /* asyncio push of SPSC_EVT_TX_OPEN_FLOW_CONTROL */
     uint64_t        cnt_fc_credit_handled;         /* worker processed SPSC_EVT_TX_OPEN_FLOW_CONTROL */
     uint64_t        cnt_fc_credit_dropped;         /* push failed (tx_event_ring full) */
-    /* WT-side sc/link leak diagnostic. Incremented when
-     * picohttp_callback_free fires with a non-NULL link but
-     * stream_ctx->path_callback_ctx no longer matches — the
-     * "skipped cleanup" path that may correlate with the May-23
-     * sub-side sc retention. Zero in healthy steady-state; growth
-     * rate = sc leak rate per cnx. */
+    /* picohttp_callback_free calls whose link no longer matches
+     * stream_ctx->path_callback_ctx, so its cleanup was skipped.
+     * Growth points to leaked links and scs. */
     uint64_t        cnt_wt_callback_free_skipped;
-    /* Per-site sc create/ref/destroy counters (added 2026-06-06).
-     * Invariant: Σ create + Σ ref == Σ destroy at process end.
-     * Per-site imbalance localizes the May-23 sub-side retention. */
-    uint64_t        cnt_sc_create_raw_quic;         /* callback.h ~803 first-touch */
-    uint64_t        cnt_sc_create_wt_link;          /* h3wt_callback.h ~163 link create */
-    uint64_t        cnt_sc_ref_fc_credit;           /* callback.h ~440 FC credit push ref */
+    /* sc create, ref and destroy counts per site, to localize a leak. */
+    uint64_t        cnt_sc_create_raw_quic;         /* first event of a stream */
+    uint64_t        cnt_sc_create_wt_link;          /* link create */
+    uint64_t        cnt_sc_ref_fc_credit;           /* FC credit push ref */
     /* No total "cnt_sc_destroy_wt_link" — accessing link->session inside
      * aiopquic_wt_stream_link_destroy is a UAF on shutdown (session freed
      * before all LINK_RELEASE events drain). The split counters below are
      * incremented at call sites where session validity is guaranteed. */
     uint64_t        cnt_sc_destroy_wt_link_callback_free; /* via picohttp_callback_free cleanup */
-    uint64_t        cnt_sc_destroy_wt_link_close_walker;  /* via session-close walker sweep */
-    uint64_t        cnt_sc_destroy_fc_credit_pushfail; /* callback.h ~464 push-fail unref */
-    uint64_t        cnt_sc_destroy_fc_credit_worker;   /* callback.h ~1114 worker unref */
+    uint64_t        cnt_sc_destroy_wt_link_close_walker;  /* not incremented: always 0 */
+    uint64_t        cnt_sc_destroy_fc_credit_pushfail; /* push-fail unref */
+    uint64_t        cnt_sc_destroy_fc_credit_worker;   /* worker unref */
     /* QUIC keep-alive interval (microseconds). 0 = disabled. Applied
      * per-cnx by the worker thread at the ready callback via
      * picoquic_enable_keep_alive — PING frames hold an otherwise-quiet
@@ -2552,23 +2545,16 @@ static int aiopquic_stream_cb(picoquic_cnx_t* cnx,
                  * counter dump can tell idle from productive cycles. */
                 ctx->cnt_prepare_to_send_empty++;
             }
-            /* No sender-side STREAM_DESTROY here: picoquic may still
-             * callback with stream_ctx=sc after our FIN (retransmit
-             * / ACK), so early destroy is a UAF. Deferred to 0.3.6. */
+            /* No STREAM_DESTROY after our FIN: picoquic may still call
+             * back with this sc (retransmit, ACK) until
+             * picoquic_callback_stream_released, which retires it. */
             /* Edge-trigger TX backpressure: take the drain arm a full
              * send, a byte budget or a parked writer's need set, and
              * emit one SPSC event when it is due; a need the ring
              * cannot meet yet is put back. Only the taker pushes.
              *
-             * Hoisted OUTSIDE the to_send > 0 guard: prepare_to_send
-             * may legitimately arrive with to_send == 0 (sc->tx drained
-             * by a prior call, picoquic still calling us to ask) yet
-             * the writer's "wait for sc->tx room" precondition is in
-             * fact satisfied (avail == 0 means maximum room). Keeping
-             * the fire inside the guard caused a deterministic miss
-             * after the LAST drain emptied sc->tx — pending stayed
-             * at 1 forever, sc_event never fired. Mirrors the WT
-             * fix at h3wt_callback.h. */
+             * Also when to_send == 0: an earlier call may have emptied
+             * sc->tx, and the writer waiting for room must still wake. */
             uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
             if (drain_armed != 0
                     && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {

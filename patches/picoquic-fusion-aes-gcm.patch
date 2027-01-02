@@ -28,11 +28,13 @@ index 6db2c15f..686da6c0 100644
      if(WITH_AEGIS)
          FetchContent_Declare(picotls
              GIT_REPOSITORY      https://github.com/h2o/picotls.git
-@@ -409,6 +408,16 @@ int main(void)
+@@ -409,6 +408,18 @@ int main(void)
      list(APPEND PICOQUIC_CRYPTO_EXTRA_LIBRARIES ${AEGIS_LIBRARIES})
  endif()
  
-+# AES-GCM from picotls Fusion, chosen at run time if the CPU supports it. Its vectored and streaming encrypt calls are unimplemented; QUIC uses neither.
++# Fusion AES-GCM protects QUIC packets. Its TLS record entry points (do_encrypt_v and the
++# streaming do_encrypt_init/update/final) are unimplemented in picotls, so QMUX over TLS
++# records does not work with it. Off by default; aiopquic's build.sh turns it on for x86_64.
 +OPTION(PTLS_WITH_FUSION "build 'fusion' AES-GCM engine" OFF)
 +if(PTLS_WITH_FUSION)
 +    message(STATUS "PTLS Fusion is enabled")

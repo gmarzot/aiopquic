@@ -432,7 +432,7 @@ class WebTransportSession:
             raise WebTransportError("WT stream create rejected")
         return sid
 
-    def create_stream_nowait(self, bidir: bool = False, *,
+    def create_stream_nowait(self, bidir: bool = True, *,
                              initial: bytes = b"", end_stream: bool = False,
                              priority: int | None = None,
                              chain: int | None = None,
@@ -441,7 +441,8 @@ class WebTransportSession:
         """create_stream() without waiting for the stream id: True once
         the create is submitted, False, with nothing submitted, when it
         would have to wait. on_created(stream_id) runs when the id
-        arrives, with 0 for a refused create."""
+        arrives, with 0 for a refused create. An initial write larger than
+        the stream's ring also returns False, each time."""
         if self.session_closed or not self.session_ready:
             return False
         if len(initial) > self.stream_ring_cap:
@@ -1083,10 +1084,7 @@ class WebTransportSession:
         # session_closed and returns cleanly.
         for tx_ev in self._stream_tx_drain_events.values():
             tx_ev.set()
-        ring_ev = getattr(self._transport,
-                            '_tx_event_ring_drain_event', None)
-        if ring_ev is not None:
-            ring_ev.set()
+        self._transport.tx_event_ring_drain_event.set()
         # Inbox queues are only popped on per-stream STREAM_DESTROY, so
         # without this every stream that arrived leaks its asyncio.Queue
         # and any undrained payload keeps a Cython chunk alive.
@@ -1117,13 +1115,18 @@ class WebTransportSession:
 
     async def _retry_push(self, push, what: str) -> None:
         ring_ev = self._transport.tx_event_ring_drain_event
-        for _ in range(3):
+        # Closes of other sessions set the event too: a wake that finds the
+        # ring still full is not a failed try.
+        tries = 0
+        while tries < 3:
             ring_ev.clear()
             if self._transport.arm_tx_event_ring_drain_pending():
                 try:
                     await asyncio.wait_for(ring_ev.wait(), 1.0)
                 except asyncio.TimeoutError:
-                    pass
+                    tries += 1
+            else:
+                tries += 1
             try:
                 push()
                 return
@@ -1197,9 +1200,18 @@ class WebTransportSession:
         """Yield non-stream events: SessionDraining, NewStream,
         Datagram, etc., ending with the session's close. Stream data is
         delivered via receive_stream_data(stream_id) on demand."""
-        while not self._session_closed.is_set():
-            ev = await self._event_queue.get()
+        while True:
+            if self._session_closed.is_set():
+                # No event is sure to follow: take what is queued, never wait.
+                try:
+                    ev = self._event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+            else:
+                ev = await self._event_queue.get()
             yield ev
+            if isinstance(ev, WebTransportSessionClosed):
+                return
 
     # --- internal: dispatcher hook ------------------------------------
 

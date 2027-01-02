@@ -255,7 +255,7 @@ Counter signature: `*_arms = 0`, `rx_event_drops = 0`,
   unreplenished window; bytes bounded at `ring × live streams`,
   events at one per stream.
 - **The wire itself**: CC (cwnd/pacing) governs between the two —
-  visible in `path_quality` (`cwin`, `bytes_in_flight`, `pacing`),
+  visible in `path_quality` (`cwin`, `bytes_in_transit`, `pacing_rate`),
   not in any aiopquic queue. On loopback, BBR's max-filter reads
   bursty CPU service as high bandwidth; cwnd, not pacing, is the real
   governor there.
