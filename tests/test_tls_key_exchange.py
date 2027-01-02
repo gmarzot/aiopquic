@@ -50,11 +50,12 @@ def _first_flight_crypto_bytes(qlog_dir) -> int:
     text = re.sub(r'"version_negotiation": ("chosen": [^}]*})',
                   r'"version_negotiation": {\1', text)
     total = 0
-    for _t, _cat, name, data in json.loads(text)["traces"][0]["events"]:
+    for ev in json.loads(text)["traces"][0]["events"]:
+        name, data = ev["name"].removeprefix("quic:"), ev["data"]
         if name == "packet_received":
             break
         if name == "packet_sent":
-            total += sum(fr.get("length", 0) for fr in data.get("frames", [])
+            total += sum(fr.get("raw", {}).get("length", 0) for fr in data.get("frames", [])
                          if fr.get("frame_type") == "crypto")
     return total
 

@@ -54,16 +54,17 @@ def _server_events(qlog_dir):
     text = re.sub(r'"version_negotiation": ("chosen": [^}]*})',
                   r'"version_negotiation": {\1', text)
     events = json.loads(text)["traces"][0]["events"]
-    t0 = events[0][0]
+    t0 = events[0]["time"]
     out = []
-    for t, _cat, name, data in events:
+    for ev in events:
+        t, name, data = ev["time"], ev["name"].removeprefix("quic:"), ev["data"]
         if name not in ("packet_received", "packet_sent"):
             continue
         for fr in data.get("frames", []):
             ft = fr.get("frame_type")
-            if (ft == "stream" and fr.get("id") == 0) or ft in (
+            if (ft == "stream" and fr.get("stream_id") == 0) or ft in (
                     "connection_close", "application_close"):
-                out.append(((t - t0) / 1000.0, name, fr))
+                out.append((t - t0, name, fr))
     return out
 
 

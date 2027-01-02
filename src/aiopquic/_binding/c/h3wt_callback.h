@@ -139,10 +139,16 @@ typedef struct st_aiopquic_wt_stream_link_t {
  * open (client) or on CONNECT arrival (server); freed on session-closed
  * event after Python releases its reference. kind tag MUST be first.
  */
+/* Lengths a session's copies of the CONNECT's header values are cut at. */
+#define AIOPQUIC_WT_AUTHORITY_MAX 512
+#define AIOPQUIC_WT_ORIGIN_MAX    512
+#define AIOPQUIC_WT_PATH_MAX      1024
+
 struct st_aiopquic_wt_session_t {
     uint32_t                      kind;            /* AIOPQUIC_WT_CTX_SESSION */
     aiopquic_ctx_t*               bridge;          /* shared rx/tx rings + eventfd */
     picoquic_cnx_t*               cnx;             /* per-session QUIC cnx */
+    void*                         cnx_handle;      /* its handle, NULL with cnx */
     h3zero_callback_ctx_t*        h3_ctx;          /* picoquic-owned H3 ctx */
     h3zero_stream_ctx_t*          control_stream;  /* picoquic-owned control stream ctx */
     uint64_t                      control_stream_id;
@@ -154,6 +160,13 @@ struct st_aiopquic_wt_session_t {
     uint64_t                      close_deadline;  /* quic time to close the cnx, 0 = none */
     int                           cleanup_done;    /* the session's stream resets are queued */
     char*                         wt_protocol;     /* negotiated WT subprotocol (owned copy), NULL if none */
+    /* Server session: what the client sent; NULL for what it did not. Set
+     * before NEW_SESSION, then constant. */
+    aiopquic_bytes_t*             client_sni;
+    aiopquic_bytes_t*             client_authority;
+    aiopquic_bytes_t*             client_path;
+    aiopquic_bytes_t*             client_origin;
+    aiopquic_bytes_t*             client_protocols; /* WT-Available-Protocols, a list of names */
     /* AIOPQUIC_WT_CONNECT_AUTO: the CONNECT arguments, kept for its one
      * "webtransport-h3" retry. connect_authority == NULL: no retry left. */
     char*                         connect_authority;
@@ -293,6 +306,33 @@ static int aiopquic_wt_select_protocol(h3zero_stream_ctx_t* st,
     return AIOPQUIC_WT_PROTO_NO_MATCH;
 }
 
+/* Copy what the client sent in its ClientHello and its CONNECT: h3zero
+ * frees the header with the stream. */
+static void aiopquic_wt_keep_client_info(aiopquic_wt_session_t* s,
+                                         picoquic_cnx_t* cnx,
+                                         const h3zero_header_parts_t* h) {
+    const char* sni = picoquic_tls_get_sni(cnx);
+    s->client_sni = aiopquic_bytes_dup(sni, sni != NULL ? strlen(sni) : 0,
+                                       AIOPQUIC_SNI_MAX);
+    s->client_authority = aiopquic_bytes_dup(h->authority, h->authority_length,
+                                             AIOPQUIC_WT_AUTHORITY_MAX);
+    s->client_path = aiopquic_bytes_dup(h->path, h->path_length,
+                                        AIOPQUIC_WT_PATH_MAX);
+    s->client_origin = aiopquic_bytes_dup(h->origin, h->origin_length,
+                                          AIOPQUIC_WT_ORIGIN_MAX);
+    if (h->wt_available_protocols == NULL) return;
+    uint8_t names[AIOPQUIC_NAMES_MAX];
+    size_t used = 0;
+    const char* p = (const char*)h->wt_available_protocols;
+    const char* end = p + h->wt_available_protocols_length;
+    const char* item;
+    size_t len;
+    while ((p = aiopquic_wt_list_next(p, end, &item, &len)) != NULL) {
+        if (len > 0 && !aiopquic_names_add(names, &used, item, len)) break;
+    }
+    s->client_protocols = aiopquic_bytes_dup(names, used, sizeof(names));
+}
+
 static inline aiopquic_wt_session_t* aiopquic_wt_session_create(
         aiopquic_ctx_t* bridge) {
     aiopquic_wt_session_t* s =
@@ -320,6 +360,11 @@ static inline void aiopquic_wt_session_destroy(aiopquic_wt_session_t* s) {
     }
     picowt_release_capsule(&s->capsule);
     free(s->wt_protocol);  /* free(NULL) is a no-op when unnegotiated */
+    free(s->client_sni);
+    free(s->client_authority);
+    free(s->client_path);
+    free(s->client_origin);
+    free(s->client_protocols);
     aiopquic_wt_drop_retry(s);
     s->kind = 0;  /* clear canary so post-free dispatch fails fast */
     free(s);
@@ -448,7 +493,7 @@ static inline void aiopquic_wt_push_event_with_sc(
     spsc_entry_t entry = {0};
     entry.event_type = event_type;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;     /* session ptr for asyncio routing */
     entry.data_buf = sc;      /* borrowed; freed by link_destroy */
     entry.data_length = 0;    /* sentinel: do not free on pop */
@@ -476,7 +521,7 @@ static inline void aiopquic_wt_push_event(
     entry.event_type = event_type;
     entry.stream_id = stream_id;
     entry.error_code = error_code;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;       /* session ptr for demux */
     if (aiopquic_rx_push(s->bridge, &entry, data, data_len) != 0
             && event_type == SPSC_EVT_WT_STREAM_DATA) {
@@ -501,7 +546,7 @@ static inline void aiopquic_wt_push_close(
     entry.stream_id = s->control_stream_id;
     entry.error_code = error_code;
     entry.is_fin = source;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     (void)aiopquic_rx_push(s->bridge, &entry, (const uint8_t*)reason,
                            reason ? (uint32_t)strlen(reason) : 0);
@@ -519,7 +564,7 @@ static inline void aiopquic_wt_push_new_stream(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_NEW_STREAM;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = sc;     /* BORROWED */
     entry.data_length = 0;   /* sentinel: do not free on pop */
@@ -551,7 +596,7 @@ static inline int aiopquic_wt_push_stream_destroy(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_STREAM_DESTROY;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;  /* session ptr for asyncio routing */
     /* Out of memory is the only failure; the caller then skips the
      * paired link_release, since Python's dict would still map the
@@ -566,7 +611,7 @@ static inline void aiopquic_wt_push_link_release(
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_STREAM_LINK_RELEASE;
     entry.stream_id = stream_id;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = link;
     entry.data_length = 0;
@@ -589,7 +634,7 @@ static inline void aiopquic_wt_push_stream_created(
     entry.event_type = SPSC_EVT_WT_STREAM_CREATED;
     entry.stream_id = stream_id;
     entry.error_code = error_code;
-    entry.cnx = s->cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     entry.data_buf = sc;     /* BORROWED, NULL on error */
     entry.data_length = 0;
@@ -720,6 +765,7 @@ static int aiopquic_wt_cnx_cb(picoquic_cnx_t* cnx, uint64_t stream_id,
                                        ? reason : NULL, source);
             } else {
                 s->cnx = NULL;
+                s->cnx_handle = NULL;
                 s->h3_ctx = NULL;
                 s->control_stream = NULL;
             }
@@ -844,11 +890,13 @@ static int aiopquic_wt_path_callback(
         aiopquic_wt_log_cnxid("client-cnx-ready", cnx, UINT64_MAX);
         {
             /* The handshake-time state asyncio needs rides with READY. */
-            aiopquic_cnx_snapshot_t snap;
-            aiopquic_cnx_snapshot_fill(cnx, &snap);
+            aiopquic_cnx_first_t first;
+            uint32_t snap_len;
+            const uint8_t* snap_buf =
+                aiopquic_cnx_snapshot_first(s->bridge, cnx, &first, &snap_len);
             aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_READY,
                                     s->control_stream_id, 0,
-                                    (const uint8_t*)&snap, sizeof(snap));
+                                    snap_buf, snap_len);
         }
         break;
 
@@ -1046,10 +1094,16 @@ static int aiopquic_wt_path_callback(
         int is_fin = (fin_after && !sc->tx_reset_pending
                       && to_send == avail) ? 1 : 0;
         int still_active = (sendable > to_send) ? 1 : 0;
+        if (!still_active && !is_fin
+                && aiopquic_stream_ctx_tx_park(sc, to_send, fin_after)) {
+            still_active = 1;
+            s->bridge->cnt_tx_park_kept_active++;
+        }
         uint8_t* buf = picoquic_provide_stream_data_buffer(
             bytes, to_send, is_fin, still_active);
         if (buf && to_send > 0) {
             aiopquic_stream_buf_pop(sb, buf, to_send);
+            s->bridge->worker_prepare_to_send_pulled_bytes += to_send;
             aiopquic_tx_data_bytes_pulled_add(to_send);
             if (aiopquic_wt_debug_enabled()) {
                 fprintf(stderr, "[wt-debug] provide sid=%llu len=%u "
@@ -1064,31 +1118,34 @@ static int aiopquic_wt_path_callback(
                 fflush(stderr);
             }
         }
-        /* Edge-trigger TX backpressure: if a Python writer was
-         * blocked (set tx_drain_pending=1 after seeing sc->tx full),
-         * CAS-clear and emit one SPSC_EVT_STREAM_TX_DRAINED so it
-         * wakes and retries. Hoisted OUTSIDE the to_send>0 guard so
+        /* Edge-trigger TX backpressure: take the drain arm and emit
+         * one SPSC_EVT_STREAM_TX_DRAINED when it is due, as the raw
+         * prepare_to_send path does. Hoisted OUTSIDE the to_send>0 guard so
          * a zero-byte provide_data still wakes the writer when the
          * ring genuinely drained via concurrent path (defensive vs
-         * picoquic window-math edge cases). Single-shot per arm —
-         * only the CAS winner pushes. */
+         * picoquic window-math edge cases). Only the taker pushes. */
         {
-            if (aiopquic_stream_ctx_tx_drain_take(sc)) {
+            uint32_t drain_armed = aiopquic_stream_ctx_tx_drain_take(sc);
+            if (drain_armed != 0
+                    && aiopquic_stream_ctx_tx_drain_due(sc, sb, drain_armed)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_STREAM_TX_DRAINED;
                 drain_entry.stream_id = sid;
-                drain_entry.cnx = s->cnx;
+                drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;
-                if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
+                if (!aiopquic_drain_push_fault(s->bridge, drain_armed)
+                        && aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) == 0) {
                     sc->cnt_drain_fires++;
                     sc->last_drain_fire_ns = aiopquic_now_ns();
                 } else {
                     sc->cnt_drain_dropped++;
-                    atomic_store_explicit(
-                        &sc->tx_drain_pending, 1,
-                        memory_order_release);
+                    aiopquic_drain_owe(s->bridge, sc, &drain_entry);
                 }
             }
+        }
+        if (sc->chain != NULL) {
+            aiopquic_chain_pulled(s->bridge, sc, to_send > 0 || is_fin, is_fin,
+                                  still_active);
         }
         /* On FIN we don't free the link here — picoquic still owns
          * the stream until h3zero fires picohttp_callback_free. */
@@ -1134,7 +1191,7 @@ static int aiopquic_wt_path_callback(
             if (aiopquic_dgram_buf_drain_take(db)) {
                 spsc_entry_t drain_entry = {0};
                 drain_entry.event_type = SPSC_EVT_DATAGRAM_TX_DRAINED;
-                drain_entry.cnx = cnx;
+                drain_entry.cnx = s->cnx_handle;
                 drain_entry.stream_ctx = s;  /* session ptr for routing */
                 if (aiopquic_rx_push(s->bridge, &drain_entry, NULL, 0) != 0) {
                     atomic_store_explicit(&db->drain_pending, 1,
@@ -1213,6 +1270,7 @@ static int aiopquic_wt_path_callback(
          * splay tree. Per-stream picohttp_callback_free uses its local
          * stream_ctx arg, not s->h3_ctx, so link release is unaffected. */
         s->cnx = NULL;
+        s->cnx_handle = NULL;
         s->h3_ctx = NULL;
         s->control_stream = NULL;
         break;
@@ -1241,12 +1299,20 @@ static int aiopquic_wt_path_callback(
         /* h3zero frees CONNECT once both FINs are done, possibly while
          * the session lives; the cached pointer must not outlive it. */
         if (is_control && stream_ctx == s->control_stream) {
+            /* h3zero counts the session until told; a second CONNECT on
+             * the connection would get 501. */
+            if (s->h3_ctx != NULL) {
+                picowt_uncount_session(s->h3_ctx, stream_ctx);
+            }
             s->control_stream = NULL;
             s->bridge->cnt_wt_control_released++;
         }
         if (link && stream_ctx
                 && stream_ctx->path_callback_ctx == link) {
             stream_ctx->path_callback_ctx = NULL;
+            if (link->sc && link->sc->chain != NULL) {
+                (void)aiopquic_chain_leave(s->bridge, link->sc);
+            }
             /* Order: STREAM_DESTROY first (Python dict cleanup),
              * then LINK_RELEASE (link + sc ref drop). FIFO on the
              * SPSC ring preserves this ordering at the consumer.
@@ -1261,9 +1327,8 @@ static int aiopquic_wt_path_callback(
                 aiopquic_wt_push_link_release(s, sid, link);
             }
         } else if (link) {
-            /* Diagnostic: cleanup skipped despite a link being
-             * provided via path_app_ctx. Tracks the leak signature
-             * for the May-23 sub-side retention investigation. */
+            /* The link no longer matches path_callback_ctx: its
+             * cleanup is skipped and counted. */
             s->bridge->cnt_wt_callback_free_skipped++;
             if (aiopquic_wt_diag_enabled()) {
                 fprintf(stderr,
@@ -1338,9 +1403,12 @@ static int aiopquic_wt_server_path_callback(
         }
     }
 
+    void* handle = aiopquic_cnx_handle(bridge, cnx);
+    if (!handle) return -1;
     aiopquic_wt_session_t* s = aiopquic_wt_session_create(bridge);
     if (!s) return -1;
     s->cnx = cnx;
+    s->cnx_handle = handle;
     s->h3_ctx = h3_ctx;
     s->control_stream = stream_ctx;
     s->control_stream_id = stream_ctx->stream_id;
@@ -1359,6 +1427,8 @@ static int aiopquic_wt_server_path_callback(
             aiopquic_wt_strdup(stream_ctx->ps.stream_state.wt_protocol);
     }
 
+    aiopquic_wt_keep_client_info(s, cnx, &stream_ctx->ps.stream_state.header);
+
     stream_ctx->path_callback = aiopquic_wt_path_callback;
     stream_ctx->path_callback_ctx = s;
 
@@ -1368,18 +1438,20 @@ static int aiopquic_wt_server_path_callback(
 
     {
         /* Cached ahead of NEW_SESSION, so the accepted session has it. */
-        aiopquic_cnx_snapshot_t snap;
-        aiopquic_cnx_snapshot_fill(cnx, &snap);
+        aiopquic_cnx_first_t first;
+        uint32_t snap_len;
+        const uint8_t* snap_buf =
+            aiopquic_cnx_snapshot_first(bridge, cnx, &first, &snap_len);
         spsc_entry_t se = {0};
         se.event_type = SPSC_EVT_CNX_SNAPSHOT;
-        se.cnx = cnx;
-        (void)aiopquic_rx_push(bridge, &se, (const uint8_t*)&snap, sizeof(snap));
+        se.cnx = s->cnx_handle;
+        (void)aiopquic_rx_push(bridge, &se, snap_buf, snap_len);
     }
 
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_WT_NEW_SESSION;
     entry.stream_id = s->control_stream_id;
-    entry.cnx = cnx;
+    entry.cnx = s->cnx_handle;
     entry.stream_ctx = s;
     (void)aiopquic_rx_push(bridge, &entry, path_bytes, (uint32_t)path_len);
     return 0;
@@ -1406,6 +1478,32 @@ static int aiopquic_wt_reset_stream(picoquic_cnx_t* cnx,
 static void aiopquic_wt_stream_reattach(picoquic_cnx_t* cnx,
                                         h3zero_stream_ctx_t* st) {
     (void)picoquic_set_app_stream_ctx(cnx, st->stream_id, st);
+}
+
+/* §6: end a session's stream with WT_SESSION_GONE: reset its send side,
+ * keeping the header of one we opened, and stop reading its receive side;
+ * a uni stream has only one side. */
+static void aiopquic_wt_end_stream(picoquic_cnx_t* cnx,
+                                   h3zero_stream_ctx_t* st) {
+    if (aiopquic_stream_can_send(cnx, st->stream_id)) {
+        (void)aiopquic_wt_reset_stream(cnx, st, AIOPQUIC_WT_SESSION_GONE);
+    }
+    if (aiopquic_stream_can_receive(cnx, st->stream_id)) {
+        picoquic_stop_sending(cnx, st->stream_id, AIOPQUIC_WT_SESSION_GONE);
+    }
+    aiopquic_wt_stream_reattach(cnx, st);
+}
+
+static aiopquic_stream_ctx_t* aiopquic_wt_sc_of_stream(picoquic_cnx_t* cnx,
+                                                       uint64_t sid) {
+    h3zero_callback_ctx_t* h3_ctx =
+        (h3zero_callback_ctx_t*)picoquic_get_callback_context(cnx);
+    h3zero_stream_ctx_t* st = h3_ctx ? h3zero_find_stream(h3_ctx, sid) : NULL;
+    if (st != NULL && st->path_callback_ctx != NULL
+            && *(uint32_t*)st->path_callback_ctx == AIOPQUIC_WT_CTX_LINK) {
+        return ((aiopquic_wt_stream_link_t*)st->path_callback_ctx)->sc;
+    }
+    return NULL;
 }
 
 /* The sc of session s behind h3zero stream st, or NULL. */
@@ -1526,8 +1624,17 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                                     0, 3, NULL, 0);
             return 1;
         }
+        void* handle = aiopquic_cnx_handle(ctx, cnx);
+        if (handle == NULL) {
+            h3zero_callback_delete_context(cnx, h3_ctx);
+            picoquic_delete_cnx(cnx);
+            aiopquic_wt_push_event(s, SPSC_EVT_WT_SESSION_REFUSED,
+                                    0, 3, NULL, 0);
+            return 1;
+        }
 
         s->cnx = cnx;
+        s->cnx_handle = handle;
         s->h3_ctx = h3_ctx;
         s->control_stream = control_stream;
         s->control_stream_id = control_stream->stream_id;
@@ -1572,7 +1679,7 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
             aiopquic_wt_push_stream_created(s, 0, NULL, 1);
             return 1;
         }
-        int is_bidir = entry->is_fin;
+        int is_bidir = (entry->is_fin & AIOPQUIC_WT_CREATE_BIDIR) != 0;
         h3zero_stream_ctx_t* new_stream = picowt_create_local_stream(
             s->cnx, is_bidir, s->h3_ctx, s->control_stream_id);
         if (!new_stream) {
@@ -1591,6 +1698,45 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         }
         new_stream->path_callback = aiopquic_wt_path_callback;
         new_stream->path_callback_ctx = link;
+        if (entry->error_code != 0) {
+            int pri_ret = picoquic_set_stream_priority(
+                s->cnx, new_stream->stream_id, (uint8_t)(entry->error_code - 1));
+            if (pri_ret == 0) {
+                ctx->worker_set_priority_applied++;
+            } else {
+                ctx->worker_set_priority_rejected++;
+                ctx->worker_set_priority_last_err = (uint64_t)pri_ret;
+            }
+        }
+        const uint8_t* data = (const uint8_t*)entry->data_buf;
+        uint32_t data_length = entry->data_length;
+        if ((entry->is_fin & AIOPQUIC_WT_CREATE_CHAIN) != 0
+                && data_length >= sizeof(aiopquic_stream_chain_arg_t)) {
+            aiopquic_stream_chain_arg_t chain;
+            memcpy(&chain, data, sizeof(chain));
+            aiopquic_apply_stream_chain(ctx, s->cnx, new_stream->stream_id,
+                                        link->sc, 1, &chain);
+            data += sizeof(chain);
+            data_length -= (uint32_t)sizeof(chain);
+        }
+        /* The first bytes queue behind the stream header, so one send
+         * carries both. */
+        uint8_t fin = (entry->is_fin & AIOPQUIC_WT_CREATE_FIN) != 0;
+        if (data_length > 0 || fin) {
+            if (aiopquic_stream_ctx_send_data(
+                    link->sc, data, data_length, entry->aux, fin) != 1) {
+                /* A nonzero code makes Python retire the stream. */
+                aiopquic_wt_push_stream_created(s, new_stream->stream_id,
+                                                  NULL, 3);
+                return 1;
+            }
+            aiopquic_tx_data_bytes_pushed_add(data_length);
+            if (link->sc->chain != NULL) {
+                aiopquic_chain_ready(ctx, link->sc, 0);
+            } else {
+                picoquic_mark_active_stream_v2(s->cnx, new_stream->stream_id, 1);
+            }
+        }
         aiopquic_wt_push_stream_created(s, new_stream->stream_id,
                                           link->sc, 0);
         return 1;
@@ -1627,8 +1773,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         }
         if (!s || !s->cnx || !s->control_stream) return 1;
         if (!s->fin_sent && !s->control_stream->ps.stream_state.is_fin_sent) {
-            int fin_rc = picoquic_add_to_stream(s->cnx, s->control_stream_id,
-                                                NULL, 0, 1);
+            /* Without its ctx the stream would close unreleased. */
+            int fin_rc = picoquic_add_to_stream_with_ctx(
+                s->cnx, s->control_stream_id, NULL, 0, 1, s->control_stream);
             if (aiopquic_wt_diag_enabled()) {
                 fprintf(stderr, "[wt-diag] control FIN add_to_stream rc=%d\n", fin_rc);
                 fflush(stderr);
@@ -1669,6 +1816,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         aiopquic_stream_ctx_t* sc = aiopquic_wt_stream_sc(s, st);
         if (sc && sc->tx_reset_pending) {
             return 1;   /* already resetting */
+        }
+        if (sc && sc->chain != NULL) {
+            (void)aiopquic_chain_leave(ctx, sc);
         }
         uint64_t reliable = aiopquic_reset_reliable_size(s->cnx, sc, entry->aux);
         int rr;
@@ -1733,6 +1883,24 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         return 1;
     }
 
+    case SPSC_EVT_TX_WT_SET_STREAM_CHAIN: {
+        if (!s || !s->cnx) {
+            ctx->cnt_tx_event_dropped_dead_cnx++;
+            return 1;
+        }
+        const aiopquic_stream_chain_arg_t* chain = aiopquic_tx_chain_arg(entry);
+        if (chain != NULL) {
+            h3zero_callback_ctx_t* h3_ctx =
+                (h3zero_callback_ctx_t*)picoquic_get_callback_context(s->cnx);
+            h3zero_stream_ctx_t* st = h3_ctx
+                ? h3zero_find_stream(h3_ctx, entry->stream_id) : NULL;
+            aiopquic_apply_stream_chain(ctx, s->cnx, entry->stream_id,
+                                        st ? aiopquic_wt_stream_sc(s, st) : NULL,
+                                        1, chain);
+        }
+        return 1;
+    }
+
     case SPSC_EVT_TX_WT_SET_DATAGRAM_PRIORITY: {
         if (!s || !s->cnx) {
             ctx->cnt_tx_event_dropped_dead_cnx++;
@@ -1740,6 +1908,15 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
         }
         picoquic_set_datagram_priority(s->cnx, (uint8_t)entry->error_code);
         ctx->worker_set_dgram_priority_applied++;
+        return 1;
+    }
+
+    case SPSC_EVT_TX_WT_SET_CC_ALGORITHM: {
+        if (!s || !s->cnx) {
+            ctx->cnt_tx_event_dropped_dead_cnx++;
+            return 1;
+        }
+        aiopquic_apply_cc_algorithm(ctx, s->cnx, entry);
         return 1;
     }
 
@@ -1793,20 +1970,10 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                             (aiopquic_wt_stream_link_t*)
                                 st->path_callback_ctx;
                         if (lk->session == s) {
-                            /* §6: reset the send side and abort reading on
-                             * the receive side of every stream in the
-                             * session, with WT_SESSION_GONE; a uni stream
-                             * has only one side. picowt_deregister would
-                             * reset with code 0 and never stop reading. */
-                            if (aiopquic_stream_can_send(s->cnx, st->stream_id)) {
-                                (void)aiopquic_wt_reset_stream(
-                                    s->cnx, st, AIOPQUIC_WT_SESSION_GONE);
+                            if (lk->sc && lk->sc->chain != NULL) {
+                                (void)aiopquic_chain_leave(ctx, lk->sc);
                             }
-                            if (aiopquic_stream_can_receive(s->cnx, st->stream_id)) {
-                                picoquic_stop_sending(s->cnx, st->stream_id,
-                                                      AIOPQUIC_WT_SESSION_GONE);
-                            }
-                            aiopquic_wt_stream_reattach(s->cnx, st);
+                            aiopquic_wt_end_stream(s->cnx, st);
                             st->path_callback = NULL;
                             st->path_callback_ctx = NULL;
                             aiopquic_stream_ctx_tx_abandon(lk->sc);
@@ -1840,8 +2007,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
          *
          * 2. Null the control stream's path_callback / _ctx. picowt_
          *    deregister does NOT touch the control stream's callback;
-         *    h3zero will delete the control stream node later when
-         *    the cnx closes and fire picohttp_callback_free on it.
+         *    h3zero will delete the control stream node later, when
+         *    the stream is released or the cnx closes, and fire
+         *    picohttp_callback_free on it.
          *    By then `s` is freed — that callback would UAF. Nulling
          *    path_callback makes h3zero skip dispatching to us.
          *
@@ -1850,7 +2018,8 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
          * Done at session-destroy time only (once per session). No
          * per-stream tracking overhead during active operation. */
         if (s) {
-            if (s->cnx && s->h3_ctx && aiopquic_cnx_is_alive(quic, s->cnx)) {
+            if (s->cnx && s->h3_ctx
+                    && aiopquic_cnx_resolve(ctx, s->cnx_handle) != NULL) {
                 /* Step 1: free this session's per-stream links. */
                 picosplay_node_t* node =
                     picosplay_first(&s->h3_ctx->h3_stream_tree);
@@ -1865,20 +2034,31 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                                 (aiopquic_wt_stream_link_t*)
                                     st->path_callback_ctx;
                             if (lk->session == s) {
+                                if (lk->sc && lk->sc->chain != NULL) {
+                                    (void)aiopquic_chain_leave(ctx, lk->sc);
+                                }
                                 st->path_callback = NULL;
                                 st->path_callback_ctx = NULL;
                                 aiopquic_stream_ctx_tx_abandon(lk->sc);
                                 aiopquic_wt_push_link_release(
                                     s, st->stream_id, lk);
                             }
+                        } else if (st->path_callback_ctx == s
+                                   && s->control_stream == NULL) {
+                            /* A peer stream bound through the prefix with
+                             * no data yet has no link. picowt_deregister
+                             * ends it, but needs CONNECT, which is gone. */
+                            aiopquic_wt_end_stream(s->cnx, st);
+                            st->path_callback = NULL;
+                            st->path_callback_ctx = NULL;
                         }
                     }
                     node = next;
                 }
                 /* Steps 2 and 3 need CONNECT, which h3zero may have
                  * freed already. Step 2: detach its callback so the
-                 * eventual picohttp_callback_free at cnx-close doesn't
-                 * dispatch into a freed session pointer. */
+                 * eventual picohttp_callback_free doesn't dispatch into
+                 * a freed session pointer. */
                 if (s->control_stream) {
                     s->control_stream->path_callback = NULL;
                     s->control_stream->path_callback_ctx = NULL;
@@ -1898,6 +2078,9 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
                 s->session_closing = 1;
                 h3zero_delete_stream_prefix(s->cnx, s->h3_ctx,
                                             s->control_stream_id);
+            }
+            if (ctx->drain_owed != NULL) {
+                aiopquic_drain_owed_drop(ctx, s);
             }
             aiopquic_wt_session_destroy(s);
         }
@@ -1927,13 +2110,15 @@ static int aiopquic_wt_handle_tx(picoquic_quic_t* quic,
  * never reads picoquic state itself. */
 static void aiopquic_dispatch_announce(aiopquic_ctx_t* bridge,
                                        picoquic_cnx_t* cnx, int is_h3) {
-    aiopquic_cnx_snapshot_t snap;
-    aiopquic_cnx_snapshot_fill(cnx, &snap);
     spsc_entry_t entry = {0};
     entry.event_type = SPSC_EVT_CNX_STACK;
-    entry.cnx = cnx;
+    entry.cnx = aiopquic_cnx_handle(bridge, cnx);
     entry.is_fin = (uint8_t)(is_h3 ? 1 : 0);
-    (void)aiopquic_rx_push(bridge, &entry, (const uint8_t*)&snap, sizeof(snap));
+    aiopquic_cnx_first_t first;
+    uint32_t snap_len;
+    const uint8_t* snap_buf =
+        aiopquic_cnx_snapshot_first(bridge, cnx, &first, &snap_len);
+    (void)aiopquic_rx_push(bridge, &entry, snap_buf, snap_len);
 }
 
 /* Default callback of a WebTransport-only server: like h3zero's own

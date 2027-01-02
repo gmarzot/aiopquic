@@ -1,8 +1,10 @@
 """QUIC configuration — matches qh3.quic.configuration API."""
 
+import copy
+import dataclasses
 import socket
 import ssl
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from collections.abc import Sequence
 
 QUIC_V1 = 0x00000001
@@ -51,7 +53,9 @@ class QuicConfiguration:
     # consumer drains bytes the picoquic worker thread extends the
     # cap via picoquic_open_flow_control. Higher caps tolerate larger
     # peer bursts before backpressure kicks in; lower caps reduce
-    # per-stream memory and bufferbloat.
+    # per-stream memory and bufferbloat. max_data stays a fixed window
+    # past bytes received (picoquic_set_max_data_control), so it caps
+    # inbound at ~max_data per RTT and out-of-order memory at ~6x.
     max_data: int = 16 * 1024 * 1024
     max_stream_data: int = 16 * 1024 * 1024
     # 65535: the QUIC max for the DATAGRAM frame extension (RFC 9221).
@@ -79,9 +83,12 @@ class QuicConfiguration:
     certificate_file: str | None = None
     private_key_file: str | None = None
     # Client: None or ssl.CERT_REQUIRED verifies the server's chain and
-    # name; ssl.CERT_NONE accepts any certificate.
+    # name; ssl.CERT_NONE accepts any certificate. Server: None or
+    # ssl.CERT_NONE asks clients for no certificate; ssl.CERT_OPTIONAL asks
+    # and admits a client that sends none; ssl.CERT_REQUIRED refuses one.
     verify_mode: int | None = None
     # Client: PEM bundle of trusted roots; None uses certifi's bundle.
+    # Server: the roots client certificates must chain to.
     cafile: str | None = None
     # TLS key-exchange groups in preference order, IANA ids. None is
     # classic first; KEX_X25519MLKEM768 first gives a post-quantum share.
@@ -92,8 +99,9 @@ class QuicConfiguration:
     secrets_log_file: str | None = None
     # Directory for picoquic qlog traces (one JSON file per connection,
     # named by initial CID: CC state, RTT, FC frames). Directory must
-    # already exist. The AIOPQUIC_QLOG_DIR env var serves as a
-    # shell-level fallback when this is None.
+    # already exist. Every packet is recorded, so files grow with the
+    # traffic. The AIOPQUIC_QLOG_DIR env var serves as a shell-level
+    # fallback when this is None.
     qlog_dir: str | None = None
     # Congestion-control algorithm for picoquic to use on this transport.
     # Default "bbr" (v3): holds its rate under random loss and jitter,
@@ -108,6 +116,9 @@ class QuicConfiguration:
     # Option string for that algorithm, passed to picoquic as is. bbr:
     # "Q0.02" sends bursts of 20 ms of pacing rate (default 1 ms).
     congestion_control_options: str | None = None
+    # When pacing holds a connection back, wait for up to 10 packets of
+    # credit and send them in one train: fewer sends, burstier pacing.
+    batching: bool = False
     # SPSC TX/RX event ring capacity (entries — must be a power of 2).
     # Each event is an ~64 B notification between the picoquic worker
     # thread and the asyncio drain. None defers to the compile-time
@@ -171,10 +182,15 @@ class QuicConfiguration:
     # send 0-RTT data written before its handshake completes.
     session_ticket_file: str | None = None
     # Socket family: socket.AF_INET or socket.AF_INET6 only; None binds both
-    # when IPv6 can bind the port, else IPv4.
+    # when the host has usable IPv6, else IPv4.
     ip_family: int | None = None
-    # picoquic path MTU discovery policy: "basic" probes opportunistically,
-    # "delayed" only once there is a lot to send, "blocked" never.
+    # picoquic path MTU discovery policy. Packets start at 1252 bytes of
+    # UDP payload (IPv4; 1232 IPv6) and grow only when a probe is acked.
+    # "basic" probes only when nothing else is ready to send, so a sender
+    # that always has data can stay at the start size; "required" probes
+    # ahead of data once the handshake completes; "delayed" only once there
+    # is a lot to send; "blocked" never. path_quality() reports the size in
+    # use (send_mtu) and counts its changes (send_mtu_changes).
     pmtud: str = "basic"
 
     def __post_init__(self) -> None:
@@ -186,13 +202,16 @@ class QuicConfiguration:
                                          self.congestion_control_algorithm)
         if self.cipher_suite is not None and self.cipher_suite not in CIPHER_SUITES:
             raise ValueError(f"unsupported cipher suite {self.cipher_suite:#06x}")
-        if self.pmtud not in ("basic", "delayed", "blocked"):
+        if self.pmtud not in ("basic", "required", "delayed", "blocked"):
             raise ValueError(f"unsupported pmtud policy {self.pmtud!r}")
         if self.ip_family not in (None, socket.AF_INET, socket.AF_INET6):
             raise ValueError(f"unsupported ip_family {self.ip_family}")
         for version in self.supported_versions or ():
             if version not in (QUIC_V1, QUIC_V2):
                 raise ValueError(f"unsupported QUIC version {version:#010x}")
+        if _client_auth(self, not self.is_client) and self.cafile is None:
+            raise ValueError("a server verify_mode of CERT_OPTIONAL or "
+                             "CERT_REQUIRED needs cafile, the client CA")
 
     @property
     def desired_version(self) -> int:
@@ -202,20 +221,26 @@ class QuicConfiguration:
 
     def load_cert_chain(self, certfile: str, keyfile: str | None = None,
                         password: str | None = None) -> None:
-        """Load certificate and private key files."""
+        """Use a PEM certificate chain and its private key: a server's,
+        or the one a client presents when a server asks. Without keyfile
+        the key is read from certfile. The key must be unencrypted."""
+        if password is not None:
+            raise NotImplementedError("picoquic reads unencrypted keys only")
         self.certificate_file = certfile
-        if keyfile is not None:
-            self.private_key_file = keyfile
+        self.private_key_file = keyfile if keyfile is not None else certfile
 
     @property
     def verify_peer(self) -> bool:
-        """Whether a client verifies the server's certificate."""
+        """Whether a client verifies the server's certificate: unless
+        verify_mode is CERT_NONE. A server's client auth is verify_mode
+        CERT_OPTIONAL or CERT_REQUIRED."""
         return self.verify_mode != ssl.CERT_NONE
 
     def load_verify_locations(self, cafile: str | None = None,
                               capath: str | None = None,
                               cadata: bytes | None = None) -> None:
-        """Trust the roots in `cafile`, a PEM bundle, for verifying servers.
+        """Trust the roots in `cafile`, a PEM bundle, for verifying the
+        peer: servers on a client, client certificates on a server.
 
         picoquic loads a single PEM file, so `capath` and `cadata` are
         not supported.
@@ -224,3 +249,37 @@ class QuicConfiguration:
             raise NotImplementedError(
                 "only cafile is supported: picoquic loads one PEM file")
         self.cafile = cafile
+
+
+def _client_auth(cfg: QuicConfiguration, server: bool) -> int:
+    """TransportContext.start(client_auth=) for cfg in the given role: 0
+    off, 1 optional, 2 required, from verify_mode alone; 0 for a client."""
+    if not server:
+        return 0
+    mode = getattr(cfg, 'verify_mode', None)
+    return {ssl.CERT_OPTIONAL: 1, ssl.CERT_REQUIRED: 2}.get(mode, 0)
+
+
+def _server_configuration(cfg: QuicConfiguration) -> QuicConfiguration:
+    """cfg as a server reads it: verify_mode and cafile ask for client
+    certificates whatever is_client says. A copy with is_client=False when
+    needed. Raises ValueError for CERT_OPTIONAL/CERT_REQUIRED without cafile."""
+    if getattr(cfg, "is_client", False):
+        if dataclasses.is_dataclass(cfg):
+            cfg = dataclasses.replace(cfg, is_client=False)
+        else:
+            cfg = copy.copy(cfg)
+            try:
+                cfg.is_client = False
+            except AttributeError:
+                pass    # callers pass the server role explicitly
+    if _client_auth(cfg, True) and getattr(cfg, "cafile", None) is None:
+        raise ValueError("a server verify_mode of CERT_OPTIONAL or "
+                         "CERT_REQUIRED needs cafile, the client CA")
+    return cfg
+
+
+def _verifies_server(cfg: QuicConfiguration) -> bool:
+    """Whether a client on cfg verifies the server: unless verify_mode is
+    CERT_NONE."""
+    return getattr(cfg, "verify_mode", None) != ssl.CERT_NONE

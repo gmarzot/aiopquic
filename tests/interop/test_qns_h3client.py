@@ -6,11 +6,9 @@ import asyncio
 import filecmp
 import importlib.util
 import os
-import socket
 import ssl
 import subprocess
 import sys
-from contextlib import closing
 
 import pytest
 
@@ -80,17 +78,11 @@ def _load_h3client():
     return module
 
 
-def _free_port() -> int:
-    with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.parametrize("sizes", [
     [1 * KB, 1 * MB, 3 * MB],
     [1 * KB] * 20,
 ])
-async def test_h3_download(tmp_path, cert_paths, sizes):
+async def test_h3_download(tmp_path, cert_paths, free_port, sizes):
     pytest.importorskip("pylsqpack")
     pytest.importorskip("aioquic.h3")
     h3 = _load_h3client()
@@ -105,7 +97,7 @@ async def test_h3_download(tmp_path, cert_paths, sizes):
         (www / name).write_bytes(os.urandom(size))
         names.append(name)
 
-    port = _free_port()
+    port = free_port
     proc = await asyncio.create_subprocess_exec(
         sys.executable, __file__, "--port", str(port), "--cert", cert_paths["cert"],
         "--key", cert_paths["key"], "--www", str(www),
@@ -123,7 +115,7 @@ async def test_h3_download(tmp_path, cert_paths, sizes):
         assert filecmp.cmp(www / name, downloads / name, shallow=False), name
 
 
-async def test_h3_download_from_aiopquic_web_folder(tmp_path, cert_paths):
+async def test_h3_download_from_aiopquic_web_folder(tmp_path, cert_paths, free_port):
     """serve_webtransport(web_folder=) answers HTTP/3 GETs outside the WT path."""
     pytest.importorskip("pylsqpack")
     h3 = _load_h3client()
@@ -137,7 +129,7 @@ async def test_h3_download_from_aiopquic_web_folder(tmp_path, cert_paths):
     for i, size in enumerate([1 * KB, 1 * MB]):
         (www / f"file{i}").write_bytes(os.urandom(size))
         names.append(f"file{i}")
-    port = _free_port()
+    port = free_port
     server = await serve_webtransport(
         "0.0.0.0", port, "/wt", handler=lambda session: None,
         cert_file=cert_paths["cert"], key_file=cert_paths["key"], web_folder=str(www))

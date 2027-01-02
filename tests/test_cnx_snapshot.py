@@ -13,7 +13,7 @@ import pytest
 from aiopquic.asyncio import connect, serve_dispatch
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
-from aiopquic.asyncio.webtransport import connect_webtransport
+from aiopquic.asyncio.webtransport import connect_webtransport, serve_webtransport
 from aiopquic.quic.configuration import QuicConfiguration
 from aiopquic.quic.events import StreamDataReceived
 
@@ -119,6 +119,61 @@ async def test_handshake_values_at_ready_and_live_values_refresh():
         server.close()
 
 
+@pytest.mark.parametrize("algo,states", [("bbr", range(9)),
+                                          ("cubic", range(3))])
+async def test_path_quality_reports_the_congestion_controller(algo, states):
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_server_cfg())
+    cfg = _client_cfg()
+    cfg.congestion_control_algorithm = algo
+    try:
+        async with connect("127.0.0.1", port, configuration=cfg) as client:
+            quic = client._quic
+            sid = quic.get_next_available_stream_id()
+            quic.send_stream_data(sid, b"y" * 200_000, end_stream=True)
+            await _eventually(
+                lambda: quic.path_quality()["bytes_sent"] > 100_000)
+            q = quic.path_quality()
+            assert q["cc_state"] & 0xff in states, q["cc_state"]
+            if algo == "bbr":
+                # The model bandwidth, bytes per second.
+                assert q["cc_param"] > 0, q
+    finally:
+        server.close()
+
+
+
+async def test_path_quality_time_us_gives_the_send_rate():
+    # A read returns the last refresh, whoever asked for it: a rate is a
+    # counter delta over the time_us delta.
+    port = next_port()
+    server = await serve("127.0.0.1", port, configuration=_server_cfg())
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_client_cfg()) as client:
+            quic = client._quic
+            sid = quic.get_next_available_stream_id()
+            loop = asyncio.get_running_loop()
+            chunk, samples, sent = 10_000, [], 0
+            start = loop.time()
+            while loop.time() - start < 1.5:
+                quic.send_stream_data(sid, b"y" * chunk)
+                sent += chunk
+                q = quic.path_quality()
+                if q and (not samples or q["time_us"] != samples[-1][0]):
+                    samples.append((q["time_us"], q["bytes_sent"]))
+                await asyncio.sleep(0.01)
+            app_rate = sent / (loop.time() - start)
+            times = [t for t, _ in samples]
+            assert times[0] > 0 and times == sorted(set(times))
+            (t0, b0), (t1, b1) = samples[len(samples) // 4], samples[-1]
+            assert t1 - t0 > 500_000
+            rate = (b1 - b0) * 1e6 / (t1 - t0)
+            assert 0.8 * app_rate < rate < 1.25 * app_rate, (rate, app_rate)
+    finally:
+        server.close()
+
+
 class _EchoServer(QuicConnectionProtocol):
     alpns = []
 
@@ -166,5 +221,93 @@ async def test_dispatched_connections_carry_their_stack_snapshot():
             assert s.path_quality()
         assert _EchoServer.alpns[0] == RAW_ALPN
         assert wt_alpns == ["h3"]
+    finally:
+        server.close()
+
+
+class _Keep(QuicConnectionProtocol):
+    last = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _Keep.last = self
+
+
+async def _fresh(conn):
+    """A path_quality taken after this call."""
+    t = conn.path_quality()["time_us"]
+    await _eventually(lambda: conn.path_quality()["time_us"] > t)
+    return conn.path_quality()
+
+
+async def _check_packet_counts(client, server, send, size):
+    # Deltas from after the handshake, whose coalesced packets the receiver
+    # counts one by one. For each direction the receiver's base snapshot
+    # follows the sender's and its end precedes it, so on a lossless path
+    # received cannot exceed sent.
+    await asyncio.sleep(0.3)
+    c0, s0, c1 = (await _fresh(client), await _fresh(server),
+                  await _fresh(client))
+    for q in (c0, s0):
+        assert q["packets_sent"] > 0 and q["packets_received"] > 0, q
+    await send()
+    await _eventually(lambda: server.path_quality()["bytes_received"]
+                      > s0["bytes_received"] + size)
+    await asyncio.sleep(0.3)
+    s1, c2, s2 = (await _fresh(server), await _fresh(client),
+                  await _fresh(server))
+    up_sent = c2["packets_sent"] - c0["packets_sent"]
+    up_recv = s1["packets_received"] - s0["packets_received"]
+    down_sent = s2["packets_sent"] - s0["packets_sent"]
+    down_recv = c2["packets_received"] - c1["packets_received"]
+    assert up_sent >= size // 1500, (c0, c2)
+    assert down_sent > 0 and down_recv > 0, (s0, s2, c1, c2)
+    assert up_sent - 2 <= up_recv <= up_sent, (c0, s0, s1, c2)
+    assert down_sent - 2 <= down_recv <= down_sent, (s0, c1, c2, s2)
+
+
+async def test_path_quality_counts_packets_raw():
+    port = next_port()
+    _Keep.last = None
+    server = await serve("127.0.0.1", port, configuration=_server_cfg(),
+                         create_protocol=_Keep)
+    try:
+        async with connect("127.0.0.1", port,
+                           configuration=_client_cfg()) as client:
+            quic = client._quic
+            await _eventually(lambda: _Keep.last is not None)
+            size = 200_000
+
+            async def send():
+                sid = quic.get_next_available_stream_id()
+                quic.send_stream_data(sid, b"y" * size, end_stream=True)
+
+            await _check_packet_counts(quic, _Keep.last._quic, send, size)
+    finally:
+        server.close()
+
+
+async def test_path_quality_counts_packets_webtransport():
+    port = next_port()
+    sessions = []
+
+    async def handler(session):
+        sessions.append(session)
+        await session._session_closed.wait()
+
+    server = await serve_webtransport(
+        "127.0.0.1", port, WT_PATH, handler=handler, cert_file=CERT_FILE,
+        key_file=KEY_FILE)
+    try:
+        async with connect_webtransport("127.0.0.1", port, WT_PATH, sni=SNI,
+                                        ca_file=CA_FILE) as wt:
+            await _eventually(lambda: bool(sessions))
+            size = 200_000
+
+            async def send():
+                sid = await wt.create_stream(bidir=False)
+                wt.send_stream_data(sid, b"w" * size, end_stream=True)
+
+            await _check_packet_counts(wt, sessions[0], send, size)
     finally:
         server.close()

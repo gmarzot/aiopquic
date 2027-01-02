@@ -308,44 +308,31 @@ def _format_submodule(name: str, info: dict[str, str]) -> str:
 
 
 def _openssl_info() -> tuple[str, str | None] | None:
-    """Runtime OpenSSL the binding links: (version, resolved libcrypto
-    path). Answers 'am I on the fast crypto?' — the actually-loaded
-    libcrypto, which dominates throughput, not Python's `ssl` module
-    (which can link a different OpenSSL than the extension). Best-effort;
-    returns None when it can't be determined."""
-    import ctypes
+    """(version, file) of the OpenSSL the binding runs on, or None when the
+    binding does not load. Throughput depends on it. `ssl` is imported
+    first, as asyncio does in every program: it may load another copy."""
+    import ssl  # noqa: F401
     try:
-        from aiopquic._binding import _transport  # noqa: F401  (maps libcrypto)
-    except Exception:
-        pass
-    path = None
-    try:
-        with open("/proc/self/maps") as fh:
-            for line in fh:
-                if "libcrypto" in line:
-                    path = line.split()[-1]
-                    break
-    except OSError:
-        pass
-    try:
-        lib = ctypes.CDLL(path) if path else ctypes.CDLL("libcrypto.so.3")
-        lib.OpenSSL_version.restype = ctypes.c_char_p
-        lib.OpenSSL_version.argtypes = [ctypes.c_int]
-        ver = lib.OpenSSL_version(0).decode()  # OPENSSL_VERSION = 0
+        from aiopquic._binding._transport import openssl_versions
+        _, loaded, path = openssl_versions()
     except Exception:
         return None
-    return (ver, path)
+    return f"OpenSSL {loaded}", path
+
+
+def _openssl_note() -> str:
+    """Suffix naming the version built with, when an older one runs."""
+    from aiopquic._binding._transport import openssl_is_older, openssl_versions
+    built, loaded, _ = openssl_versions()
+    return (f" (OLDER than {built}, which it was built with)"
+            if openssl_is_older(built, loaded) else "")
 
 
 def _format_openssl(info: tuple[str, str | None]) -> str:
-    """`  - openssl:  OpenSSL X.Y.Z (path)` — version trimmed of the
-    trailing release date, path abbreviated with ~."""
+    """`  - openssl:  OpenSSL X.Y.Z (path)`, path abbreviated with ~."""
     ver, path = info
     label = f"  - {'openssl:':<{_LABEL_W}}"
-    short = " ".join(ver.split()[:2]) if ver else ver
-    if path:
-        return f"{label}{short} ({_abbrev(path)})"
-    return f"{label}{short}"
+    return f"{label}{ver} ({_abbrev(path)})" if path else f"{label}{ver}"
 
 
 def print_versions(file=sys.stdout) -> None:
@@ -362,7 +349,7 @@ def print_versions(file=sys.stdout) -> None:
     print(_format_submodule("picotls",  _submodule_info("PICOTLS")),  file=file)
     ossl = _openssl_info()
     if ossl is not None:
-        print(_format_openssl(ossl), file=file)
+        print(_format_openssl(ossl) + _openssl_note(), file=file)
 
 
 def main() -> int:

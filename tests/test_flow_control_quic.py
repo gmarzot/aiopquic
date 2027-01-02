@@ -36,8 +36,11 @@ from aiopquic._binding._transport import TransportContext
 from aiopquic.asyncio.client import connect
 from aiopquic.asyncio.protocol import QuicConnectionProtocol
 from aiopquic.asyncio.server import serve
+from aiopquic.exceptions import StreamRingFull
 from aiopquic.quic.configuration import QuicConfiguration
-from aiopquic.quic.connection import QuicConnection, _EVT_STREAM_DESTROY
+from aiopquic.quic import connection as connection_mod
+from aiopquic.quic.connection import (
+    QuicConnection, _EVT_STOP_SENDING, _EVT_STREAM_DESTROY)
 from aiopquic.quic.events import StreamDataReceived
 
 CERTS_DIR = os.path.join(
@@ -220,20 +223,76 @@ class _IdleTransport:
     def __init__(self):
         self.tx_event_ring_drain_event = asyncio.Event()
 
+    def set_tx_data_drain_need(self, sc, need, own_full=False):
+        pass
+
+
+class _BacklogTransport(_IdleTransport):
+    """_IdleTransport whose stream rings hold `backlog` bytes in all."""
+
+    def __init__(self):
+        super().__init__()
+        self.backlog = 0
+        self.walks = 0
+
+    def tx_data_backlog(self, scs, fin_scs=None):
+        self.walks += 1
+        return self.backlog
+
 
 @pytest.mark.asyncio
-async def test_stream_destroy_releases_a_parked_drained_writer():
-    """An engine-routed STREAM_DESTROY wakes a writer parked in
-    send_stream_data_drained, and the woken writer returns instead of
-    retrying on the retired stream, which would allocate a fresh sc."""
+async def test_gate_parks_over_cap_and_resumes_below_half(monkeypatch):
+    """A new stream parks while the connection's queued bytes are over the
+    cap and resumes at cap/2; under the process-wide cap the rings are not
+    read."""
+    cap = 1 << 20
+    total = [cap]
+    monkeypatch.setattr(connection_mod, "tx_data_bytes_queued",
+                        lambda: total[0])
+    quic = QuicConnection(configuration=QuicConfiguration(
+        is_client=False, tx_max_queued_bytes=cap))
+    t = quic._transport = _BacklogTransport()
+    sent = []
+    quic.send_stream_data = lambda sid, data, **_kw: sent.append(sid)
+
+    t.backlog = 2 * cap
+    await asyncio.wait_for(quic.send_stream_data_drained(3, b"x"), 1)
+    assert sent == [3] and t.walks == 0
+
+    total[0] = 8 * cap
+    t.backlog = cap
+    await asyncio.wait_for(quic.send_stream_data_drained(7, b"x"), 1)
+    assert sent == [3, 7] and t.walks == 1
+
+    t.backlog = cap + 1
+    writer = asyncio.create_task(quic.send_stream_data_drained(11, b"x"))
+    await asyncio.sleep(0.02)
+    assert not writer.done()
+    t.backlog = cap // 2 + 1
+    await asyncio.sleep(0.02)
+    assert not writer.done()
+    t.backlog = cap // 2
+    await asyncio.wait_for(writer, 1)
+    assert sent == [3, 7, 11]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evt", [_EVT_STREAM_DESTROY, _EVT_STOP_SENDING],
+                         ids=["destroy", "stop-sending"])
+@pytest.mark.parametrize("route", ["engine", "client"])
+async def test_gone_stream_releases_a_parked_drained_writer(evt, route):
+    """A STREAM_DESTROY or STOP_SENDING wakes a writer parked in
+    send_stream_data_drained, and the woken writer raises ConnectionError
+    instead of retrying on the gone stream, which would allocate a fresh
+    sc."""
     quic = QuicConnection(configuration=QuicConfiguration(
         is_client=False, tx_max_queued_bytes=0))
     quic._transport = _IdleTransport()
     sends = []
 
-    def ring_full(stream_id, data, end_stream=False):
+    def ring_full(stream_id, data, end_stream=False, **_kw):
         sends.append(stream_id)
-        raise BufferError("per-stream send ring full")
+        raise StreamRingFull("per-stream send ring full")
 
     quic.send_stream_data = ring_full
     stream_id = 3
@@ -243,8 +302,12 @@ async def test_stream_destroy_releases_a_parked_drained_writer():
         await asyncio.sleep(0)
     assert sends == [stream_id] and not writer.done()
 
-    quic._enqueue_raw(_EVT_STREAM_DESTROY, stream_id, None, False, 0, 0)
-    await asyncio.wait_for(writer, 1.0)
+    if route == "engine":
+        quic._enqueue_raw(evt, stream_id, None, False, 0, 0)
+    else:
+        quic._handle_raw_event(evt, stream_id, None, False, 0, 0, 0, 0)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(writer, 1.0)
     assert sends == [stream_id]
 
 

@@ -1,0 +1,108 @@
+diff --git a/picoquic/frames.c b/picoquic/frames.c
+index 670e13fd..b25da634 100644
+--- a/picoquic/frames.c
++++ b/picoquic/frames.c
+@@ -505,6 +505,13 @@ const uint8_t* picoquic_decode_reset_stream_at_frame(picoquic_cnx_t* cnx, const
+             picoquic_frame_type_reset_stream);
+         bytes = NULL;
+     }
++    else if (reliable_size > final_offset) {
++        /* A reliable size larger than the final size is a frame encoding error
++         * (draft-ietf-quic-reliable-stream-reset, section 4) */
++        picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_FRAME_FORMAT_ERROR,
++            picoquic_frame_type_reset_stream_at);
++        bytes = NULL;
++    }
+     else {
+         bytes = picoquic_apply_reset_stream_frame(cnx, bytes, error_code_64, stream_id, final_offset, reliable_size);
+     }
+diff --git a/picoquictest/binlog_ref.log b/picoquictest/binlog_ref.log
+index 39658d1c41ee47d9a9ea8b7c10a6b71e4f74ae61..51a57aa19360519b97c71537513ab50a062a7c8e 100644
+GIT binary patch
+delta 43
+vcmeyRHd}qeB0)J>7Dgs!76t|mRt8o!WiW?@m5rT)RYj1IgLCtI!P|@gp&<r=
+
+delta 12
+UcmbQO{!4AcBEijv1#d6{04CZ6rT_o{
+
+diff --git a/picoquictest/binlog_ref.qlog b/picoquictest/binlog_ref.qlog
+index af03dcb6..6730f609 100644
+--- a/picoquictest/binlog_ref.qlog
++++ b/picoquictest/binlog_ref.qlog
+@@ -197,6 +197,8 @@
+     "frame_type": "time_stamp", "time_stamp": 4611686018427387903}]}},
+ {"time":0.000,"name":"quic:packet_sent","data":{ "header": { "packet_type": "1RTT", "packet_number": 34, "dcid": "01020304" }, "raw": {"length": 22}, "frames": [{ 
+     "frame_type": "path_new_connection_id", "path_id": 1, "sequence_number": 7, "retire_prior_to": 0, "connection_id": "", "stateless_reset_token": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"}]}},
++{"time":0.000,"name":"quic:packet_sent","data":{ "header": { "packet_type": "1RTT", "packet_number": 35, "dcid": "01020304" }, "raw": {"length": 5}, "frames": [{ 
++    "frame_type": "reset_stream_at", "stream_id": 17, "error": "unknown", "error_code": 1, "final_size": 8, "reliable_size": 9}]}},
+ {"time":0.000,"name":"quic:tuple_assigned","data":{ "tuple_id": "a9deae69", "tuple_remote": {"address_v4": {"ip": "48.48.48.48", "port": 4433}}, "tuple_local": {"address_v4": {"ip": "49.49.49.49", "port": 4433}}}},
+ {"time":0.000,"name":"quic:udp_datagrams_received","tuple":"a9deae69","data":{ "raw": [{"length": 1200}]}},
+ {"time":0.000,"name":"quic:tuple_assigned","data":{ "tuple_id": "de74d4e5", "tuple_remote": {"address_v6": {"ip": "3030:3030:3030:3030:3030:3030:3030:3030", "port": 4433}}, "tuple_local": {"address_v6": {"ip": "3131:3131:3131:3131:3131:3131:3131:3131", "port": 4433}}}},
+diff --git a/picoquictest/edge_cases.c b/picoquictest/edge_cases.c
+index 23a6d4ef..6e787c33 100644
+--- a/picoquictest/edge_cases.c
++++ b/picoquictest/edge_cases.c
+@@ -3186,7 +3186,8 @@ static const reliable_reset_case_t reliable_reset_cases[] = {
+     { "Chunks out of order", 10, { { 0, 0 } }, { { 6, 4 }, { 3, 3 }, { 0, 3 } } },
+     { "Gap, reliable data behind it", 20, { { 0, 5 }, { 10, 10 } }, { { 5, 5 } } },
+     { "Gap, other data behind it", 10, { { 0, 5 }, { 10, 10 } }, { { 5, 5 } } },
+-    { "Ends inside a chunk", 10, { { 0, 0 } }, { { 0, 5 }, { 5, 10 } } }
++    { "Ends inside a chunk", 10, { { 0, 0 } }, { { 0, 5 }, { 5, 10 } } },
++    { "Reliable size equals final size", RELIABLE_RESET_FINAL_SIZE, { { 0, 0 } }, { { 0, RELIABLE_RESET_FINAL_SIZE } } }
+ };
+ 
+ typedef struct st_reliable_reset_ctx_t {
+diff --git a/picoquictest/log_test_ref.txt b/picoquictest/log_test_ref.txt
+index 90925164..7e620749 100644
+--- a/picoquictest/log_test_ref.txt
++++ b/picoquictest/log_test_ref.txt
+@@ -125,6 +125,7 @@
+     Unknown frame, type: 1073741823 (0xbfffffff0802048f... + 7 bytes)
+     time_stamp: 4611686018427387903
+     path_new_connection_id[1, 7]: 0x, a1a2a3a4a5a6a7a8a9aaabacadaeafb0
++    reset_stream_at, stream 17, error 0x00000001, offset 0x8, reliable size 0x9.
+ 
+ 0b0c0d0e0f101112: ticket time = 1548462100832, kx = 17, suite = 1302, 61 ticket, 48 secret.
+ 0b0c0d0e0f101112: lifetime = 7200, age_add = 3fc0960b, 8 nonce, 32 ticket, 8 extensions.
+diff --git a/picoquictest/qlog_frames_test_ref.txt b/picoquictest/qlog_frames_test_ref.txt
+index d69b161e..8b163262 100644
+--- a/picoquictest/qlog_frames_test_ref.txt
++++ b/picoquictest/qlog_frames_test_ref.txt
+@@ -236,5 +236,7 @@
+ { "test": "time_stamp_overflow", "frame": { 
+     "frame_type": "time_stamp", "time_stamp": 4611686018427387903}},
+ { "test": "path_new_cid_zero_length", "frame": { 
+-    "frame_type": "path_new_connection_id", "path_id": 1, "sequence_number": 7, "retire_prior_to": 0, "connection_id": "", "stateless_reset_token": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"}}
++    "frame_type": "path_new_connection_id", "path_id": 1, "sequence_number": 7, "retire_prior_to": 0, "connection_id": "", "stateless_reset_token": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0"}},
++{ "test": "bad_reset_stream_at_reliable", "frame": { 
++    "frame_type": "reset_stream_at", "stream_id": 17, "error": "unknown", "error_code": 1, "final_size": 8, "reliable_size": 9}}
+ ]
+diff --git a/picoquictest/skip_frame_test.c b/picoquictest/skip_frame_test.c
+index 7e71c46a..b964b517 100644
+--- a/picoquictest/skip_frame_test.c
++++ b/picoquictest/skip_frame_test.c
+@@ -357,6 +357,14 @@ static uint8_t test_frame_reset_stream_at[] = {
+     13
+ };
+ 
++static uint8_t test_frame_type_bad_reset_stream_at_reliable[] = {
++    picoquic_frame_type_reset_stream_at,
++    17,
++    1,
++    8,
++    9
++};
++
+ #define TEST_SKIP_ITEM_OLD(n, x, a, l, e, err, skip_err)    \
+     {                                                       \
+         n, x, sizeof(x), a, l, e, err, skip_err, 0, 0, parse_option_none \
+@@ -738,7 +746,8 @@ test_skip_frames_t test_frame_error_list[] = {
+     TEST_SKIP_ITEM_OLD_MPATH("bad_bdp_length", test_frame_type_bdp_bad_length, 1, 0, 3, ERR_F, 1, 1),
+     TEST_SKIP_ITEM_OLD("bad_frame_id", test_frame_type_bad_frame_id, 1, 0, 3, ERR_P, 1),
+     TEST_SKIP_ITEM_OLD("time_stamp_overflow", test_frame_type_time_stamp_overflow, 1, 0, 3, ERR_F, 0),
+-    TEST_SKIP_ITEM_OLD_MPATH("path_new_cid_zero_length", test_frame_type_path_new_cid_zero_length, 0, 0, 3, ERR_F, 0, 1)
++    TEST_SKIP_ITEM_OLD_MPATH("path_new_cid_zero_length", test_frame_type_path_new_cid_zero_length, 0, 0, 3, ERR_F, 0, 1),
++    TEST_SKIP_ITEM_OLD("bad_reset_stream_at_reliable", test_frame_type_bad_reset_stream_at_reliable, 0, 0, 3, ERR_F, 0)
+ };
+ 
+ size_t nb_test_frame_error_list = sizeof(test_frame_error_list) / sizeof(test_skip_frames_t);
