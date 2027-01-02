@@ -56,7 +56,7 @@ Multi-Gbps sustained throughput over loopback on commodity hardware: 2+ Gbps thr
 
 ## Installation
 
-Wheels for cp312 / cp313 / cp314 on Linux (manylinux_2_34, glibc 2.34+) and macOS arm64 are published to PyPI:
+Wheels for cp312 / cp313 / cp314 on Linux (manylinux_2_34, glibc 2.34+) and macOS arm64 (macOS 15 or later) are published to PyPI:
 
 ```bash
 uv pip install aiopquic     # or: pip install aiopquic
@@ -90,10 +90,10 @@ python -m aiopquic.versions   # or the console script: aiopquic-versions
 Sample output:
 
 ```
-aiopquic:  0.7.0rc2 (.venv/lib/python3.13/site-packages/aiopquic) [2026-10-29 09:21]
-  - picoquic:  1.1.53.0 (2026.10.22.70b5fd5-0-70b5fd5a) [2026-10-22]
-  - picotls:   master (f06553b8) [2026-09-30]
-  - openssl:   OpenSSL 3.5.8 (.venv/lib/python3.13/site-packages/aiopquic.libs/libcrypto-c37e28d8.so.3.5.8)
+aiopquic:  0.8.0 (.venv/lib/python3.14/site-packages/aiopquic) [2027-01-01 12:00]
+  - picoquic:  1.1.54.0 (2026.12.04.27cd40d-0-27cd40d9) [2026-12-04]
+  - picotls:   master (e446233b) [2026-10-27]
+  - openssl:   OpenSSL 3.5.10 (.venv/lib/python3.14/site-packages/aiopquic.libs/libcrypto-c57f3bd4.so.3.5.10)
 ```
 
 If you're running aiomoqt on top, prefer `python -m aiomoqt.versions` — it chains through to this report and includes the aiomoqt version too.

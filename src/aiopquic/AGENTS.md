@@ -33,6 +33,17 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
   calls `h(session)` per CONNECT. `WebTransportError` is a `ConnectionError`. The CONNECT sends
   `:protocol webtransport`, then `webtransport-h3` once on the same connection if a server that
   advertised SETTINGS_WT_ENABLED refuses it; `connect_protocol=` pins one token.
+- `WebTransportSession.create_stream_nowait(bidir, initial=, end_stream=, priority=, chain=, order=,
+  on_created=)` is `create_stream()` without waiting for the stream id: True once the create is
+  submitted, False with nothing submitted when it would have to wait or the session is not open.
+  `on_created(stream_id)` runs when the id arrives, 0 for a refused create. Pass `bidir` explicitly.
+- `events()` queues a `WebTransportNewStream` per stream the peer opens; a `WebTransportSession`
+  subclass that never reads `events()` sets `queue_new_streams = False`, or the queue grows by one
+  per stream for the session's life.
+- `StreamChain.parse_object_subgroup()` and `parse_object_subgroup_vi64()` raise `LengthFieldError`
+  (an `OverflowError`; from `aiopquic.exceptions` or `aiopquic.streamchain`) for a KVP value past its
+  block, and the vi64 one for a length no stream can carry (over 2^62-1), with `.field`, `.value`,
+  `.limit` and `.offset`. The input is malformed; `StreamUnderflow` asks for more bytes.
 - `reset_stream(sid, code, reliable_size=N)` (raw and WT) keeps the stream's first N bytes, for
   example a MoQT stream header, when both ends advertise RESET_STREAM_AT: on by default, raw QUIC
   can turn it off with `QuicConfiguration.reset_stream_at=False`; `reset_stream_at_negotiated()`
@@ -40,7 +51,9 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
 - `serve(..., retry=True)` validates client addresses with a Retry. `QuicConfiguration`:
   `cipher_suite`, `key_update_interval`, `supported_versions` (QUIC v2 by compatible version
   negotiation), `session_ticket_file` (resumption; with `connect(wait_connected=False)` writes
-  before the handshake go out as 0-RTT). `serve_webtransport(web_folder=)` serves files over HTTP/3.
+  before the handshake go out as 0-RTT), `batching` (off by default: when pacing holds a connection
+  back, wait for up to 10 packets of credit and send them together: fewer sends, burstier pacing).
+  `serve_webtransport(web_folder=)` serves files over HTTP/3.
 - `serve`, `serve_dispatch` and `serve_webtransport(..., workers=N)` (Linux, fixed port) run N
   picoquic contexts on one port with SO_REUSEPORT; the kernel spreads new connections by 4-tuple
   and each stays on its worker, also when the client's address changes (NAT rebinding,
