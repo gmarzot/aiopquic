@@ -1,11 +1,11 @@
-"""packet_train_mode reaches picoquic on raw QUIC and WebTransport, and a
+"""batching reaches picoquic on raw QUIC and WebTransport, and a
 transfer runs with it."""
 import asyncio
 import os
 
 import pytest
 
-from aiopquic._binding._transport import _packet_train_mode, _wt_packet_train_mode
+from aiopquic._binding._transport import _batching, _wt_batching
 from aiopquic.asyncio import QuicConnectionProtocol, connect, serve
 from aiopquic.asyncio.webtransport import connect_webtransport, serve_webtransport
 from aiopquic.quic.configuration import QuicConfiguration
@@ -24,7 +24,7 @@ PAYLOAD = 1 << 20
 
 
 def test_configuration_default_off():
-    assert QuicConfiguration().packet_train_mode is False
+    assert QuicConfiguration().batching is False
 
 
 class _Sink(QuicConnectionProtocol):
@@ -43,8 +43,8 @@ async def _until(cond, timeout=10.0):
             await asyncio.sleep(0.01)
 
 
-@pytest.mark.parametrize("trains", [True, False])
-async def test_quic_connection_carries_mode(trains):
+@pytest.mark.parametrize("on", [True, False])
+async def test_quic_connection_carries_mode(on):
     port = next_port()
     servers = []
 
@@ -54,20 +54,20 @@ async def test_quic_connection_carries_mode(trains):
         return proto
 
     scfg = QuicConfiguration(is_client=False, alpn_protocols=[ALPN],
-                             packet_train_mode=trains)
+                             batching=on)
     scfg.load_cert_chain(CERT_FILE, KEY_FILE)
     ccfg = QuicConfiguration(is_client=True, alpn_protocols=[ALPN],
                              server_name=SNI, cafile=CA_FILE,
-                             packet_train_mode=trains)
+                             batching=on)
     server = await serve("127.0.0.1", port, configuration=scfg,
                          create_protocol=_make)
     try:
         async with connect("127.0.0.1", port, configuration=ccfg) as client:
-            assert _packet_train_mode(client._quic._cnx_ptr) == int(trains)
+            assert _batching(client._quic._cnx_ptr) == int(on)
             sid = client._quic.get_next_available_stream_id()
             client._quic.send_stream_data(sid, b"x" * PAYLOAD, end_stream=True)
             await _until(lambda: servers and servers[0].received == PAYLOAD)
-            assert _packet_train_mode(servers[0]._quic._cnx_ptr) == int(trains)
+            assert _batching(servers[0]._quic._cnx_ptr) == int(on)
     finally:
         server.close()
 
@@ -80,8 +80,8 @@ async def test_webtransport_session_carries_mode():
         if not accepted.done():
             accepted.set_result(session)
 
-    scfg = QuicConfiguration(is_client=False, packet_train_mode=True)
-    ccfg = QuicConfiguration(is_client=True, packet_train_mode=True)
+    scfg = QuicConfiguration(is_client=False, batching=True)
+    ccfg = QuicConfiguration(is_client=True, batching=True)
     server = await serve_webtransport("127.0.0.1", port, "/wt", handler=handler,
                                       cert_file=CERT_FILE, key_file=KEY_FILE,
                                       configuration=scfg)
@@ -90,7 +90,7 @@ async def test_webtransport_session_carries_mode():
                                         ca_file=CA_FILE,
                                         configuration=ccfg) as session:
             peer = await asyncio.wait_for(accepted, 3.0)
-            assert _wt_packet_train_mode(session._state) == 1
-            assert _wt_packet_train_mode(peer._state) == 1
+            assert _wt_batching(session._state) == 1
+            assert _wt_batching(peer._state) == 1
     finally:
         server.close()

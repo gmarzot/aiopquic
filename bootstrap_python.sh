@@ -82,7 +82,7 @@ ${UV_PIP_INSTALL} build wheel setuptools "setuptools_scm[toml]>=9"
 #${UV_PIP_INSTALL} "git+https://github.com/cython/cython.git"
 ${UV_PIP_INSTALL} "cython==${CYTHON_VERSION}"
 ${UV_PIP_INSTALL} pytest pytest-asyncio pytest-cov pytest-xdist
-${UV_PIP_INSTALL} qh3
+${UV_PIP_INSTALL} 'qh3<2'
 
 version=$(python --version 2>&1 | awk '{print $NF}')
 if [ $? -ne 0 ]; then

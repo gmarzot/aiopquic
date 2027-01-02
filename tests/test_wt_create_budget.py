@@ -81,9 +81,11 @@ class RingTransport(Transport):
     def __init__(self):
         super().__init__()
         self.used = 0
+        self.walks = 0
 
-    def tx_data_ring_used(self, sc_ptr):
-        return self.used
+    def tx_data_backlog(self, scs, fin_scs=None):
+        self.walks += 1
+        return self.used * len(scs)
 
 
 def gated_session(cap):
@@ -174,3 +176,35 @@ async def test_one_large_create_passes_under_the_budget():
     task = await created(s, b"x" * (4 * cap))
     reply(s, 6)
     assert await task == 6
+
+
+async def test_gate_parks_over_cap_and_resumes_below_half(monkeypatch):
+    """Two streams whose rings together pass the cap park the session's
+    creates until they hold cap/2 or less; under the process-wide cap the
+    rings are not read."""
+    cap = 1 << 20
+    total = [cap]
+    monkeypatch.setattr(wt, "tx_data_bytes_queued", lambda: total[0])
+    s = gated_session(cap)
+    t = s._transport
+    s._stream_tx_ctxs = {2: 1, 6: 2}
+    t.used = cap
+    await asyncio.wait_for(s._await_tx_data_capacity(), 1)
+    assert s.create_stream_nowait(bidir=False)
+    assert t.walks == 0
+
+    total[0] = 8 * cap
+    t.used = cap // 2
+    await asyncio.wait_for(s._await_tx_data_capacity(), 1)
+    assert t.walks == 1
+
+    t.used = cap // 2 + 1
+    assert not s.create_stream_nowait(bidir=False)
+    waiter = asyncio.create_task(s._await_tx_data_capacity())
+    await asyncio.sleep(0.02)
+    assert not waiter.done()
+    t.used = cap // 4 + 1
+    await asyncio.sleep(0.02)
+    assert not waiter.done()
+    t.used = cap // 4
+    await asyncio.wait_for(waiter, 1)

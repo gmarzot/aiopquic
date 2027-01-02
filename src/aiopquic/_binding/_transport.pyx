@@ -19,6 +19,12 @@ import os
 import socket as _socket
 import sys
 
+from aiopquic.exceptions import StreamRingFull
+
+# sc->tx_drain_pending values below a need (stream_ctx.h).
+_TX_DRAIN_FULL = 2
+_TX_DRAIN_NAMES = {0: "none", 1: "next", 2: "full"}
+
 cimport cython
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
@@ -157,6 +163,8 @@ cdef extern from "picoquic.h":
         picoquic_pmtud_blocked
     void picoquic_set_default_pmtud_policy(picoquic_quic_t* quic,
                                            picoquic_pmtud_policy_enum pmtud_policy)
+    int PICOQUIC_INITIAL_MTU_IPV4
+    int PICOQUIC_INITIAL_MTU_IPV6
     int picoquic_set_cipher_suite(picoquic_quic_t* quic, int cipher_suite_id)
     void picoquic_set_default_crypto_epoch_length(picoquic_quic_t* quic,
                                                   uint64_t crypto_epoch_length_max)
@@ -442,6 +450,9 @@ cdef extern from "c/callback.h":
         aiopquic_cnx_table_t live_cnxs
         uint64_t cnt_tx_park_kept_active
         uint64_t cnt_tx_mark_active_skipped
+        uint64_t cnt_drain_owed_posted
+        uint64_t cnt_drain_owed_dropped
+        uint64_t cnt_drain_owed_released
         uint64_t worker_set_chain_applied
         uint64_t worker_set_chain_rejected
         uint64_t worker_set_chain_last_err
@@ -456,6 +467,8 @@ cdef extern from "c/callback.h":
     void aiopquic_ctx_destroy(aiopquic_ctx_t* ctx)
     void aiopquic_ctx_close_wake(aiopquic_ctx_t* ctx)
     void aiopquic_live_cnx_attach(aiopquic_ctx_t* ctx, picoquic_quic_t* quic)
+    int aiopquic_client_auth_install(aiopquic_ctx_t* ctx, picoquic_quic_t* quic,
+                                     const char* ca_file, int optional)
     picoquic_cnx_t* aiopquic_cnx_resolve(aiopquic_ctx_t* ctx,
                                          const void* handle)
     void aiopquic_clear_rx(aiopquic_ctx_t* ctx)
@@ -480,6 +493,7 @@ cdef extern from "c/callback.h":
     size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
                                     picoquic_iovec_t* list, size_t count)
     void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx, const char* csv)
+    void aiopquic_ctx_set_alpn(aiopquic_ctx_t* ctx, const char* alpn)
 
     # picoquic-side audit loaders (defined in third_party/picoquic/
     # picoquic/frames.c). Forward-declared in callback.h above.
@@ -504,6 +518,7 @@ cdef extern from "c/callback.h":
         picoquic_connection_id_t cid_remote
         picoquic_connection_id_t cid_initial
         picoquic_path_quality_t path_quality
+        uint64_t time_us
         uint64_t cc_state
         uint64_t cc_param
         uint64_t data_sent
@@ -511,6 +526,16 @@ cdef extern from "c/callback.h":
         aiopquic_addr_t peer_addr
         aiopquic_addr_t local_addr
         uint8_t session_resumed
+        uint32_t peer_cert_len
+        uint16_t sni_len
+        uint16_t alpns_len
+        uint32_t send_mtu
+        uint32_t send_mtu_max_tried
+        uint8_t mtu_probe_sent
+        uint32_t send_mtu_changes
+        uint64_t send_mtu_changed_us
+        uint64_t packets_sent
+        uint64_t packets_received
 
 cdef extern from "c/callback.h":
     picoquic_network_thread_ctx_t* aiopquic_start_client_loop(
@@ -611,6 +636,7 @@ cdef extern from "c/stream_ctx.h":
         uint64_t bytes_pending_release
         uint32_t tx_drain_pending
         uint8_t  pending_destroy
+        uint8_t  tx_reset_pending
         # Observability counters (single-writer; relaxed semantics).
         uint64_t cnt_drain_arms
         uint64_t cnt_drain_fires
@@ -654,6 +680,14 @@ cdef extern from "c/stream_ctx.h":
         aiopquic_stream_ctx_t* sc)
     void aiopquic_clear_tx_data_drain_pending(
         aiopquic_stream_ctx_t* sc)
+    void aiopquic_stream_ctx_tx_drain_need(
+        aiopquic_stream_ctx_t* sc, uint32_t need)
+    int aiopquic_stream_ctx_tx_drain_size_full(
+        aiopquic_stream_ctx_t* sc, uint32_t need)
+    uint32_t aiopquic_stream_ctx_tx_drain_take(aiopquic_stream_ctx_t* sc)
+    int aiopquic_stream_ctx_tx_drain_due(
+        aiopquic_stream_ctx_t* sc, aiopquic_stream_buf_t* sb,
+        uint32_t armed)
     void aiopquic_chunks_alive_inc()
     void aiopquic_chunks_alive_dec()
     uint64_t aiopquic_cnt_sc_created_load()
@@ -752,6 +786,9 @@ cdef extern from "pico_webtransport.h":
 
 
 cdef extern from "c/h3wt_callback.h":
+    ctypedef struct aiopquic_bytes_t:
+        uint32_t len
+        uint8_t data[]
     ctypedef struct aiopquic_wt_session_t:
         aiopquic_ctx_t* bridge
         picoquic_cnx_t* cnx
@@ -762,6 +799,11 @@ cdef extern from "c/h3wt_callback.h":
         int session_ready
         int session_closing
         char* wt_protocol
+        aiopquic_bytes_t* client_sni
+        aiopquic_bytes_t* client_authority
+        aiopquic_bytes_t* client_path
+        aiopquic_bytes_t* client_origin
+        aiopquic_bytes_t* client_protocols
 
     aiopquic_wt_session_t* aiopquic_wt_session_create(aiopquic_ctx_t* bridge)
     void aiopquic_wt_session_destroy(aiopquic_wt_session_t* s)
@@ -841,6 +883,13 @@ def tx_data_bytes_queued():
     producer run-ahead that per-stream caps can't see because
     short-stream churn resets the per-stream budget every rollover."""
     return aiopquic_tx_data_bytes_queued()
+
+
+cdef inline uint32_t _sc_tx_used(uintptr_t sc_ptr) noexcept:
+    cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
+    if sc is NULL or sc.tx is NULL:
+        return 0
+    return aiopquic_stream_buf_used(sc.tx)
 
 
 cdef class StreamChunk:
@@ -1075,6 +1124,25 @@ cdef class RingBuffer:
         return result
 
 
+def _unpack_names(bytes names):
+    """The str names of an aiopquic_names_add() list."""
+    out = []
+    i = 0
+    while i < len(names):
+        n = names[i]
+        out.append(names[i + 1:i + 1 + n].decode('utf-8', 'replace'))
+        i += 1 + n
+    return out
+
+
+cdef object _peer_str(const aiopquic_bytes_t* b):
+    """Peer bytes as str, or None when the peer sent none."""
+    if b is NULL:
+        return None
+    return PyBytes_FromStringAndSize(
+        <const char*>b.data, b.len).decode('utf-8', 'replace')
+
+
 def _format_sockaddr(family, addr, port):
     """(host, port) from a snapshot address, or None when unknown.
     An IPv4-mapped IPv6 address is returned as IPv4."""
@@ -1277,8 +1345,249 @@ def _check_openssl():
             "loaded that copy first, often Python's ssl module; put the %s "
             "library directory on LD_LIBRARY_PATH", built, loaded, path, built)
 
+cdef extern from *:
+    """
+    #include <openssl/x509v3.h>
+    #include <openssl/bio.h>
+    #include <openssl/bn.h>
+    /* notBefore (0) or notAfter (1) as ssl.SSLSocket.getpeercert() prints
+     * them. Length, or -1. */
+    static int aiopquic_x509_time(X509* x, int what, char* buf, int cap) {
+        BIO* b = BIO_new(BIO_s_mem());
+        if (b == NULL) return -1;
+        int ok = ASN1_TIME_print(b, what ? X509_get0_notAfter(x)
+                                         : X509_get0_notBefore(x));
+        int n = ok ? BIO_read(b, buf, cap) : -1;
+        BIO_free(b);
+        return n;
+    }
+    /* The serial number in uppercase hex, whole; free with OPENSSL_free. */
+    static char* aiopquic_x509_serial(X509* x) {
+        BIGNUM* bn = ASN1_INTEGER_to_BN(X509_get0_serialNumber(x), NULL);
+        char* hex = bn ? BN_bn2hex(bn) : NULL;
+        BN_free(bn);
+        return hex;
+    }
+    /* An object's name, as OBJ_obj2txt gives it, whatever its length;
+     * free with OPENSSL_free. */
+    static char* aiopquic_obj_text(const ASN1_OBJECT* o) {
+        int n = OBJ_obj2txt(NULL, 0, o, 0);
+        if (n < 0) return NULL;
+        char* t = (char*)OPENSSL_malloc((size_t)n + 1);
+        if (t != NULL && OBJ_obj2txt(t, n + 1, o, 0) < 0) {
+            OPENSSL_free(t);
+            return NULL;
+        }
+        return t;
+    }
+    static void* aiopquic_x509_name(X509* x, int issuer) {
+        return issuer ? X509_get_issuer_name(x) : X509_get_subject_name(x);
+    }
+    static int aiopquic_name_count(void* name) {
+        return X509_NAME_entry_count((X509_NAME*)name);
+    }
+    /* Entry i of a name: its RDN index, attribute name (*key) and UTF-8
+     * value (*val), both freed by the caller with OPENSSL_free. Value
+     * length; -1 when the name or the value cannot be converted. */
+    static int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                                   unsigned char** val) {
+        X509_NAME_ENTRY* e = X509_NAME_get_entry((X509_NAME*)name, i);
+        *rdn = X509_NAME_ENTRY_set(e);
+        *val = NULL;
+        *key = aiopquic_obj_text(X509_NAME_ENTRY_get_object(e));
+        if (*key == NULL) return -1;
+        return ASN1_STRING_to_UTF8(val, X509_NAME_ENTRY_get_data(e));
+    }
+    static void* aiopquic_x509_san(X509* x) {
+        return X509_get_ext_d2i(x, NID_subject_alt_name, NULL, NULL);
+    }
+    static int aiopquic_san_count(void* g) {
+        return sk_GENERAL_NAME_num((GENERAL_NAMES*)g);
+    }
+    /* Type of subjectAltName entry i (GEN_*): the bytes of a DNS, URI,
+     * email or IP entry in *data, *len; a DirName's X509_NAME or an RID's
+     * object in *ptr. */
+    static int aiopquic_san_entry(void* g, int i, const unsigned char** data,
+                                  int* len, void** ptr) {
+        GENERAL_NAME* n = sk_GENERAL_NAME_value((GENERAL_NAMES*)g, i);
+        ASN1_STRING* v = NULL;
+        *ptr = NULL;
+        switch (n->type) {
+        case GEN_DNS: v = n->d.dNSName; break;
+        case GEN_URI: v = n->d.uniformResourceIdentifier; break;
+        case GEN_EMAIL: v = n->d.rfc822Name; break;
+        case GEN_IPADD: v = n->d.iPAddress; break;
+        case GEN_DIRNAME: *ptr = n->d.directoryName; break;
+        case GEN_RID: *ptr = n->d.registeredID; break;
+        }
+        *data = v ? ASN1_STRING_get0_data(v) : NULL;
+        *len = v ? ASN1_STRING_length(v) : 0;
+        return n->type;
+    }
+    static void aiopquic_san_free(void* g) {
+        GENERAL_NAMES_free((GENERAL_NAMES*)g);
+    }
+    """
+    ctypedef struct X509
+    X509* d2i_X509(X509** a, const unsigned char** pp, long length)
+    void X509_free(X509* x)
+    long X509_get_version(const X509* x)
+    void OPENSSL_free(void* p)
+    int aiopquic_x509_time(X509* x, int what, char* buf, int cap)
+    char* aiopquic_x509_serial(X509* x)
+    char* aiopquic_obj_text(const void* o)
+    void* aiopquic_x509_name(X509* x, int issuer)
+    int aiopquic_name_count(void* name)
+    int aiopquic_name_entry(void* name, int i, int* rdn, char** key,
+                            unsigned char** val)
+    void* aiopquic_x509_san(X509* x)
+    int aiopquic_san_count(void* g)
+    int aiopquic_san_entry(void* g, int i, const unsigned char** data,
+                           int* len, void** ptr)
+    void aiopquic_san_free(void* g)
+    enum:
+        GEN_OTHERNAME
+        GEN_EMAIL
+        GEN_DNS
+        GEN_X400
+        GEN_DIRNAME
+        GEN_EDIPARTY
+        GEN_URI
+        GEN_IPADD
+        GEN_RID
+
+
+cdef object _ossl_str(char* p):
+    """An ASCII string OpenSSL allocated, freed here; None for NULL."""
+    if p is NULL:
+        return None
+    try:
+        return (<bytes>p).decode("ascii")
+    finally:
+        OPENSSL_free(p)
+
+
+cdef object _text_or_bytes(bytes raw):
+    """raw as str when it is UTF-8, else the bytes themselves, so a value
+    that is not UTF-8 can never equal one that is."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
+cdef object _x509_time(X509* x, int what):
+    cdef char buf[64]
+    cdef int n = aiopquic_x509_time(x, what, buf, sizeof(buf))
+    return buf[:n].decode("ascii", "replace") if n > 0 else None
+
+
+cdef object _x509_name(void* name):
+    """getpeercert()'s name shape: a tuple of RDNs, each a tuple of
+    (attribute, value) pairs."""
+    cdef char* key = NULL
+    cdef unsigned char* val = NULL
+    cdef int i, rdn = 0, n
+    rdns = []
+    cur = None
+    last = None
+    if name is NULL:
+        return ()
+    for i in range(aiopquic_name_count(name)):
+        n = aiopquic_name_entry(name, i, &rdn, &key, &val)
+        attr = _ossl_str(key)
+        key = NULL
+        if n < 0 or attr is None:
+            OPENSSL_free(val)
+            raise ValueError("certificate name entry that cannot be decoded")
+        value = _text_or_bytes(val[:n])
+        OPENSSL_free(val)
+        val = NULL
+        if last is None or rdn != last:
+            cur = []
+            rdns.append(cur)
+            last = rdn
+        cur.append((attr, value))
+    return tuple(tuple(r) for r in rdns)
+
+
+_SAN_UNSUPPORTED = {GEN_OTHERNAME: "othername", GEN_X400: "X400Name",
+                    GEN_EDIPARTY: "EdiPartyName"}
+
+
+cdef object _x509_alt_names(X509* x):
+    cdef void* g = aiopquic_x509_san(x)
+    cdef const unsigned char* data
+    cdef void* ptr
+    cdef int i, kind, n
+    if g is NULL:
+        return None
+    names = []
+    try:
+        for i in range(aiopquic_san_count(g)):
+            kind = aiopquic_san_entry(g, i, &data, &n, &ptr)
+            if kind == GEN_DIRNAME:
+                names.append(("DirName", _x509_name(ptr)))
+            elif kind == GEN_RID:
+                names.append(("Registered ID", _ossl_str(aiopquic_obj_text(ptr))))
+            elif kind == GEN_IPADD:
+                raw = data[:n] if data is not NULL else b""
+                if n == 4:
+                    names.append(("IP Address", ".".join(str(b) for b in raw)))
+                elif n == 16:
+                    names.append(("IP Address", ":".join(
+                        "%X" % (raw[j] << 8 | raw[j + 1]) for j in range(0, 16, 2))))
+                else:
+                    names.append(("IP Address", "<invalid>"))
+            elif kind in (GEN_DNS, GEN_URI, GEN_EMAIL):
+                label = ("DNS" if kind == GEN_DNS else
+                         "URI" if kind == GEN_URI else "email")
+                names.append((label, _text_or_bytes(data[:n])
+                               if data is not NULL else ""))
+            else:
+                names.append((_SAN_UNSUPPORTED.get(kind, "othername"),
+                              "<unsupported>"))
+    finally:
+        aiopquic_san_free(g)
+    return tuple(names)
+
+
+cdef object _serial(X509* x):
+    hex = _ossl_str(aiopquic_x509_serial(x))
+    return "00" if hex == "0" else hex
+
+
+def _decode_certificate(der):
+    """A DER certificate as a dict shaped like
+    ssl.SSLSocket.getpeercert(): subject, issuer, version, serialNumber,
+    notBefore, notAfter and, when present, subjectAltName. A name or SAN
+    value that is not UTF-8 is returned as bytes. Raises ValueError for a
+    name entry or object name that cannot be decoded."""
+    cdef bytes b = bytes(der)
+    cdef const unsigned char* p = b
+    cdef X509* x = d2i_X509(NULL, &p, len(b))
+    if x is NULL:
+        raise ValueError("not a DER certificate")
+    try:
+        out = {
+            'subject': _x509_name(aiopquic_x509_name(x, 0)),
+            'issuer': _x509_name(aiopquic_x509_name(x, 1)),
+            'version': X509_get_version(x) + 1,
+            'serialNumber': _serial(x),
+            'notBefore': _x509_time(x, 0),
+            'notAfter': _x509_time(x, 1),
+        }
+        alt = _x509_alt_names(x)
+        if alt is not None:
+            out['subjectAltName'] = alt
+        return out
+    finally:
+        X509_free(x)
+
+
 _PMTUD_POLICIES = {
     "basic": picoquic_pmtud_basic,
+    "required": picoquic_pmtud_required,
     "delayed": picoquic_pmtud_delayed,
     "blocked": picoquic_pmtud_blocked,
 }
@@ -1650,6 +1959,25 @@ cdef inline void _fanout_unref(fanout_dest_t* e) noexcept:
         aiopquic_stream_ctx_destroy(<aiopquic_stream_ctx_t*>e.ptr)
 
 
+cdef inline void _count_mtu_change(object prev, aiopquic_cnx_snapshot_t* s):
+    """Carries the send_mtu change count from the cnx's previous snapshot
+    (bytes, or None before its first) into s, counting one if the size
+    moved."""
+    cdef const aiopquic_cnx_snapshot_t* p
+    cdef uint32_t seen
+    if prev is None:
+        seen = (PICOQUIC_INITIAL_MTU_IPV6 if s.peer_addr.family == 6
+                else PICOQUIC_INITIAL_MTU_IPV4)
+    else:
+        p = <const aiopquic_cnx_snapshot_t*><const char*>prev
+        seen = p.send_mtu
+        s.send_mtu_changes = p.send_mtu_changes
+        s.send_mtu_changed_us = p.send_mtu_changed_us
+    if s.send_mtu != 0 and seen != 0 and s.send_mtu != seen:
+        s.send_mtu_changes += 1
+        s.send_mtu_changed_us = s.time_us
+
+
 cdef class TransportContext:
     """
     Manages the picoquic context and network thread.
@@ -1677,6 +2005,7 @@ cdef class TransportContext:
     cdef picoquic_network_thread_ctx_t* _thread_ctx
     cdef picoquic_packet_loop_param_t _param
     cdef bint _started
+    cdef int _client_auth
     cdef uint32_t _max_connections
     # WT server-mode storage; must persist for picoquic's lifetime.
     cdef bytes _wt_path_bytes
@@ -1738,6 +2067,11 @@ cdef class TransportContext:
     # cnxs whose snapshot drops at the next drain; cnxs already sent a
     # refresh this drain cycle.
     cdef dict _cnx_snapshots
+    # Verified client certificate (DER) per cnx ptr, dropped with its snapshot.
+    cdef dict _peer_certs
+    # (server name, ALPN offer) a client sent, as bytes, per cnx ptr of a
+    # server; dropped with its snapshot.
+    cdef dict _client_hellos
     cdef list _snapshot_drops
     cdef set _refresh_posted
     # References the last drain_rx batch holds; see release_batch().
@@ -1782,6 +2116,8 @@ cdef class TransportContext:
         self._fanout_fail_marks = 0
         self._test_stream_ctxs = {}
         self._cnx_snapshots = {}
+        self._peer_certs = {}
+        self._client_hellos = {}
         self._snapshot_drops = []
         self._refresh_posted = set()
         self._batch_refs = NULL
@@ -1959,6 +2295,9 @@ cdef class TransportContext:
             'tx_event_dropped_dead_cnx': self._ctx.cnt_tx_event_dropped_dead_cnx,
             'live_cnxs': self._ctx.live_cnxs.live,
             'tx_park_kept_active': self._ctx.cnt_tx_park_kept_active,
+            'drain_owed_posted': self._ctx.cnt_drain_owed_posted,
+            'drain_owed_dropped': self._ctx.cnt_drain_owed_dropped,
+            'drain_owed_released': self._ctx.cnt_drain_owed_released,
             'tx_mark_active_skipped': self._ctx.cnt_tx_mark_active_skipped,
             'tx_wrong_direction_dropped': self._ctx.cnt_tx_wrong_direction_dropped,
             'tx_reattach_after_close': self._ctx.cnt_tx_reattach_after_close,
@@ -2055,6 +2394,7 @@ cdef class TransportContext:
             'last_drain_arm_ns': sc.last_drain_arm_ns,
             'last_drain_fire_ns': sc.last_drain_fire_ns,
             'tx_used_now': aiopquic_stream_buf_used(sc.tx) if sc.tx is not NULL else 0,
+            'tx_free_now': aiopquic_stream_buf_free(sc.tx) if sc.tx is not NULL else 0,
             'tx_drain_pending_now': sc.tx_drain_pending,
         }
 
@@ -2118,17 +2458,22 @@ cdef class TransportContext:
                 arm_ns = sc['last_drain_arm_ns']
                 fire_ns = sc['last_drain_fire_ns']
                 tx_used = sc['tx_used_now']
+                tx_free = sc['tx_free_now']
                 pending = sc['tx_drain_pending_now']
-                # Status flag — STUCK if there's an outstanding arm
-                # OR pending=1 with sc->tx still holding bytes.
+                # A need the ring cannot meet yet is a writer waiting for
+                # room. Any other arm left since the last fire is STUCK.
                 status = ""
-                if arm_ns > fire_ns and arm_ns > 0:
+                if pending > _TX_DRAIN_FULL and tx_free < pending:
+                    status = "  waiting for room"
+                elif arm_ns > fire_ns and arm_ns > 0:
                     delta_ms = (now_ns - arm_ns) / 1e6
                     status = f"  ** STUCK arm {delta_ms:.1f}ms ago **"
                     stuck.append((sid, delta_ms, tx_used))
+                armed = _TX_DRAIN_NAMES.get(pending, f"need={pending}")
                 print(f"  sid={sid:<5} sc=0x{sc_ptr:x} "
                       f"arms={arms} fires={fires} dropped={dropped} "
-                      f"tx_used={tx_used} pending={pending}{status}",
+                      f"tx_used={tx_used} tx_free={tx_free} "
+                      f"pending={armed}{status}",
                       file=file, flush=True)
             if stuck:
                 print(f"  ** {len(stuck)} stream(s) with outstanding arm — "
@@ -2224,6 +2569,29 @@ cdef class TransportContext:
             return 0
         return aiopquic_stream_buf_used(sc.tx)
 
+    def tx_data_backlog(self, dict scs not None, dict fin_scs=None):
+        """Bytes queued in the sc->tx rings of the sc pointers held as
+        values of scs and fin_scs, summed in one call. Entries of fin_scs
+        whose ring is empty are removed."""
+        cdef uint64_t total = 0
+        cdef uint32_t used
+        cdef list empty = None
+        for v in scs.values():
+            total += _sc_tx_used(<uintptr_t>v)
+        if fin_scs:
+            for k, v in fin_scs.items():
+                used = _sc_tx_used(<uintptr_t>v)
+                if used:
+                    total += used
+                elif empty is None:
+                    empty = [k]
+                else:
+                    empty.append(k)
+            if empty is not None:
+                for k in empty:
+                    del fin_scs[k]
+        return total
+
     def tx_data_ring_sent(self, uintptr_t sc_ptr):
         """Cumulative bytes picoquic has taken from a stream's sc->tx ring
         into packets; monotonic. 0 for NULL or a stream without sc->tx."""
@@ -2250,6 +2618,28 @@ cdef class TransportContext:
         cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
         aiopquic_set_tx_data_drain_pending(sc)
 
+    def set_tx_data_drain_need(self, uintptr_t sc_ptr, uint32_t need,
+                               bint own_full=False):
+        """Arm the per-stream sc->tx drain signal for a writer that needs
+        `need` bytes free: the worker fires SPSC_EVT_STREAM_TX_DRAINED
+        once sc->tx has that much room (capped at its capacity, so an
+        empty ring always fires), or when the stream ends or a pending
+        reset holds its tail. A next-drain arm stays; of two needs the
+        smaller holds. Recheck the ring after the arm, as with
+        set_tx_data_drain_pending.
+
+        own_full: called right after this writer's send raised
+        StreamRingFull, with no await in between: only replace the
+        next-drain arm that send left, and no recheck is needed.
+        """
+        if sc_ptr == 0:
+            return
+        cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*><void*>sc_ptr
+        if own_full:
+            aiopquic_stream_ctx_tx_drain_size_full(sc, need)
+        else:
+            aiopquic_stream_ctx_tx_drain_need(sc, need)
+
     def clear_tx_data_drain_pending(self, uintptr_t sc_ptr):
         """Clear the per-stream sc->tx drain signal. Called by the
         producer when a recheck shows pressure dropped between arm and
@@ -2268,9 +2658,25 @@ cdef class TransportContext:
 
     cdef object _store_snapshot(self, uintptr_t cnx_ptr, void* buf,
                                 Py_ssize_t length):
-        if length == sizeof(aiopquic_cnx_snapshot_t):
+        """Cache a snapshot; a first snapshot may carry the peer's
+        certificate DER, then a client's server name and ALPN offer, after
+        the struct."""
+        cdef Py_ssize_t n = sizeof(aiopquic_cnx_snapshot_t)
+        cdef aiopquic_cnx_snapshot_t* s = <aiopquic_cnx_snapshot_t*>buf
+        cdef const char* tail
+        if length >= n and length == (n + s.peer_cert_len + s.sni_len
+                                      + s.alpns_len):
+            _count_mtu_change(self._cnx_snapshots.get(cnx_ptr), s)
             self._cnx_snapshots[cnx_ptr] = PyBytes_FromStringAndSize(
-                <char*>buf, length)
+                <char*>buf, n)
+            if s.peer_cert_len:
+                self._peer_certs[cnx_ptr] = PyBytes_FromStringAndSize(
+                    <char*>buf + n, s.peer_cert_len)
+            if s.sni_len or s.alpns_len:
+                tail = <char*>buf + n + s.peer_cert_len
+                self._client_hellos[cnx_ptr] = (
+                    PyBytes_FromStringAndSize(tail, s.sni_len),
+                    PyBytes_FromStringAndSize(tail + s.sni_len, s.alpns_len))
         free(buf)
 
     cdef object _forget_snapshot(self, uintptr_t cnx_ptr):
@@ -2294,6 +2700,8 @@ cdef class TransportContext:
         for cnx_ptr, snap in self._snapshot_drops:
             if self._cnx_snapshots.get(cnx_ptr) is snap:
                 del self._cnx_snapshots[cnx_ptr]
+                self._peer_certs.pop(cnx_ptr, None)
+                self._client_hellos.pop(cnx_ptr, None)
         self._snapshot_drops = []
 
     cdef object _post_refresh(self, uintptr_t cnx_ptr):
@@ -2350,6 +2758,17 @@ cdef class TransportContext:
         if s.alpn[0] == 0:
             return None
         return (<bytes>(<char*>s.alpn)).decode('ascii', 'replace')
+
+    def client_hello_info(self, uintptr_t cnx_ptr):
+        """(server name or None, offered ALPNs) from the ClientHello of a
+        server's cnx: peer input, unverified, cut at 255 and 1024 bytes.
+        (None, []) on a client's cnx, a NULL or a closed one."""
+        hello = self._client_hellos.get(cnx_ptr)
+        if hello is None:
+            return None, []
+        sni, alpns = hello
+        return (sni.decode('utf-8', 'replace') if sni else None,
+                _unpack_names(alpns))
 
     def transport_parameters(self, uintptr_t cnx_ptr, bint local=False):
         """Negotiated transport parameters as a dict — the REMOTE
@@ -2426,6 +2845,21 @@ cdef class TransportContext:
                                 PyBytes_FromStringAndSize(<char*>s.peer_addr.addr, 16),
                                 s.peer_addr.port)
 
+    def peer_certificate(self, uintptr_t cnx_ptr, bint binary_form=False):
+        """The certificate the peer presented and this server verified,
+        or None: none was sent, the server does not ask for one, or
+        before the handshake. binary_form=True returns its DER; else a
+        dict shaped like ssl.SSLSocket.getpeercert(), in which a name or
+        SAN value that is not valid UTF-8 is bytes, never str. Raises
+        ValueError for a name entry whose value cannot be converted to
+        UTF-8 or whose attribute OID cannot be written out."""
+        if cnx_ptr == 0:
+            return None
+        der = self._peer_certs.get(cnx_ptr)
+        if der is None or binary_form:
+            return der
+        return _decode_certificate(der)
+
     def local_address(self, uintptr_t cnx_ptr):
         """This side's (host, port) on the connection's path, as
         peer_address()."""
@@ -2458,8 +2892,27 @@ cdef class TransportContext:
         flags (bits 16-20); the model bandwidth in bytes per second.
         cubic: the state and W_max in packets.
 
+        `send_mtu` is the default path's packet size, UDP payload bytes:
+        1252 (IPv4) or 1232 (IPv6) until an MTU probe is acked.
+        `send_mtu_max_tried`: the size of the last probe lost, 0 while
+        none was; `mtu_probe_sent`: a probe is in flight.
+        `send_mtu_changes` counts changes of `send_mtu` from one snapshot
+        to the next (from the start size before the first);
+        `send_mtu_changed_us` is the `time_us` of the snapshot that saw
+        the last, 0 before any. Changes that undo each other between two
+        snapshots are not seen.
+
+        `packets_sent` and `packets_received` count the whole connection
+        (all paths, all packet types): UDP datagrams prepared for sending,
+        with packets coalesced in one datagram counted once, and QUIC
+        packets received and accepted, each coalesced packet counted.
+        `sent` is the next packet number, not a count.
+
         Values are as of the last worker snapshot; each call asks for a
-        fresh one. Returns an empty dict on NULL cnx_ptr (cnx torn down
+        fresh one, and any caller's request replaces it. `time_us` is the
+        worker's picoquic time when it was taken, in microseconds: a rate
+        is a counter's delta over its delta, not over the caller's own
+        interval. Returns an empty dict on NULL cnx_ptr (cnx torn down
         or never opened) or before the first snapshot; callers should
         treat empty as 'no data'.
         """
@@ -2491,6 +2944,14 @@ cdef class TransportContext:
             'bytes_received': q.bytes_received,
             'cc_state': s.cc_state,
             'cc_param': s.cc_param,
+            'time_us': s.time_us,
+            'send_mtu': s.send_mtu,
+            'send_mtu_max_tried': s.send_mtu_max_tried,
+            'mtu_probe_sent': bool(s.mtu_probe_sent),
+            'send_mtu_changes': s.send_mtu_changes,
+            'send_mtu_changed_us': s.send_mtu_changed_us,
+            'packets_sent': s.packets_sent,
+            'packets_received': s.packets_received,
         }
 
     @property
@@ -2833,9 +3294,7 @@ cdef class TransportContext:
                 sc_ptr,
             ))
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             if (entry.stream_ctx is not NULL and
                     aiopquic_rx_event_owns_sc(entry.event_type)):
@@ -3126,9 +3585,7 @@ cdef class TransportContext:
                 self._flush_pending_fc(pending_fc)
                 raise
             if (entry.event_type == SPSC_EVT_CLOSE or
-                    entry.event_type == SPSC_EVT_APP_CLOSE or
-                    entry.event_type == SPSC_EVT_WT_SESSION_CLOSED or
-                    entry.event_type == SPSC_EVT_WT_SESSION_REFUSED):
+                    entry.event_type == SPSC_EVT_APP_CLOSE):
                 self._forget_snapshot(<uintptr_t>entry.cnx)
             aiopquic_rx_event_release(entry)
             spsc_ring_pop(self._ctx.rx_event_ring)
@@ -4324,11 +4781,12 @@ cdef class TransportContext:
               bint reset_stream_at=True,
               uint32_t client_sockets=0,
               congestion_control_options=None,
-              bint packet_train_mode=False,
+              bint batching=False,
               bint is_port_shared=False,
               reset_seed=None,
               ticket_key=None,
-              cid_steer=None):
+              cid_steer=None,
+              int client_auth=0):
         """
         Create the picoquic context and start the network thread. Returns
         once its sockets are bound; a client with `client_sockets` above 1
@@ -4336,10 +4794,11 @@ cdef class TransportContext:
 
         Args:
             port: Local UDP port (0 = ephemeral for clients).
-            cert_file: Path to TLS certificate (server mode).
-            key_file: Path to TLS private key (server mode).
+            cert_file: Path to TLS certificate chain (PEM): the server's,
+                or the one a client presents when asked.
+            key_file: Path to its private key (PEM, unencrypted).
             alpn: Default ALPN string (e.g. "h3", "moq-chat").
-            is_client: Client mode; servers do not verify peers.
+            is_client: Client mode.
             client_sockets: Above 1, on a client with no fixed port or host,
                 connections send from that many sockets in turn, on Linux.
             verify_peer: Client mode: verify the server's certificate chain
@@ -4347,7 +4806,13 @@ cdef class TransportContext:
                 certificate.
             ca_file: Client mode: PEM bundle of trusted roots. Default:
                 certifi's bundle. A file with no loadable certificate
-                raises rather than leaving verification off.
+                raises rather than leaving verification off. Server mode
+                with client_auth: the roots client certificates must
+                chain to; required.
+            client_auth: Server mode: 0 asks clients for no certificate,
+                1 asks and admits a client that sends none, 2 refuses a
+                client without one. A certificate sent that does not
+                verify against ca_file is refused either way.
             key_exchange_groups: TLS key-exchange groups in preference
                 order, IANA ids (KEX_X25519MLKEM768 first gives a
                 post-quantum key share). Default: classic first,
@@ -4367,8 +4832,10 @@ cdef class TransportContext:
             web_folder: Server mode with wt_path: serve files from this
                 directory to HTTP/3 GET requests outside the WT path.
             pmtud_policy: picoquic path MTU discovery policy: "basic" (probe
-                opportunistically), "delayed" (only with a lot to send) or
-                "blocked"; None keeps picoquic's default (basic).
+                when nothing else is ready to send), "required" (probe
+                ahead of data once the handshake completes), "delayed"
+                (only with a lot to send) or "blocked"; None keeps
+                picoquic's default (basic).
             ip_family: AF_INET, AF_INET6, or 0 for both; -1 picks both when
                 an IPv6 socket can bind [::]:port, else AF_INET (with a
                 warning unless the host has no IPv6). A server whose port
@@ -4400,7 +4867,7 @@ cdef class TransportContext:
                 picoquic's default (newreno).
             congestion_control_options: Option string for that algorithm,
                 passed to picoquic as is, e.g. "Q0.02" for bbr.
-            packet_train_mode: When pacing holds a connection back, wait
+            batching: When pacing holds a connection back, wait
                 for up to 10 packets of credit and send them together.
             max_datagram_frame_size: Max DATAGRAM frame size (0 = disabled).
             wt_path: Server-mode WebTransport path (e.g. "/moq").
@@ -4451,6 +4918,26 @@ cdef class TransportContext:
                            else ca_file)
             c_cert_root = b_cert_root
 
+        if client_auth not in (0, 1, 2):
+            raise ValueError(f"client_auth must be 0, 1 or 2, not {client_auth}")
+        if is_client:
+            client_auth = 0
+        self._client_auth = client_auth
+        cdef bytes b_client_ca
+        if client_auth:
+            if ca_file is None:
+                raise ValueError("client_auth needs ca_file, the client CA")
+            import ssl
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_verify_locations(
+                cafile=ca_file)
+            b_client_ca = (ca_file.encode() if isinstance(ca_file, str)
+                           else ca_file)
+        if cert_file is not None and key_file is not None:
+            # picoquic reports a bad pair only as a failed create.
+            import ssl
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(
+                cert_file, key_file)
+
         if cert_file is not None:
             b_cert = cert_file.encode() if isinstance(cert_file, str) else cert_file
             c_cert = b_cert
@@ -4470,6 +4957,15 @@ cdef class TransportContext:
             self._alpn_list_csv = b_alpn_csv
             aiopquic_ctx_set_alpn_list(self._ctx, <char*>self._alpn_list_csv)
             c_alpn = NULL
+        # One ALPN: the selector serves it too, as it sees the client's
+        # offer. It needs the bridge as picoquic's default callback context,
+        # which a WebTransport-only server does not have.
+        cdef bint select_alpn = not is_client and bool(alpn_list)
+        if (not is_client and not alpn_list and alpn
+                and (wt_path is None or dual)):
+            aiopquic_ctx_set_alpn(self._ctx, c_alpn)
+            c_alpn = NULL
+            select_alpn = True
 
         cdef picoquic_stream_data_cb_fn default_cb_fn = aiopquic_stream_cb
         cdef void* default_cb_ctx = <void*>self._ctx
@@ -4584,11 +5080,18 @@ cdef class TransportContext:
         self._ctx.quic = self._quic
         aiopquic_live_cnx_attach(self._ctx, self._quic)
 
-        # Multi-ALPN server: install the selector so picoquic picks the
+        if client_auth and aiopquic_client_auth_install(
+                self._ctx, self._quic, b_client_ca, client_auth == 1) != 0:
+            picoquic_free(self._quic)
+            self._quic = NULL
+            self._ctx.quic = NULL
+            raise ValueError(f"no certificate loaded from {ca_file!r}")
+
+        # Server with an allowlist: install the selector so picoquic picks the
         # highest mutual ALPN from the client's offer (default_alpn is
         # NULL → the selector is consulted). Clients drive their offer via
         # the request_alpn_list callback instead, so they need no install.
-        if alpn_list and not is_client:
+        if select_alpn:
             picoquic_set_alpn_select_fn_v2(self._quic, aiopquic_alpn_select_cb)
 
         # Congestion control, checked above. None keeps picoquic's
@@ -4608,7 +5111,7 @@ cdef class TransportContext:
                 picoquic_set_default_congestion_algorithm_ex(
                     self._quic, picoquic_get_congestion_algorithm(_c_cc),
                     self._cc_options)
-        if packet_train_mode:
+        if batching:
             picoquic_set_packet_train_mode(self._quic, 1)
 
         cdef bytes _b_log
@@ -4933,6 +5436,14 @@ cdef class TransportContext:
             raise BufferError("TX event ring full")
         self._ctx.cnt_tx_event_ring_pushes += 1
 
+    def _check_can_dial(self):
+        """Refuse a client connection on a transport that checks client
+        certificates: its verifier would judge the server against the
+        client CA and report the server's certificate as a client's."""
+        if self._client_auth:
+            raise RuntimeError(
+                "a transport with client_auth cannot open client connections")
+
     def create_client_connection(self, str host, int port,
                                   str sni=None, str alpn=None,
                                   uint32_t desired_version=0):
@@ -4953,6 +5464,7 @@ cdef class TransportContext:
         """
         if not self._started:
             raise RuntimeError("Transport not started")
+        self._check_can_dial()
 
         # Payload: aiopquic_connect_params_t | sni | alpn
         cdef bytes b_sni = (sni or host).encode()
@@ -5113,6 +5625,33 @@ cdef class WebTransportSessionState:
             return None
         return (<bytes>self._wt.wt_protocol).decode('ascii', 'replace')
 
+    # Server session: what the client sent, copied before NEW_SESSION and
+    # held until this object is freed.
+
+    @property
+    def client_sni(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_sni)
+
+    @property
+    def client_authority(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_authority)
+
+    @property
+    def client_path(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_path)
+
+    @property
+    def client_origin(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_origin)
+
+    @property
+    def client_protocols(self):
+        if self._wt is NULL or self._wt.client_protocols is NULL:
+            return []
+        return _unpack_names(PyBytes_FromStringAndSize(
+            <const char*>self._wt.client_protocols.data,
+            self._wt.client_protocols.len))
+
     def push_open(self, str host, int port, str path, str sni,
                   str wt_protocols="", int connect_protocol=0):
         """Push TX_WT_OPEN to the picoquic thread. Build the params
@@ -5125,6 +5664,7 @@ cdef class WebTransportSessionState:
         connect_protocol is AIOPQUIC_WT_CONNECT_*: 0 = "webtransport" with
         one "webtransport-h3" retry, 1 = "webtransport", 2 = "webtransport-h3".
         """
+        self._transport._check_can_dial()
         cdef bytes b_sni = sni.encode()
         # Empty client path → "/" (HTTP/3 root, RFC 9114 §4.3.1).
         cdef bytes b_path = b"/" if path == "" else path.encode()
@@ -5333,7 +5873,7 @@ cdef class WebTransportSessionState:
             <uint8_t>(1 if end_stream else 0))
         if rc == 0:
             # sc->tx full; tx_drain_pending armed inside helper.
-            raise BufferError(
+            raise StreamRingFull(
                 f"WT TX ring full (stream={stream_id}, "
                 f"need={data_len})"
             )
@@ -5636,6 +6176,19 @@ def _default_datagram_priority(TransportContext t):
     return aiopquic_test_default_datagram_priority(t._quic)
 
 
+def _set_peer_packet_size(TransportContext t, uint32_t size):
+    """Tell peers of later connections to send at most size bytes of UDP
+    payload (test only)."""
+    cdef picoquic_tp_t tp = picoquic_get_default_tp(t._quic)[0]
+    tp.max_packet_size = size
+    picoquic_set_default_tp(t._quic, &tp)
+
+
+def _send_length_max(TransportContext t):
+    """Longest send so far, or AIOPQUIC_SEND_LENGTH_MAX if larger (test only)."""
+    return t._param.send_length_max
+
+
 def _wt_datagram_priority(WebTransportSessionState st):
     """Datagram priority of a WT session's connection, -1 for none (test only)."""
     if st._wt is NULL:
@@ -5691,12 +6244,12 @@ def _wt_path0_cwin(WebTransportSessionState st):
     return aiopquic_test_cnx_path0_cwin(st._wt.cnx)
 
 
-def _packet_train_mode(uintptr_t cnx_ptr):
+def _batching(uintptr_t cnx_ptr):
     """1 if a connection's context paces in packet trains, else 0 (test only)."""
     return aiopquic_test_cnx_packet_train_mode(_cnx_of(cnx_ptr))
 
 
-def _wt_packet_train_mode(WebTransportSessionState st):
+def _wt_batching(WebTransportSessionState st):
     """Packet train mode of a WT session's context, -1 for none (test only)."""
     if st._wt is NULL:
         return -1
@@ -5704,24 +6257,77 @@ def _wt_packet_train_mode(WebTransportSessionState st):
 
 
 cdef extern from "c/litmus.h":
-    int64_t aiopquic_litmus_run(int kind, uint64_t rounds) nogil
+    int64_t aiopquic_litmus_run(int kind, uint64_t rounds,
+                                uint64_t* classes) nogil
+    int AIOPQUIC_LITMUS_CLASSES
 
 _LITMUS_KINDS = {
     'rx_notify': 0, 'tx_wake': 1, 'rx_event': 2,
     'tx_drain': 3, 'tx_ring': 4, 'dgram': 5, 'rx_drained': 6,
+    'tx_need': 7, 'tx_refill': 8, 'tx_mixed': 9, 'tx_two': 10,
 }
+
+# Outcome classes of the need rounds, in litmus.h order.
+_LITMUS_CLASSES = (
+    'take_none', 'take_next', 'take_full', 'take_need',
+    'rearm_won', 'rearm_lost', 'saw_pull', 'waits',
+    'size_won', 'size_lost',
+)
 
 
 def _litmus(str kind, uint64_t n):
     """Race one wake protocol's two sides on two threads for n rounds.
     Returns the number of lost wakes (test only)."""
+    return _litmus_classes(kind, n)[0]
+
+
+def _litmus_classes(str kind, uint64_t n):
+    """As _litmus, also returning how many rounds reached each outcome
+    class of the need rounds: (lost, {class: rounds}) (test only)."""
     cdef int k = _LITMUS_KINDS[kind]
     cdef int64_t lost
+    cdef uint64_t classes[16]
+    assert AIOPQUIC_LITMUS_CLASSES == len(_LITMUS_CLASSES) <= 16
+    memset(classes, 0, sizeof(classes))
     with nogil:
-        lost = aiopquic_litmus_run(k, n)
+        lost = aiopquic_litmus_run(k, n, classes)
     if lost < 0:
         raise MemoryError("litmus setup failed")
-    return lost
+    return lost, {name: classes[i] for i, name in enumerate(_LITMUS_CLASSES)}
+
+
+cdef extern from "c/callback.h":
+    uint32_t aiopquic_drain_push_faults_set(aiopquic_ctx_t* ctx, uint32_t n,
+                                            uint32_t kinds)
+
+# Kinds of drain-wake push _drain_push_faults refuses (callback.h).
+DRAIN_FAULT_NEXT = 1
+DRAIN_FAULT_FULL = 2
+DRAIN_FAULT_NEED = 4
+DRAIN_FAULT_OWED = 8
+
+
+def _drain_push_faults(TransportContext t, uint32_t n,
+                       uint32_t kinds=DRAIN_FAULT_NEED):
+    """Refuse the next n STREAM_TX_DRAINED pushes of the given kinds on t's
+    worker, as when the RX overflow cannot allocate; returns the count left
+    from an earlier call (test only)."""
+    return aiopquic_drain_push_faults_set(t._ctx, n, kinds)
+
+
+def _tx_drain_take(uintptr_t sc_ptr, int reset_pending=-1):
+    """The worker's drain check after a pull from sc's TX ring: the arm it
+    fires, 0 for none; a need not met yet stays armed. reset_pending 0 or
+    1 first sets sc's held-reset flag, a worker field (test only)."""
+    cdef aiopquic_stream_ctx_t* sc = <aiopquic_stream_ctx_t*>sc_ptr
+    if sc is NULL or sc.tx is NULL:
+        return 0
+    if reset_pending >= 0:
+        sc.tx_reset_pending = <uint8_t>reset_pending
+    cdef uint32_t armed = aiopquic_stream_ctx_tx_drain_take(sc)
+    if armed != 0 and aiopquic_stream_ctx_tx_drain_due(sc, sc.tx, armed):
+        return armed
+    return 0
 
 
 def _tx_wake_gate(uint32_t idle, uint64_t n):

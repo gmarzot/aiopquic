@@ -43,6 +43,9 @@ LIBURING_DIR="${SCRIPT_DIR}/third_party/liburing"
 BUILD_DIR="${PICOQUIC_DIR}/build"
 PATCH_DIR="${SCRIPT_DIR}/patches"
 STAMP="${SCRIPT_DIR}/.build_state"
+# In an unpacked sdist the submodules are plain directories: git must not take
+# a repository further up for theirs.
+export GIT_CEILING_DIRECTORIES="${SCRIPT_DIR}/third_party${GIT_CEILING_DIRECTORIES:+:${GIT_CEILING_DIRECTORIES}}"
 # An active venv's interpreter, else python3 (macOS ships no `python`).
 PYTHON="${PYTHON:-$(command -v python || command -v python3 || echo python)}"
 
@@ -277,7 +280,8 @@ PY
 # that reverse-applies is already in (merged upstream) and is skipped. The
 # set applied and the files it left are stamped in the submodule; when
 # either changes, the files the old and new sets touch are restored to the
-# submodule's HEAD first, so patches may rewrite each other's lines.
+# submodule's HEAD first, so patches may rewrite each other's lines. An sdist
+# has no HEAD to restore from: its sources are as shipped.
 # AIOPQUIC_SKIP_PATCHES=1 skips them.
 PATCH_STAMP="${PICOQUIC_DIR}/.aiopquic-patches"
 
@@ -329,14 +333,17 @@ apply_patches() {
     local patches=("${PATCH_DIR}"/*.patch)
     shopt -u nullglob
     [ ${#patches[@]} -gt 0 ] || return 0
-    local want
-    want="$( { git -C "${PICOQUIC_DIR}" rev-parse HEAD; for patch in "${patches[@]}"; do basename "${patch}"; cat "${patch}"; done; } | _sha256)"
+    local want head
+    head="$(git -C "${PICOQUIC_DIR}" rev-parse --verify -q HEAD 2>/dev/null)" || head=none
+    want="$( { echo "${head}"; for patch in "${patches[@]}"; do basename "${patch}"; cat "${patch}"; done; } | _sha256)"
     if [ -f "${PATCH_STAMP}" ] && [ "$(sed -n 1p "${PATCH_STAMP}")" = "${want}" ] \
         && [ "$(sed -n 2p "${PATCH_STAMP}")" = "$(tail -n +3 "${PATCH_STAMP}" | _paths_hash)" ]; then
         echo -e "${COLOR_GREEN}patches: set already applied (${#patches[@]} patches)${COLOR_OFF}"
         return 0
     fi
-    { _patch_paths "${patches[@]}"; [ ! -f "${PATCH_STAMP}" ] || tail -n +3 "${PATCH_STAMP}"; } | sort -u | _restore_patched
+    if [ "${head}" != none ]; then
+        { _patch_paths "${patches[@]}"; [ ! -f "${PATCH_STAMP}" ] || tail -n +3 "${PATCH_STAMP}"; } | sort -u | _restore_patched
+    fi
     for patch in "${patches[@]}"; do
         name="$(basename "${patch}")"
         if git -C "${PICOQUIC_DIR}" apply --check "${patch}" >/dev/null 2>&1; then
@@ -519,6 +526,9 @@ build_native() {
             _PERF_CC_FLAGS="-O3 -DNDEBUG -mcpu=native -flto"
         else
             _PERF_CC_FLAGS="-O3 -DNDEBUG -march=native -flto -fno-plt"
+            if [ "$(uname -s)" = "Linux" ]; then
+                _PERF_CC_FLAGS+=" -fno-semantic-interposition"
+            fi
         fi
         PICOQUIC_C_FLAGS="${_PERF_CC_FLAGS}${PICOQUIC_C_FLAGS:+ ${PICOQUIC_C_FLAGS}}"
         # PICOQUIC_C_FLAGS was already consumed above into CMAKE_FLAG_ARGS,

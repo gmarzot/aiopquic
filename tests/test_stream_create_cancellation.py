@@ -29,6 +29,9 @@ class Transport:
             self.on_arm()
         return self.arm_result
 
+    def tx_data_backlog(self, scs, fin_scs=None):
+        return 0
+
 
 class State:
     def __init__(self):
@@ -301,7 +304,7 @@ async def test_raising_on_created_does_not_abort_session_close(caplog):
     def boom(sid):
         raise RuntimeError('app callback')
 
-    assert s.create_stream_nowait(on_created=boom, initial=b'x', end_stream=True)
+    assert s.create_stream_nowait(bidir=False, on_created=boom, initial=b'x', end_stream=True)
     assert s._state.submitted.get_nowait() is False
     awaited = await submitted(s, timeout=5)
     writer_woken = asyncio.Event()

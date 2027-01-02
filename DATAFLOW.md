@@ -87,8 +87,8 @@ sequenceDiagram
 
     Note over WK,App: backpressure return path
     alt stream queue was full (BufferError raised to caller)
-        WK-->>API: STREAM_TX_DRAINED (CAS-armed, once per fill-drain cycle,<br/>spills to the overflow if rx_event_ring is full)
-        API->>API: asyncio.wait FIRST_COMPLETED on per-stream + ring events,<br/>then retry the same buffer
+        WK-->>API: STREAM_TX_DRAINED (once per arm: the next pull, or once the write<br/>fits for send_stream_data_drained; spills to the overflow if rx_event_ring is full)
+        API->>API: await the one event the send armed (per-stream on StreamRingFull,<br/>else ring); a stream wake short of the write re-arms;<br/>then retry the same buffer
     end
     alt tx_event_ring drains to the 50% low-water after being full
         WK-->>API: TX_EVENT_RING_DRAINED
@@ -255,7 +255,7 @@ Counter signature: `*_arms = 0`, `rx_event_drops = 0`,
   unreplenished window; bytes bounded at `ring × live streams`,
   events at one per stream.
 - **The wire itself**: CC (cwnd/pacing) governs between the two —
-  visible in `path_quality` (`cwin`, `bytes_in_flight`, `pacing`),
+  visible in `path_quality` (`cwin`, `bytes_in_transit`, `pacing_rate`),
   not in any aiopquic queue. On loopback, BBR's max-filter reads
   bursty CPU service as high bandwidth; cwnd, not pacing, is the real
   governor there.

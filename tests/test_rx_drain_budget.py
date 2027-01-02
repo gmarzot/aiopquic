@@ -2,6 +2,7 @@
 ride along uncounted. Stream release keeps pace with a busy loop, and a
 burst of real work is still spread over wakes."""
 import asyncio
+import collections
 import os
 import threading
 import time
@@ -39,10 +40,13 @@ class _Sink(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fins = 0
+        self.fins_per_drain = collections.Counter()
 
     def quic_event_received(self, event):
         if isinstance(event, StreamDataReceived) and event.end_stream:
             self.fins += 1
+            # rx_clears advances once per drain: one key per drain.
+            self.fins_per_drain[self._quic._transport.rx_clears] += 1
 
 
 def _backlog(transport) -> int:
@@ -182,10 +186,9 @@ async def test_burst_of_work_spreads_over_wakes():
                 sid = cq.get_next_available_stream_id(is_unidirectional=True)
                 cq.send_stream_data(sid, b"x" * 32, end_stream=True)
             _block_until(lambda: _backlog(st) >= 2 * burst)
-            await _one_reader_turn()
-            assert 0 < sink.fins <= WORK, sink.fins
             async with asyncio.timeout(10):
                 while sink.fins < burst:
                     await asyncio.sleep(0.01)
+            assert max(sink.fins_per_drain.values()) <= WORK, sink.fins_per_drain
     finally:
         server.close()

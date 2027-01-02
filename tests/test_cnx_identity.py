@@ -3,6 +3,7 @@ has freed it and a later connection got its address: what was queued for
 the old one is dropped, never applied to the new one."""
 import asyncio
 import os
+import random
 import ssl
 import time
 
@@ -188,6 +189,32 @@ def test_close_of_a_freed_cnx_leaves_the_new_one_open(reused):
     assert _wait(lambda: pair.dropped() == before + 1), "close not dropped"
     _own_stream_works(pair, new, peer)
     assert new not in pair.closed
+
+
+def test_handles_hold_while_others_close(pair):
+    """More connections than the cnx index first holds, half closed in
+    random order: each one left still has its handle, and closed ones
+    free their slots."""
+    opened = [pair.dial() for _ in range(100)]
+    assert pair.server.counters["live_cnxs"] == 100
+    gone = random.Random(2474).sample(opened, 50)
+    for cnx, _ in gone:
+        pair.close(cnx)
+    left = {cnx: peer for cnx, peer in opened if (cnx, peer) not in gone}
+    assert pair.server.counters["live_cnxs"] == 50
+    for peer in left.values():
+        pair.client.tx_send_stream(peer, 2, b"hi")     # client's first uni stream
+    got = {}
+
+    def arrived():
+        for e in pair.server.drain_rx():
+            if e[0] == SPSC_EVT_STREAM_DATA:
+                got[e[5]] = got.get(e[5], b"") + bytes(e[2])
+        return len(got) >= len(left)
+    assert _wait(arrived), f"{len(got)} of {len(left)} connections sent"
+    assert set(got) == set(left)
+    assert all(data == b"hi" for data in got.values())
+    assert pair.server.counters["live_cnxs"] == 50
 
 
 def test_last_events_of_a_cnx_carry_its_handle(pair):
