@@ -33,6 +33,17 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
   calls `h(session)` per CONNECT. `WebTransportError` is a `ConnectionError`. The CONNECT sends
   `:protocol webtransport`, then `webtransport-h3` once on the same connection if a server that
   advertised SETTINGS_WT_ENABLED refuses it; `connect_protocol=` pins one token.
+- `WebTransportSession.create_stream_nowait(bidir, initial=, end_stream=, priority=, chain=, order=,
+  on_created=)` is `create_stream()` without waiting for the stream id: True once the create is
+  submitted, False with nothing submitted when it would have to wait or the session is not open.
+  `on_created(stream_id)` runs when the id arrives, 0 for a refused create. Pass `bidir` explicitly.
+- `events()` queues a `WebTransportNewStream` per stream the peer opens; a `WebTransportSession`
+  subclass that never reads `events()` sets `queue_new_streams = False`, or the queue grows by one
+  per stream for the session's life.
+- `StreamChain.parse_object_subgroup()` and `parse_object_subgroup_vi64()` raise `LengthFieldError`
+  (an `OverflowError`; from `aiopquic.exceptions` or `aiopquic.streamchain`) for a KVP value past its
+  block, and the vi64 one for a length no stream can carry (over 2^62-1), with `.field`, `.value`,
+  `.limit` and `.offset`. The input is malformed; `StreamUnderflow` asks for more bytes.
 - `reset_stream(sid, code, reliable_size=N)` (raw and WT) keeps the stream's first N bytes, for
   example a MoQT stream header, when both ends advertise RESET_STREAM_AT: on by default, raw QUIC
   can turn it off with `QuicConfiguration.reset_stream_at=False`; `reset_stream_at_negotiated()`
@@ -40,7 +51,9 @@ the `KEX_*` ids and `counters`; everything else there, and raw pointers, are tes
 - `serve(..., retry=True)` validates client addresses with a Retry. `QuicConfiguration`:
   `cipher_suite`, `key_update_interval`, `supported_versions` (QUIC v2 by compatible version
   negotiation), `session_ticket_file` (resumption; with `connect(wait_connected=False)` writes
-  before the handshake go out as 0-RTT). `serve_webtransport(web_folder=)` serves files over HTTP/3.
+  before the handshake go out as 0-RTT), `batching` (off by default: when pacing holds a connection
+  back, wait for up to 10 packets of credit and send them together: fewer sends, burstier pacing).
+  `serve_webtransport(web_folder=)` serves files over HTTP/3.
 - `serve`, `serve_dispatch` and `serve_webtransport(..., workers=N)` (Linux, fixed port) run N
   picoquic contexts on one port with SO_REUSEPORT; the kernel spreads new connections by 4-tuple
   and each stays on its worker, also when the client's address changes (NAT rebinding,
@@ -113,6 +126,15 @@ connection) switches congestion control, seeding the new algorithm with each pat
 **Addresses.** `peer_address()` / `local_address()` on `QuicConnection` and
 `WebTransportSession` return `(host, port)` (IPv4-mapped IPv6 as IPv4), or None before the
 connection is known and after it closes. A server has them from its first event or handler call.
+
+**What the client sent.** On a server, from its first event or handler call and still after the
+close: `QuicConnection.sni` and `.offered_alpns`; `WebTransportSession.sni`, `.authority`, `.path`
+(with the query, which may hold a token), `.origin` and `.offered_protocols`
+(WT-Available-Protocols). None or `[]` when the client sent none, and on a client. Unverified peer
+input: any characters, control characters included, so escape them in a log; invalid UTF-8 is
+replaced. Cut at 255 bytes (`sni`), 512 (`authority`, `origin`) and 1,024 (`path`); a list leaves
+out the names past 1,024 bytes in all. A client refused before a session exists (no common ALPN or
+WebTransport protocol, wrong path) is not reported.
 
 **TX backpressure.** `send_stream_data()` is all-or-nothing: `BufferError` commits nothing, so
 resend the same buffer; `ValueError` means one write exceeds `stream_ring_cap` (4 MiB).
@@ -298,9 +320,12 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-ack-only-loss-uncounted` | A lost packet counts as a loss and reaches congestion control only if the peer must ACK it; ACK-only packets the peer acknowledged late were counted, so a side that only receives reported loss on a clean path | Same change upstream after our pin (34e09bcf, 738bbc43, 25237ab6): drop at the next sync |
 | `picoquic-alpn-null-guard` | negotiated-ALPN lookup tolerates a NULL cnx | Upstream candidate |
 | `picoquic-batch-wake` | A send call that sent packets wakes the connection at once: later packets of a GSO batch take a fast path that sets no loss or PTO timer, so a lost tail waited for the idle timeout | Upstream candidate |
+| `picoquic-gso-send-limit` | The packet loop's send buffer is 65,507 bytes, the largest UDP payload the kernel accepts in one GSO send; a larger batch was refused and lost whole | Upstream caps the batch instead (#2512): drop at the next sync |
 | `picoquic-max-packet-size-option` | `PICOQUIC_MAX_PACKET_SIZE` can be set at build time and sizes the packet loop's receive buffers; the initial and minimum congestion windows and the undecrypted-packet limit stay as at 1536 | Upstream candidate |
 | `picoquic-path-response-each` | Every PATH_CHALLENGE gets a PATH_RESPONSE (RFC 9000 §8.2.2); a second challenge before the next send overwrote the first | Upstream candidate |
-| `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Upstream candidate |
+| `picoquic-h3zero-null-file-guard` | h3zero's client skips `fwrite` on a NULL `FILE*` | Same guard in upstream #2504 (open): drop at the first sync after it merges |
+| `picoquic-h3zero-stream-release` | h3zero keeps a stream linked to its context until the stream closes, and frees the context when the peer resets the stream; contexts of refused, reset and CONNECT streams stayed until the connection closed (upstream #2410, #2458) | Merged upstream: drop at the next sync |
+| `picoquic-h3zero-wt-connect-fin` | A FIN on CONNECT reaches the server application, also without data, and goes with the packet's last DATA frame (upstream #2459) | Merged upstream: drop at the next sync |
 | `picoquic-reliable-reset-data` | The bytes a RESET_STREAM_AT guarantees reach the application before the reset; when the reset arrived first, picoquic dropped the chunk that completed them | Merged upstream (#2437, #2439): drop at the next sync |
 | `picoquic-reset-at-ack-delete` | The ack of a RESET_STREAM_AT retires a stream we only sent on; picoquic gated it on the receive-side `consumed_offset`, so the stream stayed until the connection closed | Local |
 | `picoquic-reset-data-credit` | A reset stream's bytes that never arrived count as received for MAX_DATA, up to its final size; picoquic never gave their credit back, so the connection could send no more once 3/4 of the window was lost | Merged upstream (#2435): drop at the next sync |
@@ -310,6 +335,7 @@ does neither stops the build: drop or regenerate it.
 | `picoquic-reset-stream-reliable-fin` | A stream whose FIN arrived and whose RESET_STREAM_AT keeps every byte ends with its data and FIN (upstream #2440) | Merged upstream: drop at the next sync |
 | `picoquic-reset-stream-reliable-size` | A RESET_STREAM_AT whose reliable size exceeds its final size closes with FRAME_ENCODING_ERROR instead of holding the stream and its credit (upstream #2443) | Merged upstream: drop at the next sync |
 | `picoquic-reset-stream-signal-order` | No data or FIN of a stream reaches the application after its reset; a FIN after a reset lets it close (upstream #2444) | Merged upstream: drop at the next sync |
+| `picoquic-retired-cnxid-repeat` | A repeated NEW_CONNECTION_ID for a retired ID is ignored, and the ack of an old RETIRE_CONNECTION_ID removes only a retired ID; a path could keep an ID already freed (upstream #2509) | Merged upstream: drop at the next sync |
 | `picoquic-stale-repeat` | Lost data that no longer needs repeating does not end the send round before a ready stream is served; picoquic stopped there with no wake set, so the stream waited for the next event | Local |
 | `picoquic-stop-sending-error-getter` | `picoquic_get_remote_stop_sending_error()` returns the code of a received STOP_SENDING | Local |
 

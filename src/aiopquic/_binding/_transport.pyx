@@ -495,6 +495,7 @@ cdef extern from "c/callback.h":
     size_t aiopquic_alpn_select_cb(picoquic_quic_t* quic,
                                     picoquic_iovec_t* list, size_t count)
     void aiopquic_ctx_set_alpn_list(aiopquic_ctx_t* ctx, const char* csv)
+    void aiopquic_ctx_set_alpn(aiopquic_ctx_t* ctx, const char* alpn)
 
     # picoquic-side audit loaders (defined in third_party/picoquic/
     # picoquic/frames.c). Forward-declared in callback.h above.
@@ -528,6 +529,8 @@ cdef extern from "c/callback.h":
         aiopquic_addr_t local_addr
         uint8_t session_resumed
         uint32_t peer_cert_len
+        uint16_t sni_len
+        uint16_t alpns_len
         uint32_t send_mtu
         uint32_t send_mtu_max_tried
         uint8_t mtu_probe_sent
@@ -785,6 +788,9 @@ cdef extern from "pico_webtransport.h":
 
 
 cdef extern from "c/h3wt_callback.h":
+    ctypedef struct aiopquic_bytes_t:
+        uint32_t len
+        uint8_t data[]
     ctypedef struct aiopquic_wt_session_t:
         aiopquic_ctx_t* bridge
         picoquic_cnx_t* cnx
@@ -795,6 +801,11 @@ cdef extern from "c/h3wt_callback.h":
         int session_ready
         int session_closing
         char* wt_protocol
+        aiopquic_bytes_t* client_sni
+        aiopquic_bytes_t* client_authority
+        aiopquic_bytes_t* client_path
+        aiopquic_bytes_t* client_origin
+        aiopquic_bytes_t* client_protocols
 
     aiopquic_wt_session_t* aiopquic_wt_session_create(aiopquic_ctx_t* bridge)
     void aiopquic_wt_session_destroy(aiopquic_wt_session_t* s)
@@ -1113,6 +1124,25 @@ cdef class RingBuffer:
                   entry.is_fin, entry.error_code)
         spsc_ring_pop(self._ring)
         return result
+
+
+def _unpack_names(bytes names):
+    """The str names of an aiopquic_names_add() list."""
+    out = []
+    i = 0
+    while i < len(names):
+        n = names[i]
+        out.append(names[i + 1:i + 1 + n].decode('utf-8', 'replace'))
+        i += 1 + n
+    return out
+
+
+cdef object _peer_str(const aiopquic_bytes_t* b):
+    """Peer bytes as str, or None when the peer sent none."""
+    if b is NULL:
+        return None
+    return PyBytes_FromStringAndSize(
+        <const char*>b.data, b.len).decode('utf-8', 'replace')
 
 
 def _format_sockaddr(family, addr, port):
@@ -2057,6 +2087,9 @@ cdef class TransportContext:
     cdef dict _cnx_snapshots
     # Verified client certificate (DER) per cnx ptr, dropped with its snapshot.
     cdef dict _peer_certs
+    # (server name, ALPN offer) a client sent, as bytes, per cnx ptr of a
+    # server; dropped with its snapshot.
+    cdef dict _client_hellos
     cdef list _snapshot_drops
     cdef set _refresh_posted
     # References the last drain_rx batch holds; see release_batch().
@@ -2102,6 +2135,7 @@ cdef class TransportContext:
         self._test_stream_ctxs = {}
         self._cnx_snapshots = {}
         self._peer_certs = {}
+        self._client_hellos = {}
         self._snapshot_drops = []
         self._refresh_posted = set()
         self._batch_refs = NULL
@@ -2643,16 +2677,24 @@ cdef class TransportContext:
     cdef object _store_snapshot(self, uintptr_t cnx_ptr, void* buf,
                                 Py_ssize_t length):
         """Cache a snapshot; a first snapshot may carry the peer's
-        certificate DER after the struct."""
+        certificate DER, then a client's server name and ALPN offer, after
+        the struct."""
         cdef Py_ssize_t n = sizeof(aiopquic_cnx_snapshot_t)
         cdef aiopquic_cnx_snapshot_t* s = <aiopquic_cnx_snapshot_t*>buf
-        if length >= n and length == n + s.peer_cert_len:
+        cdef const char* tail
+        if length >= n and length == (n + s.peer_cert_len + s.sni_len
+                                      + s.alpns_len):
             _count_mtu_change(self._cnx_snapshots.get(cnx_ptr), s)
             self._cnx_snapshots[cnx_ptr] = PyBytes_FromStringAndSize(
                 <char*>buf, n)
             if s.peer_cert_len:
                 self._peer_certs[cnx_ptr] = PyBytes_FromStringAndSize(
                     <char*>buf + n, s.peer_cert_len)
+            if s.sni_len or s.alpns_len:
+                tail = <char*>buf + n + s.peer_cert_len
+                self._client_hellos[cnx_ptr] = (
+                    PyBytes_FromStringAndSize(tail, s.sni_len),
+                    PyBytes_FromStringAndSize(tail + s.sni_len, s.alpns_len))
         free(buf)
 
     cdef object _forget_snapshot(self, uintptr_t cnx_ptr):
@@ -2677,6 +2719,7 @@ cdef class TransportContext:
             if self._cnx_snapshots.get(cnx_ptr) is snap:
                 del self._cnx_snapshots[cnx_ptr]
                 self._peer_certs.pop(cnx_ptr, None)
+                self._client_hellos.pop(cnx_ptr, None)
         self._snapshot_drops = []
 
     cdef object _post_refresh(self, uintptr_t cnx_ptr):
@@ -2733,6 +2776,17 @@ cdef class TransportContext:
         if s.alpn[0] == 0:
             return None
         return (<bytes>(<char*>s.alpn)).decode('ascii', 'replace')
+
+    def client_hello_info(self, uintptr_t cnx_ptr):
+        """(server name or None, offered ALPNs) from the ClientHello of a
+        server's cnx: peer input, unverified, cut at 255 and 1024 bytes.
+        (None, []) on a client's cnx, a NULL or a closed one."""
+        hello = self._client_hellos.get(cnx_ptr)
+        if hello is None:
+            return None, []
+        sni, alpns = hello
+        return (sni.decode('utf-8', 'replace') if sni else None,
+                _unpack_names(alpns))
 
     def transport_parameters(self, uintptr_t cnx_ptr, bint local=False):
         """Negotiated transport parameters as a dict — the REMOTE
@@ -4926,6 +4980,15 @@ cdef class TransportContext:
             self._alpn_list_csv = b_alpn_csv
             aiopquic_ctx_set_alpn_list(self._ctx, <char*>self._alpn_list_csv)
             c_alpn = NULL
+        # One ALPN: the selector serves it too, as it sees the client's
+        # offer. It needs the bridge as picoquic's default callback context,
+        # which a WebTransport-only server does not have.
+        cdef bint select_alpn = not is_client and bool(alpn_list)
+        if (not is_client and not alpn_list and alpn
+                and (wt_path is None or dual)):
+            aiopquic_ctx_set_alpn(self._ctx, c_alpn)
+            c_alpn = NULL
+            select_alpn = True
 
         cdef picoquic_stream_data_cb_fn default_cb_fn = aiopquic_stream_cb
         cdef void* default_cb_ctx = <void*>self._ctx
@@ -5047,11 +5110,11 @@ cdef class TransportContext:
             self._ctx.quic = NULL
             raise ValueError(f"no certificate loaded from {ca_file!r}")
 
-        # Multi-ALPN server: install the selector so picoquic picks the
+        # Server with an allowlist: install the selector so picoquic picks the
         # highest mutual ALPN from the client's offer (default_alpn is
         # NULL → the selector is consulted). Clients drive their offer via
         # the request_alpn_list callback instead, so they need no install.
-        if alpn_list and not is_client:
+        if select_alpn:
             picoquic_set_alpn_select_fn_v2(self._quic, aiopquic_alpn_select_cb)
 
         # Congestion control, checked above. None keeps picoquic's
@@ -5587,6 +5650,33 @@ cdef class WebTransportSessionState:
             return None
         return (<bytes>self._wt.wt_protocol).decode('ascii', 'replace')
 
+    # Server session: what the client sent, copied before NEW_SESSION and
+    # held until this object is freed.
+
+    @property
+    def client_sni(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_sni)
+
+    @property
+    def client_authority(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_authority)
+
+    @property
+    def client_path(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_path)
+
+    @property
+    def client_origin(self):
+        return None if self._wt is NULL else _peer_str(self._wt.client_origin)
+
+    @property
+    def client_protocols(self):
+        if self._wt is NULL or self._wt.client_protocols is NULL:
+            return []
+        return _unpack_names(PyBytes_FromStringAndSize(
+            <const char*>self._wt.client_protocols.data,
+            self._wt.client_protocols.len))
+
     def push_open(self, str host, int port, str path, str sni,
                   str wt_protocols="", int connect_protocol=0):
         """Push TX_WT_OPEN to the picoquic thread. Build the params
@@ -6109,6 +6199,19 @@ def _stream_ctx_refs(uintptr_t sc_ptr):
 def _default_datagram_priority(TransportContext t):
     """The context's default datagram priority, -1 before start (test only)."""
     return aiopquic_test_default_datagram_priority(t._quic)
+
+
+def _set_peer_packet_size(TransportContext t, uint32_t size):
+    """Tell peers of later connections to send at most size bytes of UDP
+    payload (test only)."""
+    cdef picoquic_tp_t tp = picoquic_get_default_tp(t._quic)[0]
+    tp.max_packet_size = size
+    picoquic_set_default_tp(t._quic, &tp)
+
+
+def _send_length_max(TransportContext t):
+    """Longest send so far, or AIOPQUIC_SEND_LENGTH_MAX if larger (test only)."""
+    return t._param.send_length_max
 
 
 def _wt_datagram_priority(WebTransportSessionState st):

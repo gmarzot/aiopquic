@@ -224,8 +224,11 @@ class QuicConnection:
         # _create_failed when it could not create the cnx.
         self._created = asyncio.Event()
         self._create_failed = False
+        self._sni: str | None = None
+        self._offered_alpns: list[str] = []
         if cnx_ptr != 0:
             self._created.set()
+            self._keep_client_hello()
 
     @property
     def configuration(self) -> QuicConfiguration:
@@ -237,6 +240,26 @@ class QuicConnection:
         worker no longer drains TX rings; sends become no-ops, so
         callers in produce loops should stop writing."""
         return self._closed
+
+    def _keep_client_hello(self) -> None:
+        self._sni, self._offered_alpns = (
+            self._transport.client_hello_info(self._cnx_ptr))
+
+    @property
+    def sni(self) -> str | None:
+        """On a server, the TLS server name the client sent, None if it
+        sent none; still readable after the connection closes. None on a
+        client. As sent and unverified: any characters, invalid UTF-8
+        replaced, cut at 255 bytes."""
+        return self._sni
+
+    @property
+    def offered_alpns(self) -> list[str]:
+        """On a server, the ALPN names the client offered, in its order;
+        still readable after the connection closes. [] on a client. As sent
+        and unverified, like sni; names past 1024 bytes in all are left
+        out."""
+        return list(self._offered_alpns)
 
     def _start_transport(self, port: int = 0) -> None:
         """Create and start the TransportContext."""
@@ -495,9 +518,8 @@ class QuicConnection:
             # wakes, loops, observes _closed and exits cleanly.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             # Events still queued for these streams hold their own
             # references.
             self._destroy_stream_ctxs()
@@ -514,6 +536,8 @@ class QuicConnection:
                 self._cnx_ptr = cnx_ptr
                 self._connected = True
                 self._created.set()
+                if self._engine is None:
+                    self._keep_client_hello()
                 alpn = self._negotiated_alpn(cnx_ptr)
                 self._events.append(HandshakeCompleted(
                     alpn_protocol=alpn,
@@ -703,6 +727,8 @@ class QuicConnection:
         self._append_terminated(_EVT_CLOSE, 0, b"engine closed", _CLOSE_LOCAL)
         for ev in self._stream_tx_drain_events.values():
             ev.set()
+        if self._transport is not None:
+            self._transport.tx_event_ring_drain_event.set()
         self._dgram_tx_drain_event.set()
         self._destroy_stream_ctxs()
         self._release_dgram_ring()
@@ -792,12 +818,11 @@ class QuicConnection:
         elif evt_type in (_EVT_CLOSE, _EVT_APP_CLOSE):
             self._closed = True
             self._append_terminated(evt_type, error_code, data, is_fin)
-            # Wake parked drain waiters — see matching block ~line 256.
+            # Wake parked writers, as in _handle_raw_event.
             for ev in self._stream_tx_drain_events.values():
                 ev.set()
-            ring_ev = getattr(self._transport, '_tx_event_ring_drain_event', None)
-            if ring_ev is not None:
-                ring_ev.set()
+            if self._transport is not None:
+                self._transport.tx_event_ring_drain_event.set()
             self._destroy_stream_ctxs()
             # Companion of the client-path close block: last datagram
             # ring release + wake parked datagram writers.
@@ -1490,14 +1515,9 @@ class QuicConnection:
             )
             self._transport.wake_up()
             self._closed = True
-        # NOTE: per-stream send rings are intentionally NOT destroyed
-        # here. picoquic-pthread may still hold stream_ctx pointers to
-        # them; freeing now risks use-after-free. Proper lifecycle
-        # requires an explicit deactivate→free dance via picoquic
-        # mark_active_stream(active=0) before destroy. Until that lands,
-        # buffers are reclaimed at process exit. Acceptable for tests
-        # and short-lived sessions; leaks per long-lived connection
-        # otherwise — TODO before production ship.
+        # The stream contexts and their send rings are released when the
+        # connection's close event arrives, or by stop(): the worker still
+        # sends from them until it handles the close.
 
     def stop(self) -> None:
         """Stop the transport entirely.
@@ -1563,11 +1583,8 @@ class QuicEngine:
         else:
             self._transport = TransportContext()
         keylog = cfg.secrets_log_file or os.environ.get('SSLKEYLOGFILE')
-        # Single configured ALPN keeps the simple default_alpn path
-        # (byte-identical to before). Multiple ALPNs switch to the
-        # negotiation path: client offers the list (request_alpn_list),
-        # server selects (alpn_select_fn) — both require default_alpn
-        # NULL, which start() sets when alpn_list is given.
+        # Several ALPNs: a client offers the list (request_alpn_list), a
+        # server selects from it (alpn_select_fn).
         kwargs = dict(
             port=port,
             cert_file=cfg.certificate_file,
@@ -1679,9 +1696,8 @@ class QuicEngine:
         whose _stream_ctxs dicts hold the same wrapper pointers, and
         picoquic_free would then walk freed memory.
 
-        Pre-2026-05-05 ordering (clear-then-stop) reproduced an
-        intermittent SEGV in transport.stop on aiomoqt full pytest
-        ~10% of runs.
+        Stopping first guarantees that every wrapper outlives picoquic's
+        last callback.
         """
         # Push CLOSE events for any still-open cnxs; the worker will
         # drain these as it goes through teardown inside transport.stop.
